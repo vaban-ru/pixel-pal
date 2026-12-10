@@ -662,28 +662,28 @@ export function renderSkinToCanvas(
   }
 }
 
-export const SKIN_PROMPT = `Ты создаёшь пиксель-арт скин для моего десктоп-компаньона (Pixel Pal) в формате JSON ("companion-skin/1").
-Прочитай моё описание персонажа (или картинку, если я приложил её) и верни ОДИН валидный JSON-файл скина (в блоке \`\`\`json ... \`\`\`), готовый для вставки в приложение.
+export const SKIN_PROMPT = `You are creating a pixel-art skin for my desktop companion (Pixel Pal) in JSON format ("companion-skin/1").
+Read my character description (or attached image) and return ONE valid skin JSON file (inside a \`\`\`json ... \`\`\` code block), ready to paste into the app.
 
-### Что рисовать
-- Персонаж может быть любым: герой фильма/игры/аниме, питомец, робот, мем, человек или моя идея.
-- Рисуй узнаваемый силуэт, характерную форму головы/ушей/волос/маски, чистые цвета и чёткий контур.
-- Не делай голову просто кругом, если сам персонаж не круглый.
-- Наушники НЕ обязательны (добавляй в "accessory", только если они подходят персонажу).
+### Design guidelines
+- The character can be anything: a movie/game/anime character, pet, robot, meme, or original idea.
+- Draw a recognizable silhouette, distinctive head/ears/hair/mask shape, clean colors, and a crisp dark outline.
+- Avoid generic circles unless the character is actually round.
+- Do NOT draw glasses or headphones into "faceBase" (Pixel Pal automatically renders reactive glasses and headphones over the character).
 
-### Техническая спецификация ("companion-skin/1")
-- Сцена: 160×148 пикселей, центр головы в (0, 0). Прозрачный фон — символ "." (точка).
-- Основной спрайт "faceBase" (макс. 128×100 px) — тело/голова с anchor в центре головы.
-- Глаза: "eyeL" (anchor в центре глаза) и "eyeR": { "mirror": "eyeL" }.
-  - По умолчанию глаза ставятся в (-33, -7) и (+33, -7) от центра головы, но ты можешь задать свои координаты в "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] }.
-  - Кадры глаз в "eyeL.frames": "open", "wide", "half", "shut", "happy", "angry", "heart".
-  - В "eyes.frames" для каждого кадра укажи "pupil": "auto" (и "box": [x0, y0, x1, y1] внутри eyeL, где может ездить зрачок) или "pupil": null (для shut/happy/heart).
-- Зрачок: "pupil" с кадрами "S", "M", "L" (обычно 3×3, 5×5, 7×7 px).
-- Рот: "mouth" с кадрами "neutral", "happy", "grin", "frown", "o", "talkA", "talkB".
-- Палитра "colors": до 14 цветов в формате "#RRGGBB". Каждый символ (кроме ".") в спрайтах должен быть объявлен в "keys" этого спрайта и ссылаться на имя цвета из "colors".
-- Все строки внутри каждого спрайта должны быть СТРОГО одинаковой длины!
+### Technical specification ("companion-skin/1")
+- Virtual stage: 180x158 pixels, character centered at (0, 0). Transparent pixel is "." (dot).
+- Main sprite "faceBase" (recommended 64x64 to 120x92 px) — body/head with "anchor" at the center of the head.
+- Eyes: "eyeL" (anchor at the center of the eye) and "eyeR": { "mirror": "eyeL" }.
+  - Default eye offsets are (-33, -7) and (+33, -7) from head center; set custom coordinates in "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] } so the eyes sit naturally inside the face.
+  - Eye frames in "eyeL.frames": "open", "wide", "half", "shut", "happy", "angry", "sad", "heart", "star", "glitch".
+  - In "eyes.frames", specify "pupil": "auto" (with "box": [x0, y0, x1, y1] inside eyeL bounds where the pupil can move) or "pupil": null (for shut/happy/heart/star/glitch).
+- Pupil: "pupil" with frames "S", "M", "L" (e.g. 3x3, 5x5, 7x7 px).
+- Mouth: "mouth" with frames "neutral", "happy", "grin", "frown", "o", "talkA", "talkB".
+- Palette "colors": up to 14 colors in "#RRGGBB" format. Every character (except ".") used in any sprite MUST be declared in that sprite's "keys" and map to a color name in "colors".
+- STRICT RULE: Every row string inside a sprite MUST have the exact same character length, and every frame of the same sprite MUST have the same width and height.
 
-### Минимальный рабочий пример структуры:
+### Minimal working JSON structure:
 \`\`\`json
 {
   "format": "companion-skin/1",
@@ -758,5 +758,5 @@ export const SKIN_PROMPT = `Ты создаёшь пиксель-арт скин
 }
 \`\`\`
 
-Опиши, какого персонажа ты хочешь ниже:
+Describe the character I want below:
 `;

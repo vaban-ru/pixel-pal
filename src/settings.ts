@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { renderSkinToCanvas, SKIN_PROMPT, validateSkinJson } from "./skinEngine";
 import { loadAllSkins } from "./skins";
-import { getStrings, SKIN_PROMPT_EN } from "./i18n";
+import { getStrings } from "./i18n";
 import type { AppLanguage, AppSettings, CompanionMood, SkinJson, SkinRecord } from "./types";
 
 let settings: AppSettings;
@@ -292,13 +292,12 @@ function animatePreview(now: number) {
 
 // Event listeners
 btnCopyPrompt.addEventListener("click", async () => {
-  const promptText = getLang() === "en" ? SKIN_PROMPT_EN : SKIN_PROMPT;
   try {
-    await navigator.clipboard.writeText(promptText);
+    await navigator.clipboard.writeText(SKIN_PROMPT);
     showToast(t().toastPromptCopied);
   } catch {
     const ta = document.createElement("textarea");
-    ta.value = promptText;
+    ta.value = SKIN_PROMPT;
     document.body.appendChild(ta);
     ta.select();
     document.execCommand("copy");
