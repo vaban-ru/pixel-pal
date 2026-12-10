@@ -11,7 +11,29 @@
       <div id="bubble" class="bubble hidden">
         <div id="bubble-header" class="bubble-header hidden">
           <span id="bubble-badge" class="bubble-badge"></span>
-          <button id="bubble-close" class="bubble-close" title="Закрыть">×</button>
+          <div class="bubble-header-actions">
+            <button id="bubble-copy" class="bubble-icon-btn" title="Копировать" type="button">
+              <svg viewBox="0 0 10 10" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="3" y="1" width="6" height="1" fill="currentColor" />
+                <rect x="3" y="1" width="1" height="2" fill="currentColor" />
+                <rect x="8" y="1" width="1" height="6" fill="currentColor" />
+                <rect x="7" y="6" width="2" height="1" fill="currentColor" />
+                <rect x="1" y="3" width="6" height="1" fill="currentColor" />
+                <rect x="1" y="3" width="1" height="6" fill="currentColor" />
+                <rect x="6" y="3" width="1" height="6" fill="currentColor" />
+                <rect x="1" y="8" width="6" height="1" fill="currentColor" />
+              </svg>
+            </button>
+            <button id="bubble-close" class="bubble-icon-btn bubble-close" title="Закрыть" type="button">
+              <svg viewBox="0 0 9 9" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="1" y="1" width="2" height="2" fill="currentColor" />
+                <rect x="6" y="1" width="2" height="2" fill="currentColor" />
+                <rect x="3" y="3" width="3" height="3" fill="currentColor" />
+                <rect x="1" y="6" width="2" height="2" fill="currentColor" />
+                <rect x="6" y="6" width="2" height="2" fill="currentColor" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div id="bubble-text-wrap" class="bubble-text-wrap">
           <span id="bubble-swatch" class="bubble-swatch hidden"></span>
@@ -23,12 +45,71 @@
         </div>
       </div>
 
+      <div id="pixel-hub" class="pixel-hub hidden">
+        <div class="hub-header">
+          <div class="hub-tabs">
+            <button id="hub-tab-notifs" class="hub-tab active" type="button">Уведы</button>
+            <button id="hub-tab-clip" class="hub-tab" type="button">Буфер</button>
+          </div>
+          <div class="hub-header-actions">
+            <button id="hub-settings" class="bubble-icon-btn" title="Настройки" type="button">
+              <svg viewBox="0 0 10 10" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="4" y="0" width="2" height="2" fill="currentColor" />
+                <rect x="4" y="8" width="2" height="2" fill="currentColor" />
+                <rect x="0" y="4" width="2" height="2" fill="currentColor" />
+                <rect x="8" y="4" width="2" height="2" fill="currentColor" />
+                <rect x="2" y="2" width="6" height="6" fill="currentColor" />
+                <rect x="4" y="4" width="2" height="2" fill="#1e293b" />
+              </svg>
+            </button>
+            <button id="hub-close" class="bubble-icon-btn" title="Закрыть" type="button">
+              <svg viewBox="0 0 9 9" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="1" y="1" width="2" height="2" fill="currentColor" />
+                <rect x="6" y="1" width="2" height="2" fill="currentColor" />
+                <rect x="3" y="3" width="3" height="3" fill="currentColor" />
+                <rect x="1" y="6" width="2" height="2" fill="currentColor" />
+                <rect x="6" y="6" width="2" height="2" fill="currentColor" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="hub-list" class="hub-list"></div>
+        <div id="hub-footer" class="hub-footer hidden">
+          <button id="hub-clear" class="hub-clear-btn" type="button">Очистить</button>
+        </div>
+      </div>
+
       <div id="mini-player" class="mini-player hidden">
-        <div id="mp-track" class="mp-track"></div>
+        <div class="mp-header">
+          <svg class="mp-note" viewBox="0 0 10 10" shape-rendering="crispEdges" aria-hidden="true">
+            <rect x="4" y="1" width="5" height="2" fill="currentColor" />
+            <rect x="4" y="3" width="1" height="5" fill="currentColor" />
+            <rect x="8" y="3" width="1" height="4" fill="currentColor" />
+            <rect x="2" y="7" width="3" height="2" fill="currentColor" />
+            <rect x="6" y="6" width="3" height="2" fill="currentColor" />
+          </svg>
+          <div id="mp-track" class="mp-track"></div>
+        </div>
         <div class="mp-controls">
-          <button id="mp-prev" class="mp-btn" title="Previous" type="button">⏮</button>
-          <button id="mp-toggle" class="mp-btn mp-btn--main" title="Play / Pause" type="button">⏯</button>
-          <button id="mp-next" class="mp-btn" title="Next" type="button">⏭</button>
+          <button id="mp-prev" class="mp-btn" title="Previous" type="button">
+            <svg viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="1" y="2" width="2" height="8" fill="currentColor" />
+              <rect x="4" y="5" width="1" height="2" fill="currentColor" />
+              <rect x="5" y="4" width="1" height="4" fill="currentColor" />
+              <rect x="6" y="3" width="2" height="6" fill="currentColor" />
+              <rect x="8" y="2" width="2" height="8" fill="currentColor" />
+            </svg>
+          </button>
+          <button id="mp-toggle" class="mp-btn mp-btn--main" title="Play / Pause" type="button"></button>
+          <button id="mp-next" class="mp-btn" title="Next" type="button">
+            <svg viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="2" y="2" width="2" height="8" fill="currentColor" />
+              <rect x="4" y="3" width="2" height="6" fill="currentColor" />
+              <rect x="6" y="4" width="1" height="4" fill="currentColor" />
+              <rect x="7" y="5" width="1" height="2" fill="currentColor" />
+              <rect x="9" y="2" width="2" height="8" fill="currentColor" />
+            </svg>
+          </button>
         </div>
       </div>
 

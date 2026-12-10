@@ -32,6 +32,7 @@ export interface AppSettings {
 export interface WinNotification {
   id: number;
   app_name: string;
+  primary_id?: string;
   title: string;
   body: string;
 }
@@ -107,6 +108,7 @@ export interface ActivityState {
   isMusic: boolean;
   isWatching: boolean;
   isCleaning: boolean;
+  isInCall: boolean;
   appName: string;
   windowTitle: string;
   mediaTitle: string;
@@ -134,11 +136,49 @@ export interface WatcherDonePayload {
   name: string;
 }
 
+export type ClipboardReactionKind =
+  | "color"
+  | "timestamp"
+  | "secret"
+  | "jwt"
+  | "shell_danger"
+  | "error"
+  | "uuid"
+  | "ip"
+  | "cron"
+  | "math"
+  | "url"
+  | "json"
+  | "base64"
+  | "lorem"
+  | "long_text"
+  | "image";
+
 export interface ClipboardReactionPayload {
-  kind: "color" | "timestamp";
+  kind: ClipboardReactionKind;
   raw: string;
   display: string;
   hexColor: string | null;
+  detail: string | null;
+}
+
+export interface ClipboardHistoryPayload {
+  text: string;
+}
+
+export interface SystemEventPayload {
+  kind:
+    | "battery_plugged"
+    | "battery_unplugged"
+    | "battery_low"
+    | "battery_full"
+    | "usb_drive_in"
+    | "usb_drive_out"
+    | "audio_device_in"
+    | "audio_device_out"
+    | "device_connected"
+    | "device_disconnected";
+  detail: string;
 }
 
 export type AccessoryId =

@@ -324,6 +324,8 @@ export interface RenderState {
   isMusic?: boolean;
   isWatching?: boolean;
   isCleaning?: boolean;
+  isInCall?: boolean;
+  eatingCursor?: boolean;
   isWatchingTask?: boolean;
   animFrame?: number; // 0 or 1 for 2-frame prop animations
   showHeadphones?: boolean;
@@ -479,6 +481,37 @@ function pickMouthFrame(
     default:
       return pick("neutral");
   }
+}
+
+/**
+ * Returns the CSS `bottom` percentage (relative to #stage height) right above
+ * the skin's actual opaque head/hat so speech bubbles sit tightly over ANY skin.
+ */
+export function getBubbleBottomPercent(
+  skin: SkinJson,
+  equippedAccessory?: AccessoryId | null,
+  wearingHeadphones = false
+): number {
+  const STAGE_H = 158;
+  const STAGE_CY = Math.floor(STAGE_H / 2) + 4; // matches renderSkinToCanvas
+  const faceBase = resolveSprite(skin, skin.faceBase ?? "faceBase");
+  const relTop = faceBase ? faceBase.bounds.minY - faceBase.anchor[1] : -36;
+
+  let headgearPad = 0;
+  if (
+    equippedAccessory === "crown" ||
+    equippedAccessory === "top_hat" ||
+    equippedAccessory === "night_cap"
+  ) {
+    headgearPad = 20;
+  } else if (equippedAccessory === "halo" || equippedAccessory === "gold_headphones" || wearingHeadphones) {
+    headgearPad = 15;
+  }
+
+  const topHeadVirtual = Math.max(4, STAGE_CY + relTop - headgearPad);
+  // .pet-wrap occupies bottom 46% of #stage; add 2.6% crisp gap for bubble tail
+  const pct = ((STAGE_H - topHeadVirtual) / STAGE_H) * 46 + 2.6;
+  return Math.round(Math.max(30, Math.min(46.5, pct)) * 10) / 10;
 }
 
 export function renderSkinToCanvas(
@@ -948,6 +981,80 @@ export function renderSkinToCanvas(
     drawSprite(resolveActivitySprite(skin, "accGoldHeadphones"), "on", CX, bodyTop + 14);
   } else if (wearHeadphones && skin.headphones && skin.sprites[skin.headphones]) {
     drawSprite(resolveSprite(skin, skin.headphones), "on", CX, CY);
+  }
+
+  // Call headset with boom microphone & live LED (adapts to every skin's exact opaque bounds!)
+  if (state.isInCall) {
+    const earX = bodyLeft - 2;
+    const earY = eyeY + 2;
+    // Crisp dark-slate pixel earcup hugging left edge of head
+    for (let dy = -6; dy <= 6; dy++) {
+      drawPx(earX - 2, earY + dy, "#0f172a");
+      drawPx(earX - 1, earY + dy, "#334155");
+      drawPx(earX, earY + dy, "#475569");
+      drawPx(earX + 1, earY + dy, "#1e293b");
+    }
+    drawPx(earX - 1, earY - 4, "#94a3b8");
+    drawPx(earX - 1, earY - 3, "#94a3b8");
+    // Thin pixel headband if no headphones already drawn
+    if (!wearHeadphones && state.equippedAccessory !== "gold_headphones") {
+      const bandTop = bodyTop - 3;
+      for (let y = bandTop; y <= earY - 6; y++) {
+        drawPx(earX - 1, y, "#0f172a");
+        drawPx(earX, y, "#334155");
+      }
+      for (let x = earX; x <= bodyRight; x++) {
+        const arch = x < earX + 5 || x > bodyRight - 5 ? 1 : 0;
+        drawPx(x, bandTop + arch, "#0f172a");
+        drawPx(x, bandTop + arch + 1, "#334155");
+      }
+    }
+    // Boom mic arm curving down-right from earcup toward mouth
+    const micTargetX = mouthX - 10;
+    const micTargetY = mouthY + 2;
+    const steps = 10;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const mx = Math.round(earX + (micTargetX - earX) * t);
+      const my = Math.round(earY + 5 + (micTargetY - (earY + 5)) * t + Math.sin(t * Math.PI) * 3);
+      drawPx(mx, my, "#0f172a");
+      drawPx(mx, my - 1, "#64748b");
+    }
+    // Foam mic tip + pulsing green ON-AIR LED
+    const ledOn = Math.sin(vfxTime * 6) > -0.2;
+    drawPixelBlock(micTargetX - 1, micTargetY - 2, 4, "#0f172a");
+    drawPixelBlock(micTargetX, micTargetY - 1, 2, "#334155");
+    drawPx(micTargetX + 2, micTargetY - 1, ledOn ? "#4ade80" : "#15803d");
+  }
+
+  // Easter egg punishment: pixel Windows cursor sticking out of mouth while chomping!
+  if (state.eatingCursor) {
+    const chompBob = Math.floor(vfxTime * 12) % 2 === 0 ? 0 : 2;
+    const cx0 = mouthX + 1;
+    const cy0 = mouthY - 2 + chompBob;
+    const cursorRows = [
+      "k........",
+      "kk.......",
+      "kwk......",
+      "kwwk.....",
+      "kwwwk....",
+      "kwwwwk...",
+      "kwwwwwk..",
+      "kwwwwwwk.",
+      "kwwwkkkk.",
+      "kwwk.....",
+      "kw.kwk...",
+      "k...kwk..",
+      ".....kk..",
+    ];
+    for (let r = 0; r < cursorRows.length; r++) {
+      const row = cursorRows[r];
+      for (let c = 0; c < row.length; c++) {
+        const ch = row[c];
+        if (ch === "k") drawPx(cx0 + c, cy0 + r, "#0b1120");
+        else if (ch === "w") drawPx(cx0 + c, cy0 + r, "#f8fafc");
+      }
+    }
   }
 
   if (state.equippedAccessory === "crown") {

@@ -3,13 +3,17 @@ use quick_xml::Reader;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter};
+
+use crate::storage::AppSettings;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WinNotification {
     pub id: i64,
     pub app_name: String,
+    pub primary_id: String,
     pub title: String,
     pub body: String,
 }
@@ -88,8 +92,26 @@ fn clean_app_name(raw: &str) -> String {
     if lower.contains("spotify") {
         return "Spotify".to_string();
     }
+    if lower.contains("claude") {
+        return "Claude".to_string();
+    }
+    if lower.contains("antigravity") {
+        return "Antigravity".to_string();
+    }
+    if lower.contains("cursor") {
+        return "Cursor".to_string();
+    }
+    if lower.contains("screensketch") {
+        return "Ножницы".to_string();
+    }
+    if lower.contains("lightshot") {
+        return "Lightshot".to_string();
+    }
     if lower.contains("vscode") || lower.contains("visual studio code") {
         return "VS Code".to_string();
+    }
+    if lower.contains("powershell") {
+        return "PowerShell".to_string();
     }
     if lower.contains("explorer") || lower.contains("windows.systemtoast") {
         return "Windows".to_string();
@@ -176,7 +198,7 @@ fn get_max_id(db_path: &PathBuf) -> i64 {
     .unwrap_or(0)
 }
 
-fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<WinNotification> {
+fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<(WinNotification, String)> {
     let Ok(conn) = open_wpn_readonly(db_path) else {
         return Vec::new();
     };
@@ -206,21 +228,38 @@ fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<WinNotificati
         let Some(payload) = payload_opt else {
             continue;
         };
-        let (title, body) = parse_toast_xml(&payload);
+        let (mut title, body) = parse_toast_xml(&payload);
         if title.is_empty() && body.is_empty() {
             continue;
         }
-        out.push(WinNotification {
-            id,
-            app_name: clean_app_name(&primary_id),
-            title,
-            body,
-        });
+        // Classic Win32 tray balloons get an auto-generated PrimaryId like "NotifyIconGeneratedAumid_12345"
+        // while the real app name is in the first <text> line (title)!
+        let app_name = if primary_id.to_lowercase().contains("notifyicongeneratedaumid") {
+            if !title.is_empty() && !body.is_empty() && title.chars().count() <= 32 {
+                let promoted = title.clone();
+                title.clear();
+                promoted
+            } else {
+                "Windows".to_string()
+            }
+        } else {
+            clean_app_name(&primary_id)
+        };
+        out.push((
+            WinNotification {
+                id,
+                app_name,
+                primary_id: primary_id.clone(),
+                title,
+                body,
+            },
+            primary_id,
+        ));
     }
     out
 }
 
-pub fn spawn_notification_watcher(app: AppHandle) {
+pub fn spawn_notification_watcher(app: AppHandle, settings: Arc<Mutex<AppSettings>>) {
     std::thread::spawn(move || {
         let Some(db_path) = wpn_db_path() else {
             return;
@@ -236,10 +275,18 @@ pub fn spawn_notification_watcher(app: AppHandle) {
             }
             last_mtime = current_mtime;
 
+            let replace_toasts = settings
+                .lock()
+                .map(|s| s.replace_windows_toasts)
+                .unwrap_or(false);
+
             let new_items = fetch_new_notifications(&db_path, last_id);
-            for notif in new_items {
+            for (notif, primary_id) in new_items {
                 if notif.id > last_id {
                     last_id = notif.id;
+                }
+                if replace_toasts {
+                    crate::win_monitor::suppress_app_banner_if_new(&primary_id);
                 }
                 let _ = app.emit("win-notification", &notif);
             }

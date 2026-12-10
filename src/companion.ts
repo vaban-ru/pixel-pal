@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import {
+  getBubbleBottomPercent,
   renderSkinToCanvas,
   validateSkinJson,
   type BodyFrameHint,
@@ -16,10 +17,12 @@ import type {
   ActivityState,
   AppSettings,
   AudioBeatPayload,
+  ClipboardHistoryPayload,
   ClipboardReactionPayload,
   CompanionMood,
   SkinJson,
   SkinRecord,
+  SystemEventPayload,
   WatcherDonePayload,
   WatcherStatusPayload,
   WinNotification,
@@ -34,6 +37,7 @@ const particlesEl = document.getElementById("particles") as HTMLDivElement;
 const bubbleEl = document.getElementById("bubble") as HTMLDivElement;
 const bubbleHeaderEl = document.getElementById("bubble-header") as HTMLDivElement;
 const bubbleBadgeEl = document.getElementById("bubble-badge") as HTMLSpanElement;
+const bubbleCopyEl = document.getElementById("bubble-copy") as HTMLButtonElement;
 const bubbleCloseEl = document.getElementById("bubble-close") as HTMLButtonElement;
 const bubbleSwatchEl = document.getElementById("bubble-swatch") as HTMLSpanElement;
 const bubbleTextEl = document.getElementById("bubble-text") as HTMLDivElement;
@@ -46,6 +50,15 @@ const mpTrackEl = document.getElementById("mp-track") as HTMLDivElement;
 const mpPrevBtn = document.getElementById("mp-prev") as HTMLButtonElement;
 const mpToggleBtn = document.getElementById("mp-toggle") as HTMLButtonElement;
 const mpNextBtn = document.getElementById("mp-next") as HTMLButtonElement;
+
+const pixelHubEl = document.getElementById("pixel-hub") as HTMLDivElement;
+const hubTabNotifsEl = document.getElementById("hub-tab-notifs") as HTMLButtonElement;
+const hubTabClipEl = document.getElementById("hub-tab-clip") as HTMLButtonElement;
+const hubSettingsEl = document.getElementById("hub-settings") as HTMLButtonElement;
+const hubCloseEl = document.getElementById("hub-close") as HTMLButtonElement;
+const hubListEl = document.getElementById("hub-list") as HTMLDivElement;
+const hubFooterEl = document.getElementById("hub-footer") as HTMLDivElement;
+const hubClearEl = document.getElementById("hub-clear") as HTMLButtonElement;
 
 let settings: AppSettings = {
   language: "ru",
@@ -141,6 +154,7 @@ let activityState: ActivityState = {
   isMusic: false,
   isWatching: false,
   isCleaning: false,
+  isInCall: false,
   appName: "",
   windowTitle: "",
   mediaTitle: "",
@@ -148,6 +162,8 @@ let activityState: ActivityState = {
   mediaPlaying: false,
   hasMediaSession: false,
 };
+let wasInCall = false;
+let callStartedAt = 0;
 let lastMusicNoteAt = 0;
 let lastDustAt = 0;
 let lastVibeSparkAt = 0;
@@ -178,7 +194,7 @@ function sayReaction(opts: {
   moodMs?: number;
 }): boolean {
   if (settings.dnd || sleeping || breakPhase !== "working") return false;
-  if (!opts.direct && bubbleKind !== "none") return false;
+  if (!opts.direct && (bubbleKind !== "none" || hubVisible || activityState.isInCall)) return false;
   const now = performance.now();
   const catCd = opts.cooldownMs ?? 120_000;
   const prevCat = reactionCooldownMap.get(opts.key) ?? 0;
@@ -212,8 +228,35 @@ let lastTrackedMediaTitle = "";
 const recentAppSwitches: number[] = [];
 let lastTrackedAppName = "";
 
-// Rapid poke streak
+// Rapid poke streak & 6 easter-egg punishments
 let recentPokeTimes: number[] = [];
+let eatingCursorUntil = 0;
+let runawayUntil = 0;
+let bsodUntil = 0;
+let strikeUntil = 0;
+type PunishmentKind = "eat_cursor" | "runaway" | "tiny" | "bsod" | "strike" | "meltdown";
+let lastPunishmentKind: PunishmentKind | null = null;
+
+// Right-click Pixel Hub state (Notifications + Clipboard History)
+interface NotifHistoryItem {
+  appName: string;
+  primaryId: string;
+  text: string;
+  timeStr: string;
+}
+interface ClipHistoryItem {
+  text: string;
+  timeStr: string;
+}
+let hubVisible = false;
+let hubTab: "notifs" | "clip" = "notifs";
+const notifHistory: NotifHistoryItem[] = [];
+const clipHistory: ClipHistoryItem[] = [];
+
+function formatNowHHMM(): string {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
 
 // Drag shake-to-dizzy detector
 let dragLastShakeX = 0;
@@ -257,9 +300,28 @@ let sleeping = false;
 
 // Bubble state
 let bubbleHideTimer: number | null = null;
-let bubbleKind: "none" | "notification" | "break" | "chat" | "update" | "drop_skin" | "drop_trash" =
-  "none";
+let bubbleAutoHideMs = 0;
+let bubbleHovered = false;
+let currentBubbleCopyText = "";
+let bubbleCopyResetTimer: number | null = null;
+let bubbleDownX = 0;
+let bubbleDownY = 0;
+let bubbleKind:
+  | "none"
+  | "notification"
+  | "achievement"
+  | "break"
+  | "chat"
+  | "update"
+  | "drop_skin"
+  | "drop_trash" = "none";
 let pendingUpdateDownloadUrl: string | null = null;
+let activeNotifTarget: { primaryId: string; appName: string } | null = null;
+
+const BUBBLE_ICON_COPY =
+  '<svg viewBox="0 0 10 10" shape-rendering="crispEdges" aria-hidden="true"><rect x="3" y="1" width="6" height="1" fill="currentColor"/><rect x="3" y="1" width="1" height="2" fill="currentColor"/><rect x="8" y="1" width="1" height="6" fill="currentColor"/><rect x="7" y="6" width="2" height="1" fill="currentColor"/><rect x="1" y="3" width="6" height="1" fill="currentColor"/><rect x="1" y="3" width="1" height="6" fill="currentColor"/><rect x="6" y="3" width="1" height="6" fill="currentColor"/><rect x="1" y="8" width="6" height="1" fill="currentColor"/></svg>';
+const BUBBLE_ICON_CHECK =
+  '<svg viewBox="0 0 10 10" shape-rendering="crispEdges" aria-hidden="true"><rect x="1" y="5" width="2" height="2" fill="currentColor"/><rect x="3" y="7" width="2" height="2" fill="currentColor"/><rect x="5" y="5" width="2" height="2" fill="currentColor"/><rect x="7" y="3" width="2" height="2" fill="currentColor"/><rect x="8" y="2" width="1" height="2" fill="currentColor"/></svg>';
 
 // Notification anti-spam grouping
 interface NotifGroup {
@@ -286,8 +348,13 @@ function applyCompanionLanguage() {
   const s = t();
   document.documentElement.lang = settings.language === "en" ? "en" : "ru";
   bubbleCloseEl.title = s.closeTooltip;
+  bubbleCopyEl.title = s.copyTooltip;
+  hubSettingsEl.title = s.hubSettingsTooltip;
+  hubCloseEl.title = s.closeTooltip;
+  hubClearEl.textContent = s.hubClear;
   btnBreakDone.textContent = s.btnBreakDone;
   btnBreakSnooze.textContent = s.btnBreakSnooze;
+  if (hubVisible) renderHubList();
 }
 
 const IDLE_SCENE_POOL: Array<{ kind: IdleSceneKind; durationMs: number }> = [
@@ -314,7 +381,26 @@ function spawnParticle(symbol: string, color: string) {
 
 let preferPropSide: "left" | "right" | undefined = undefined;
 
+function syncBubbleVerticalAnchor() {
+  const skinForLayout = previewDroppedSkin ? previewDroppedSkin.skin : activeSkin;
+  const wearingPhones =
+    !sleeping &&
+    !settings.dnd &&
+    (activityState.isMusic ||
+      activityState.activity === "music" ||
+      activityState.activity === "gaming");
+  const bottomPct = getBubbleBottomPercent(
+    skinForLayout,
+    achievements.equippedAccessory,
+    wearingPhones
+  );
+  bubbleEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
+  miniPlayerEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
+  pixelHubEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
+}
+
 async function updateOverlayPlacement() {
+  syncBubbleVerticalAnchor();
   try {
     const win = getCurrentWindow();
     const [pos, size, mon] = await Promise.all([
@@ -331,27 +417,34 @@ async function updateOverlayPlacement() {
     const isNearTop = pos.y < monTop - Math.round(12 * dpr);
     bubbleEl.classList.toggle("below", isNearTop);
     miniPlayerEl.classList.toggle("below", isNearTop);
+    pixelHubEl.classList.toggle("below", isNearTop);
 
     // Shift bubble & mini-player horizontally inside the 360px transparent window so they NEVER clip off screen edges!
     const winW = size.width;
-    const bubblePhysW = winW * 0.62;
-    const marginPhys = Math.round(10 * dpr);
-    const maxShiftPhys = Math.max(0, (winW - bubblePhysW) / 2 - Math.round(6 * dpr));
-    const centeredLeft = pos.x + (winW - bubblePhysW) / 2;
-    const centeredRight = centeredLeft + bubblePhysW;
+    const computeShift = (widthFraction: number) => {
+      const boxW = winW * widthFraction;
+      const marginPhys = Math.round(10 * dpr);
+      const maxShiftPhys = Math.max(0, (winW - boxW) / 2 - Math.round(6 * dpr));
+      const centeredLeft = pos.x + (winW - boxW) / 2;
+      const centeredRight = centeredLeft + boxW;
+      let shiftPhys = 0;
+      if (centeredRight > monRight - marginPhys) {
+        shiftPhys = monRight - marginPhys - centeredRight;
+      } else if (centeredLeft < monLeft + marginPhys) {
+        shiftPhys = monLeft + marginPhys - centeredLeft;
+      }
+      shiftPhys = Math.max(-maxShiftPhys, Math.min(maxShiftPhys, shiftPhys));
+      return Math.round(shiftPhys / dpr);
+    };
 
-    let shiftPhys = 0;
-    if (centeredRight > monRight - marginPhys) {
-      shiftPhys = monRight - marginPhys - centeredRight;
-    } else if (centeredLeft < monLeft + marginPhys) {
-      shiftPhys = monLeft + marginPhys - centeredLeft;
-    }
-    shiftPhys = Math.max(-maxShiftPhys, Math.min(maxShiftPhys, shiftPhys));
-    const shiftCss = Math.round(shiftPhys / dpr);
+    const shiftCss = computeShift(0.62);
 
     bubbleEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
     bubbleEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
+    miniPlayerEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
+    pixelHubEl.style.setProperty("--hub-shift-x", `${shiftCss}px`);
+    pixelHubEl.style.setProperty("--hub-tail-shift-x", `${shiftCss}px`);
 
     // Flip side props inward when companion sits near left or right edge of monitor
     const petCenterX = pos.x + winW / 2;
@@ -369,9 +462,160 @@ async function updateOverlayPlacement() {
 }
 
 function syncOverlayHitbox() {
-  const hasOverlay = bubbleKind !== "none" || miniPlayerVisible;
+  const hasOverlay = bubbleKind !== "none" || miniPlayerVisible || hubVisible;
   void invoke("set_bubble_visible", { visible: hasOverlay }).catch(() => {});
 }
+
+function renderHubList() {
+  const s = t();
+  hubTabNotifsEl.textContent =
+    notifHistory.length > 0 ? `${s.hubTabNotifs} (${notifHistory.length})` : s.hubTabNotifs;
+  hubTabClipEl.textContent =
+    clipHistory.length > 0 ? `${s.hubTabClip} (${clipHistory.length})` : s.hubTabClip;
+  hubTabNotifsEl.classList.toggle("active", hubTab === "notifs");
+  hubTabClipEl.classList.toggle("active", hubTab === "clip");
+  hubListEl.innerHTML = "";
+
+  if (hubTab === "notifs") {
+    hubFooterEl.classList.toggle("hidden", notifHistory.length === 0);
+    if (notifHistory.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "hub-empty";
+      empty.textContent = s.hubNotifsEmpty;
+      hubListEl.appendChild(empty);
+      return;
+    }
+    for (const item of notifHistory) {
+      const row = document.createElement("div");
+      row.className = "hub-item";
+      row.title = s.notifClickHint;
+
+      const body = document.createElement("div");
+      body.className = "hub-item-body";
+
+      const meta = document.createElement("div");
+      meta.className = "hub-item-meta";
+      const appSpan = document.createElement("span");
+      appSpan.textContent = item.appName;
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "hub-item-time";
+      timeSpan.textContent = item.timeStr;
+      meta.append(appSpan, timeSpan);
+
+      const textEl = document.createElement("div");
+      textEl.className = "hub-item-text";
+      textEl.textContent = item.text;
+
+      body.append(meta, textEl);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "hub-item-copy";
+      copyBtn.type = "button";
+      copyBtn.title = s.copyTooltip;
+      copyBtn.innerHTML = BUBBLE_ICON_COPY;
+      copyBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        try {
+          await invoke("copy_to_clipboard", { text: item.text });
+        } catch {
+          void navigator.clipboard.writeText(item.text).catch(() => {});
+        }
+        copyBtn.classList.add("copied");
+        copyBtn.innerHTML = BUBBLE_ICON_CHECK;
+        window.setTimeout(() => {
+          copyBtn.classList.remove("copied");
+          copyBtn.innerHTML = BUBBLE_ICON_COPY;
+        }, 1000);
+      });
+
+      row.addEventListener("click", () => {
+        closeHub();
+        void invoke("activate_notification_app", {
+          primaryId: item.primaryId,
+          appName: item.appName,
+        }).catch(() => {});
+      });
+
+      row.append(body, copyBtn);
+      hubListEl.appendChild(row);
+    }
+  } else {
+    hubFooterEl.classList.toggle("hidden", clipHistory.length === 0);
+    if (clipHistory.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "hub-empty";
+      empty.textContent = s.hubClipEmpty;
+      hubListEl.appendChild(empty);
+      return;
+    }
+    for (const item of clipHistory) {
+      const row = document.createElement("div");
+      row.className = "hub-item";
+      row.title = s.copyTooltip;
+
+      const body = document.createElement("div");
+      body.className = "hub-item-body";
+
+      const meta = document.createElement("div");
+      meta.className = "hub-item-meta";
+      const label = document.createElement("span");
+      label.textContent = s.hubTabClip;
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "hub-item-time";
+      timeSpan.textContent = item.timeStr;
+      meta.append(label, timeSpan);
+
+      const textEl = document.createElement("div");
+      textEl.className = "hub-item-text";
+      textEl.textContent = item.text;
+
+      body.append(meta, textEl);
+      row.appendChild(body);
+
+      row.addEventListener("click", async () => {
+        try {
+          await invoke("copy_to_clipboard", { text: item.text });
+        } catch {
+          void navigator.clipboard.writeText(item.text).catch(() => {});
+        }
+        row.classList.add("copied");
+        window.setTimeout(() => {
+          row.classList.remove("copied");
+          closeHub();
+        }, 420);
+      });
+
+      hubListEl.appendChild(row);
+    }
+  }
+}
+
+function openHub(tab?: "notifs" | "clip") {
+  if (tab) hubTab = tab;
+  if (bubbleKind !== "none" && bubbleKind !== "break") {
+    hideBubble();
+  }
+  hubVisible = true;
+  renderHubList();
+  pixelHubEl.classList.remove("hidden");
+  updateMiniPlayer();
+  syncOverlayHitbox();
+  void updateOverlayPlacement();
+}
+
+function closeHub() {
+  if (!hubVisible) return;
+  hubVisible = false;
+  pixelHubEl.classList.add("hidden");
+  updateMiniPlayer();
+  syncOverlayHitbox();
+}
+
+const MP_ICON_PAUSE =
+  '<svg viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true"><rect x="2" y="2" width="3" height="8" fill="currentColor"/><rect x="7" y="2" width="3" height="8" fill="currentColor"/></svg>';
+const MP_ICON_PLAY =
+  '<svg viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true"><rect x="3" y="2" width="2" height="8" fill="currentColor"/><rect x="5" y="3" width="2" height="6" fill="currentColor"/><rect x="7" y="4" width="2" height="4" fill="currentColor"/><rect x="9" y="5" width="1" height="2" fill="currentColor"/></svg>';
+let lastMpPlayingIcon: boolean | null = null;
 
 function updateMiniPlayer() {
   const isAsleep = sleeping || settings.dnd;
@@ -380,6 +624,7 @@ function updateMiniPlayer() {
     settings.miniPlayerEnabled &&
     activityState.hasMediaSession &&
     !isAsleep &&
+    !hubVisible &&
     bubbleKind === "none";
 
   if (shouldShow) {
@@ -387,7 +632,10 @@ function updateMiniPlayer() {
       .filter(Boolean)
       .join(" — ");
     mpTrackEl.textContent = label || "Media";
-    mpToggleBtn.textContent = activityState.mediaPlaying ? "⏸" : "▶";
+    if (lastMpPlayingIcon !== activityState.mediaPlaying) {
+      lastMpPlayingIcon = activityState.mediaPlaying;
+      mpToggleBtn.innerHTML = activityState.mediaPlaying ? MP_ICON_PAUSE : MP_ICON_PLAY;
+    }
     miniPlayerEl.classList.remove("hidden");
     void updateOverlayPlacement();
   } else {
@@ -415,10 +663,12 @@ function checkAndSaveAchievements(forceSave = false) {
     spawnParticle("✨", "#38bdf8");
     if (breakPhase === "working" && !settings.dnd) {
       showBubble({
-        kind: "chat",
+        kind: "achievement",
         badge: s.achievementBadge,
         text: s.achievementUnlocked(first.title[lang], first.accessoryName[lang]),
-        autoHideMs: 5200,
+        clickable: true,
+        clickTooltip: s.achievementClickHint,
+        autoHideMs: 6500,
       });
     }
     statsDirtySec = 0;
@@ -432,7 +682,14 @@ function checkAndSaveAchievements(forceSave = false) {
 }
 
 function showBubble(opts: {
-  kind: "notification" | "break" | "chat" | "update" | "drop_skin" | "drop_trash";
+  kind:
+    | "notification"
+    | "achievement"
+    | "break"
+    | "chat"
+    | "update"
+    | "drop_skin"
+    | "drop_trash";
   badge?: string;
   text: string;
   swatchColor?: string;
@@ -440,8 +697,14 @@ function showBubble(opts: {
   primaryLabel?: string;
   secondaryLabel?: string;
   escalated?: boolean;
+  bsod?: boolean;
+  clickable?: boolean;
+  clickTooltip?: string;
   autoHideMs?: number;
 }) {
+  if (hubVisible) {
+    closeHub();
+  }
   if (bubbleHideTimer !== null) {
     window.clearTimeout(bubbleHideTimer);
     bubbleHideTimer = null;
@@ -449,10 +712,22 @@ function showBubble(opts: {
   bubbleKind = opts.kind;
   updateMiniPlayer();
   syncOverlayHitbox();
-  bubbleEl.classList.remove("hidden", "escalated");
+  bubbleEl.classList.remove("hidden", "escalated", "clickable", "achievement", "bsod");
   void updateOverlayPlacement();
   if (opts.escalated) {
     bubbleEl.classList.add("escalated");
+  }
+  if (opts.kind === "achievement") {
+    bubbleEl.classList.add("achievement");
+  }
+  if (opts.bsod) {
+    bubbleEl.classList.add("bsod");
+  }
+  if (opts.clickable) {
+    bubbleEl.classList.add("clickable");
+    bubbleEl.title = opts.clickTooltip ?? "";
+  } else {
+    bubbleEl.title = "";
   }
   if (opts.badge) {
     bubbleHeaderEl.classList.remove("hidden");
@@ -467,6 +742,16 @@ function showBubble(opts: {
     bubbleSwatchEl.classList.add("hidden");
   }
   bubbleTextEl.textContent = opts.text;
+  currentBubbleCopyText = opts.text;
+  bubbleAutoHideMs = opts.autoHideMs && opts.autoHideMs > 0 ? opts.autoHideMs : 0;
+  if (bubbleCopyResetTimer !== null) {
+    window.clearTimeout(bubbleCopyResetTimer);
+    bubbleCopyResetTimer = null;
+  }
+  bubbleCopyEl.classList.remove("copied");
+  bubbleCopyEl.innerHTML = BUBBLE_ICON_COPY;
+  bubbleCopyEl.title = t().copyTooltip;
+
   if (opts.actions) {
     const s = t();
     btnBreakDone.textContent = opts.primaryLabel ?? s.btnBreakDone;
@@ -478,10 +763,10 @@ function showBubble(opts: {
 
   talkUntil = performance.now() + 1400;
 
-  if (opts.autoHideMs && opts.autoHideMs > 0) {
+  if (bubbleAutoHideMs > 0 && !bubbleHovered) {
     bubbleHideTimer = window.setTimeout(() => {
       hideBubble();
-    }, opts.autoHideMs);
+    }, bubbleAutoHideMs);
   }
 }
 
@@ -490,16 +775,21 @@ function hideBubble() {
     window.clearTimeout(bubbleHideTimer);
     bubbleHideTimer = null;
   }
+  bubbleAutoHideMs = 0;
+  currentBubbleCopyText = "";
+  window.getSelection()?.removeAllRanges();
   if (bubbleKind === "drop_skin") {
     previewDroppedSkin = null;
   }
   if (bubbleKind === "drop_trash") {
     pendingTrashPaths = null;
   }
+  activeNotifTarget = null;
   bubbleKind = "none";
   bubbleSwatchEl.classList.add("hidden");
   bubbleEl.classList.add("hidden");
-  bubbleEl.classList.remove("escalated");
+  bubbleEl.classList.remove("escalated", "clickable", "achievement", "bsod");
+  bubbleEl.title = "";
   updateMiniPlayer();
   syncOverlayHitbox();
 }
@@ -600,6 +890,20 @@ function handleWindowsNotification(notif: WinNotification) {
   const groupWindowMs = Math.max(1, settings.notificationGroupSec) * 1000;
   const bodyText = [notif.title, notif.body].filter(Boolean).join(": ");
 
+  // Save into local in-memory Notifications History (for Right-Click Pixel Hub)
+  notifHistory.unshift({
+    appName: notif.app_name,
+    primaryId: notif.primary_id ?? "",
+    text: bodyText || t().notifFallback,
+    timeStr: formatNowHHMM(),
+  });
+  if (notifHistory.length > 10) {
+    notifHistory.length = 10;
+  }
+  if (hubVisible && hubTab === "notifs") {
+    renderHubList();
+  }
+
   if (
     lastNotifGroup &&
     lastNotifGroup.appName === notif.app_name &&
@@ -634,10 +938,17 @@ function handleWindowsNotification(notif: WinNotification) {
   setTemporaryMood("surprised", 2400);
   spawnParticle("!", "#38bdf8");
 
+  activeNotifTarget = {
+    primaryId: notif.primary_id ?? "",
+    appName: notif.app_name,
+  };
+
   showBubble({
     kind: "notification",
     badge,
     text: bodyText || t().notifFallback,
+    clickable: true,
+    clickTooltip: t().notifClickHint,
     autoHideMs: Math.max(2, settings.notificationDurationSec) * 1000,
   });
 }
@@ -649,6 +960,8 @@ function applySettings(next: AppSettings) {
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
   const fontSize = Math.max(10, Math.min(22, settings.bubbleFontSize || 13));
   bubbleEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
+  miniPlayerEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
+  pixelHubEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
   void updateOverlayPlacement();
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
@@ -1041,8 +1354,18 @@ function animate(now: number) {
 
   // Strictly non-overlapping effective mood priority
   // Eyes stay OPEN during watching, music, gaming, reading, chatting (never watch movies with closed eyes!)
+  const isEatingCursor = now < eatingCursorUntil;
+  const isBsod = now < bsodUntil;
+  const isOnStrike = now < strikeUntil;
+
   let effectiveMood: CompanionMood;
-  if (breakPhase !== "working" || moodRevertAt > 0) {
+  if (isBsod) {
+    effectiveMood = "glitch";
+  } else if (isEatingCursor) {
+    effectiveMood = "smug";
+  } else if (isOnStrike) {
+    effectiveMood = "bored";
+  } else if (breakPhase !== "working" || moodRevertAt > 0) {
     effectiveMood = mood;
   } else if (isAsleep) {
     effectiveMood = "sleepy";
@@ -1113,7 +1436,10 @@ function animate(now: number) {
   // Gaze override
   let renderGazeX = currentGazeX;
   let renderGazeY = currentGazeY;
-  if (sceneGazeOverride) {
+  if (isOnStrike) {
+    renderGazeX = -0.95;
+    renderGazeY = 0.25;
+  } else if (sceneGazeOverride) {
     renderGazeX = sceneGazeOverride[0];
     renderGazeY = sceneGazeOverride[1];
   } else if (!isAsleep && activityState.activity === "reading" && !settings.followCursor) {
@@ -1124,14 +1450,17 @@ function animate(now: number) {
     renderGazeY = -0.55;
   }
 
+  const effectiveTalkPhase = isEatingCursor ? (Math.floor(now / 115) % 2) + 1 : talkPhase;
+  const effectiveBlinkStage: 0 | 1 | 2 = isBsod ? 2 : blinkStage;
+
   renderSkinToCanvas(
     ctx,
     previewDroppedSkin ? previewDroppedSkin.skin : activeSkin,
     {
       mood: effectiveMood,
-      blinking: blinkStage === 2,
-      blinkStage,
-      talkPhase,
+      blinking: effectiveBlinkStage === 2,
+      blinkStage: effectiveBlinkStage,
+      talkPhase: effectiveTalkPhase,
       gazeX: renderGazeX,
       gazeY: renderGazeY,
       bobY,
@@ -1155,6 +1484,8 @@ function animate(now: number) {
       isMusic: !isAsleep && activityState.isMusic,
       isWatching: !isAsleep && activityState.isWatching,
       isCleaning: !isAsleep && effectiveCleaning,
+      isInCall: !isAsleep && activityState.isInCall,
+      eatingCursor: isEatingCursor,
       isWatchingTask: !isAsleep && settings.watcherEnabled && watcherStatus.active,
       animFrame,
       audioBands: settings.audioReactive && !isAsleep ? audioBands : undefined,
@@ -1294,16 +1625,236 @@ window.addEventListener("mouseup", () => {
     }
     return;
   }
+async function leapAwayAcrossMonitor() {
+  try {
+    const win = getCurrentWindow();
+    const [pos, size, mon] = await Promise.all([
+      win.outerPosition(),
+      win.outerSize(),
+      currentMonitor(),
+    ]);
+    const dpr = window.devicePixelRatio || 1;
+    const monLeft = mon ? mon.position.x : 0;
+    const monTop = mon ? mon.position.y : 0;
+    const monW = mon ? mon.size.width : window.screen.availWidth * dpr;
+    const monH = mon ? mon.size.height : window.screen.availHeight * dpr;
+    const minX = monLeft + Math.round(16 * dpr);
+    const maxX = Math.max(minX, monLeft + monW - size.width - Math.round(16 * dpr));
+    const minY = monTop + Math.round(16 * dpr);
+    const maxY = Math.max(minY, monTop + monH - size.height - Math.round(52 * dpr));
+
+    // Jump toward the opposite side horizontally with a playful vertical hop
+    const midX = monLeft + monW / 2;
+    const dirX = pos.x + size.width / 2 > midX ? -1 : 1;
+    const jumpX = Math.round((240 + Math.random() * 200) * dpr) * dirX;
+    const jumpY = Math.round((Math.random() - 0.5) * 220 * dpr);
+    const nextX = Math.max(minX, Math.min(maxX, pos.x + jumpX));
+    const nextY = Math.max(minY, Math.min(maxY, pos.y + jumpY));
+    await win.setPosition(new PhysicalPosition(nextX, nextY));
+    void updateOverlayPlacement();
+  } catch {
+    // ignore
+  }
+}
+
+async function triggerPokePunishment() {
+  const s = t();
+  const now = performance.now();
+  recentPokeTimes = [];
+  const pool: PunishmentKind[] = ["eat_cursor", "runaway", "tiny", "bsod", "strike", "meltdown"];
+  const choices = pool.filter((k) => k !== lastPunishmentKind);
+  const pick = choices[Math.floor(Math.random() * choices.length)];
+  lastPunishmentKind = pick;
+
+  if (settings.soundEnabled && !settings.dnd) {
+    playBreakChime(true);
+  }
+
+  switch (pick) {
+    case "eat_cursor": {
+      eatingCursorUntil = now + 3500;
+      jumpUntil = now + 450;
+      spawnParticle("😈", "#fbbf24");
+      showBubble({
+        kind: "chat",
+        badge: s.punishBadge,
+        text: s.punishEatStart,
+        autoHideMs: 3600,
+      });
+      try {
+        const win = getCurrentWindow();
+        const [pos, size, mon] = await Promise.all([
+          win.outerPosition(),
+          win.outerSize(),
+          currentMonitor(),
+        ]);
+        const dpr = window.devicePixelRatio || 1;
+        const mouthX = Math.round(pos.x + size.width * 0.5);
+        const mouthY = Math.round(pos.y + size.height * 0.8);
+        const monCenter = mon ? mon.position.x + mon.size.width / 2 : mouthX;
+        const spitDx = mouthX > monCenter ? -Math.round(160 * dpr) : Math.round(160 * dpr);
+        void invoke("eat_cursor", { mouthX, mouthY, spitDx, durationMs: 3500 }).catch(() => {});
+      } catch {
+        // ignore
+      }
+      window.setTimeout(() => {
+        if (breakPhase === "working" && !settings.dnd) {
+          setTemporaryMood("smug", 2400);
+          showBubble({
+            kind: "chat",
+            badge: s.punishBadge,
+            text: s.punishEatSpit,
+            autoHideMs: 3600,
+          });
+        }
+      }, 3650);
+      break;
+    }
+    case "runaway": {
+      runawayUntil = now + 6500;
+      setTemporaryMood("angry", 6500);
+      jumpUntil = now + 600;
+      spawnParticle("💨", "#38bdf8");
+      await leapAwayAcrossMonitor();
+      showBubble({
+        kind: "chat",
+        badge: s.punishBadge,
+        text: s.punishRunaway,
+        autoHideMs: 4200,
+      });
+      break;
+    }
+    case "tiny": {
+      const savedScale = settings.scale;
+      const tinyScale = Math.max(0.55, Math.min(0.68, savedScale * 0.52));
+      setTemporaryMood("smug", 6200);
+      spawnParticle("🔬", "#38bdf8");
+      void invoke("set_temp_scale", { scale: tinyScale }).catch(() => {});
+      showBubble({
+        kind: "chat",
+        badge: s.punishBadge,
+        text: s.punishTiny,
+        autoHideMs: 5600,
+      });
+      window.setTimeout(() => {
+        void invoke("set_temp_scale", { scale: settings.scale }).catch(() => {});
+        void updateOverlayPlacement();
+        if (breakPhase === "working" && !settings.dnd) {
+          showBubble({
+            kind: "chat",
+            badge: s.punishBadge,
+            text: s.punishTinyBack,
+            autoHideMs: 3200,
+          });
+        }
+      }, 6000);
+      break;
+    }
+    case "bsod": {
+      bsodUntil = now + 5600;
+      shakeUntil = now + 600;
+      spawnParticle("💀", "#93c5fd");
+      showBubble({
+        kind: "chat",
+        badge: s.punishBsodBadge,
+        text: s.punishBsod,
+        bsod: true,
+        autoHideMs: 5500,
+      });
+      window.setTimeout(() => {
+        if (breakPhase === "working" && !settings.dnd) {
+          setTemporaryMood("suspicious", 2400);
+          showBubble({
+            kind: "chat",
+            badge: s.punishBadge,
+            text: s.punishBsodReboot,
+            autoHideMs: 3400,
+          });
+        }
+      }, 5750);
+      break;
+    }
+    case "strike": {
+      strikeUntil = now + 10000;
+      spawnParticle("🪧", "#fbbf24");
+      showBubble({
+        kind: "chat",
+        badge: s.punishBadge,
+        text: s.punishStrike,
+        autoHideMs: 5000,
+      });
+      window.setTimeout(() => {
+        if (breakPhase === "working" && !settings.dnd) {
+          setTemporaryMood("smug", 2200);
+          showBubble({
+            kind: "chat",
+            badge: s.punishBadge,
+            text: s.punishStrikeEnd,
+            autoHideMs: 3200,
+          });
+        }
+      }, 10100);
+      break;
+    }
+    case "meltdown": {
+      setTemporaryMood("glitch", 4200);
+      shakeUntil = now + 4000;
+      jumpUntil = now + 900;
+      for (const [sym, col] of [
+        ["💢", "#ef4444"],
+        ["⚡", "#facc15"],
+        ["🔥", "#fb923c"],
+        ["💥", "#f87171"],
+      ]) {
+        spawnParticle(sym, col);
+      }
+      showBubble({
+        kind: "chat",
+        badge: s.punishBadge,
+        text: s.punishMeltdown,
+        escalated: true,
+        autoHideMs: 4400,
+      });
+      break;
+    }
+  }
+}
+
   if (pointerDown) {
-    // Crisp sarcastic / grumpy poke reaction with spam escalation
     const now = performance.now();
+    // Ignore pokes while sleeping/dead in BSOD, on strike, or chomping cursor
+    if (now < bsodUntil || now < strikeUntil || now < eatingCursorUntil) {
+      pointerDown = false;
+      dragStarted = false;
+      return;
+    }
+    // If currently in Runaway mode, leap away again!
+    if (now < runawayUntil) {
+      pointerDown = false;
+      dragStarted = false;
+      spawnParticle("💨", "#38bdf8");
+      void leapAwayAcrossMonitor();
+      return;
+    }
+
     idleScene = "none";
     recentPokeTimes.push(now);
-    recentPokeTimes = recentPokeTimes.filter((ts) => now - ts <= 6500);
-    const isSpamPoke = recentPokeTimes.length >= 3;
+    recentPokeTimes = recentPokeTimes.filter((ts) => now - ts <= 8000);
+    const clickCount = recentPokeTimes.length;
+
+    // 8+ rapid clicks within 8s -> trigger rare Easter-Egg Punishment!
+    if (clickCount >= 8 && breakPhase === "working") {
+      pointerDown = false;
+      dragStarted = false;
+      void triggerPokePunishment();
+      return;
+    }
+
+    const isWarning = clickCount >= 5;
+    const isSpamPoke = clickCount >= 3;
     const pokeMood = isSpamPoke ? "angry" : POKE_MOODS[Math.floor(Math.random() * POKE_MOODS.length)];
     setTemporaryMood(pokeMood, isSpamPoke ? 3200 : 2400);
-    shakeUntil = now + (isSpamPoke ? 520 : 340);
+    shakeUntil = now + (isWarning ? 620 : isSpamPoke ? 520 : 340);
     triggerBlinkNow(now);
     const [sym, col] = POKE_PARTICLES[Math.floor(Math.random() * POKE_PARTICLES.length)];
     spawnParticle(sym, col);
@@ -1312,9 +1863,11 @@ window.addEventListener("mouseup", () => {
     }
     if (breakPhase === "working") {
       const s = t();
-      const phrase = isSpamPoke
-        ? pickPhrase("pokeSpam", s.pokeSpamPhrases)
-        : pickPhrase("poke", s.pokePhrases);
+      const phrase = isWarning
+        ? pickPhrase("pokeWarning", s.pokeWarningPhrases)
+        : isSpamPoke
+          ? pickPhrase("pokeSpam", s.pokeSpamPhrases)
+          : pickPhrase("poke", s.pokePhrases);
       showBubble({ kind: "chat", text: phrase, autoHideMs: 3000 });
     }
   }
@@ -1322,10 +1875,46 @@ window.addEventListener("mouseup", () => {
   dragStarted = false;
 });
 
-// Right-click opens settings
+// Right-click opens compact Pixel Hub (Notifications + Clipboard History + Settings button)
 petWrap.addEventListener("contextmenu", (e) => {
   e.preventDefault();
-  void invoke("open_settings");
+  if (hubVisible) {
+    closeHub();
+  } else {
+    openHub();
+  }
+});
+
+hubTabNotifsEl.addEventListener("click", () => {
+  hubTab = "notifs";
+  renderHubList();
+});
+
+hubTabClipEl.addEventListener("click", () => {
+  hubTab = "clip";
+  renderHubList();
+});
+
+hubSettingsEl.addEventListener("click", () => {
+  closeHub();
+  void invoke("open_settings").catch(() => {});
+});
+
+hubCloseEl.addEventListener("click", () => closeHub());
+
+hubClearEl.addEventListener("click", () => {
+  if (hubTab === "notifs") {
+    notifHistory.length = 0;
+  } else {
+    clipHistory.length = 0;
+  }
+  renderHubList();
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && hubVisible) {
+    closeHub();
+  }
 });
 
 // Ctrl + Wheel resizes companion
@@ -1345,7 +1934,80 @@ window.addEventListener(
   { passive: false }
 );
 
-bubbleCloseEl.addEventListener("click", () => hideBubble());
+bubbleCopyEl.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  const selText = window.getSelection()?.toString().trim() ?? "";
+  const toCopy = selText || currentBubbleCopyText || bubbleTextEl.textContent || "";
+  if (!toCopy) return;
+  try {
+    await invoke("copy_to_clipboard", { text: toCopy });
+  } catch {
+    try {
+      await navigator.clipboard.writeText(toCopy);
+    } catch {
+      return;
+    }
+  }
+  bubbleCopyEl.classList.add("copied");
+  bubbleCopyEl.innerHTML = BUBBLE_ICON_CHECK;
+  bubbleCopyEl.title = t().copiedTooltip;
+  if (bubbleCopyResetTimer !== null) {
+    window.clearTimeout(bubbleCopyResetTimer);
+  }
+  bubbleCopyResetTimer = window.setTimeout(() => {
+    bubbleCopyResetTimer = null;
+    bubbleCopyEl.classList.remove("copied");
+    bubbleCopyEl.innerHTML = BUBBLE_ICON_COPY;
+    bubbleCopyEl.title = t().copyTooltip;
+  }, 1200);
+});
+
+bubbleCloseEl.addEventListener("click", (e) => {
+  e.stopPropagation();
+  hideBubble();
+});
+
+bubbleEl.addEventListener("mouseenter", () => {
+  bubbleHovered = true;
+  if (bubbleHideTimer !== null) {
+    window.clearTimeout(bubbleHideTimer);
+    bubbleHideTimer = null;
+  }
+});
+
+bubbleEl.addEventListener("mouseleave", () => {
+  bubbleHovered = false;
+  if (bubbleKind !== "none" && bubbleAutoHideMs > 0 && bubbleHideTimer === null) {
+    const resumeMs = Math.min(bubbleAutoHideMs, 2200);
+    bubbleHideTimer = window.setTimeout(() => {
+      hideBubble();
+    }, resumeMs);
+  }
+});
+
+bubbleEl.addEventListener("mousedown", (e) => {
+  bubbleDownX = e.clientX;
+  bubbleDownY = e.clientY;
+});
+
+bubbleEl.addEventListener("click", (e) => {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("button")) return;
+
+  // Do not switch apps or close bubble when user is dragging/selecting text to copy
+  const moved = Math.hypot(e.clientX - bubbleDownX, e.clientY - bubbleDownY);
+  const selected = window.getSelection()?.toString().trim() ?? "";
+  if (moved >= 4 || selected.length > 0) return;
+
+  if (bubbleKind === "notification" && activeNotifTarget) {
+    const { primaryId, appName } = activeNotifTarget;
+    hideBubble();
+    void invoke("activate_notification_app", { primaryId, appName }).catch(() => {});
+  } else if (bubbleKind === "achievement") {
+    hideBubble();
+    void invoke("open_settings", { tab: "achievements" }).catch(() => {});
+  }
+});
 btnBreakDone.addEventListener("click", async () => {
   if (bubbleKind === "update" && pendingUpdateDownloadUrl) {
     const url = pendingUpdateDownloadUrl;
@@ -1651,6 +2313,19 @@ async function init() {
         currentActStreakSec = 0;
       }
 
+      // Rare spontaneous shower-thought / easter egg (subtle, 25 min cooldown, never during calls)
+      if (activeWorkSec > 0 && activeWorkSec % 60 === 0 && Math.random() < 0.08) {
+        sayReaction({
+          key: "easter_egg_thought",
+          badge: s.thoughtBadge,
+          text: pickPhrase("easterEgg", s.easterEggPhrases),
+          cooldownMs: 25 * 60_000,
+          autoHideMs: 4600,
+          mood: "wink",
+          moodMs: 2200,
+        });
+      }
+
       statsDirtySec += 1;
       checkAndSaveAchievements(statsDirtySec >= 30);
     }
@@ -1679,6 +2354,37 @@ async function init() {
     if (activityState.isCleaning && !prevCleaning) {
       achievements.stats.cleanCount += 1;
       checkAndSaveAchievements(true);
+    }
+
+    // Active Call join / end reactions (headset mic prop + stays polite during calls!)
+    if (activityState.isInCall && !wasInCall) {
+      wasInCall = true;
+      callStartedAt = now;
+      sayReaction({
+        key: "call_join",
+        badge: s.callBadge,
+        text: pickPhrase("callJoin", s.callJoinPhrases),
+        cooldownMs: 3 * 60_000,
+        autoHideMs: 4200,
+        direct: true,
+        mood: "wink",
+        moodMs: 2200,
+      });
+    } else if (!activityState.isInCall && wasInCall) {
+      wasInCall = false;
+      const callDur = now - callStartedAt;
+      if (callDur >= 30_000) {
+        sayReaction({
+          key: "call_end",
+          badge: s.callBadge,
+          text: pickPhrase("callEnd", s.callEndPhrases),
+          cooldownMs: 3 * 60_000,
+          autoHideMs: 4200,
+          direct: true,
+          mood: "happy",
+          moodMs: 2400,
+        });
+      }
     }
 
     const appLower = activityState.appName.toLowerCase();
@@ -1947,6 +2653,217 @@ async function init() {
         cooldownMs: 7 * 60_000,
         autoHideMs: 3400,
       });
+      return;
+    }
+
+    // 7. App-specific witty remarks (AI chats, GitHub, Terminal, Spreadsheets/Docs)
+    const isAiChat =
+      titleLower.includes("chatgpt") ||
+      titleLower.includes("perplexity") ||
+      titleLower.includes("deepseek") ||
+      titleLower.includes("gemini") ||
+      (appLower.includes("claude") && !titleLower.includes("code"));
+    if (isAiChat && activityState.appName !== prevApp) {
+      sayReaction({
+        key: "ai_chat_app",
+        badge: s.aiChatBadge,
+        text: pickPhrase("aiChat", s.aiChatPhrases),
+        cooldownMs: 8 * 60_000,
+        autoHideMs: 3800,
+        mood: "smug",
+        moodMs: 2200,
+      });
+      return;
+    }
+
+    if (titleLower.includes("github") && activityState.appName !== prevApp) {
+      sayReaction({
+        key: "github_app",
+        badge: s.githubBadge,
+        text: pickPhrase("githubPr", s.githubPrPhrases),
+        cooldownMs: 9 * 60_000,
+        autoHideMs: 3600,
+        mood: "thinking",
+        moodMs: 2200,
+      });
+      return;
+    }
+
+    const isTerminal =
+      appLower.includes("windowsterminal") ||
+      appLower.includes("powershell") ||
+      appLower.includes("pwsh") ||
+      appLower === "cmd" ||
+      appLower.includes("alacritty") ||
+      appLower.includes("wezterm");
+    if (isTerminal && activityState.appName !== prevApp) {
+      sayReaction({
+        key: "terminal_app",
+        badge: s.terminalBadge,
+        text: pickPhrase("terminal", s.terminalPhrases),
+        cooldownMs: 9 * 60_000,
+        autoHideMs: 3600,
+        mood: "smug",
+        moodMs: 2200,
+      });
+      return;
+    }
+
+    const isSpreadsheets =
+      appLower.includes("excel") ||
+      appLower.includes("winword") ||
+      appLower.includes("notion") ||
+      titleLower.includes("google sheets") ||
+      titleLower.includes("google таблицы");
+    if (isSpreadsheets && activityState.appName !== prevApp) {
+      sayReaction({
+        key: "spreadsheets_app",
+        badge: s.docsBadge,
+        text: pickPhrase("spreadsheets", s.spreadsheetsPhrases),
+        cooldownMs: 9 * 60_000,
+        autoHideMs: 3600,
+        mood: "thinking",
+        moodMs: 2200,
+      });
+    }
+  });
+
+  // Local in-memory Clipboard History for Right-Click Pixel Hub (secrets excluded in Rust!)
+  await listen<ClipboardHistoryPayload>("clipboard-history-add", (event) => {
+    const text = event.payload.text?.trim();
+    if (!text) return;
+    const existingIdx = clipHistory.findIndex((c) => c.text === text);
+    if (existingIdx !== -1) {
+      clipHistory.splice(existingIdx, 1);
+    }
+    clipHistory.unshift({ text, timeStr: formatNowHHMM() });
+    if (clipHistory.length > 8) {
+      clipHistory.length = 8;
+    }
+    if (hubVisible && hubTab === "clip") {
+      renderHubList();
+    }
+  });
+
+  // Laptop battery & USB / audio / HID device reactions
+  await listen<SystemEventPayload>("system-event", (event) => {
+    if (settings.dnd || breakPhase === "escalated") return;
+    if (bubbleKind !== "none" && bubbleKind !== "chat") return;
+    const { kind, detail } = event.payload;
+    const s = t();
+
+    const pickFn = (key: string, list: ReadonlyArray<(arg: string) => string>, arg: string) => {
+      const prev = lastPhraseIdxMap.get(key) ?? -1;
+      let idx = Math.floor(Math.random() * list.length);
+      if (list.length > 1 && idx === prev) idx = (idx + 1) % list.length;
+      lastPhraseIdxMap.set(key, idx);
+      return list[idx](arg);
+    };
+
+    switch (kind) {
+      case "battery_plugged":
+        setTemporaryMood("happy", 2600);
+        jumpUntil = performance.now() + 420;
+        spawnParticle("⚡", "#facc15");
+        showBubble({
+          kind: "chat",
+          badge: s.batteryBadge,
+          text: pickPhrase("batPlug", s.batteryPluggedPhrases),
+          autoHideMs: 3800,
+        });
+        break;
+      case "battery_unplugged":
+        setTemporaryMood("thinking", 2200);
+        spawnParticle("🔋", "#38bdf8");
+        showBubble({
+          kind: "chat",
+          badge: s.batteryBadge,
+          text: pickPhrase("batUnplug", s.batteryUnpluggedPhrases),
+          autoHideMs: 3600,
+        });
+        break;
+      case "battery_low":
+        setTemporaryMood("sad", 3400);
+        spawnParticle("🪫", "#f87171");
+        showBubble({
+          kind: "chat",
+          badge: s.batteryBadge,
+          text: pickFn("batLow", s.batteryLowPhrases, detail || "15"),
+          escalated: true,
+          autoHideMs: 5500,
+        });
+        break;
+      case "battery_full":
+        setTemporaryMood("excited", 2600);
+        jumpUntil = performance.now() + 500;
+        spawnParticle("⚡", "#4ade80");
+        showBubble({
+          kind: "chat",
+          badge: s.batteryBadge,
+          text: pickPhrase("batFull", s.batteryFullPhrases),
+          autoHideMs: 4000,
+        });
+        break;
+      case "usb_drive_in":
+        setTemporaryMood("excited", 2400);
+        spawnParticle("💾", "#38bdf8");
+        showBubble({
+          kind: "chat",
+          badge: s.usbBadge,
+          text: pickFn("usbIn", s.usbDriveInPhrases, detail || "USB"),
+          autoHideMs: 4000,
+        });
+        break;
+      case "usb_drive_out":
+        setTemporaryMood("wink", 2200);
+        spawnParticle("💾", "#94a3b8");
+        showBubble({
+          kind: "chat",
+          badge: s.usbBadge,
+          text: pickFn("usbOut", s.usbDriveOutPhrases, detail || "USB"),
+          autoHideMs: 3600,
+        });
+        break;
+      case "audio_device_in":
+        setTemporaryMood("happy", 2400);
+        spawnParticle("🎧", "#38bdf8");
+        showBubble({
+          kind: "chat",
+          badge: s.usbBadge,
+          text: pickPhrase("audIn", s.audioDeviceInPhrases),
+          autoHideMs: 3800,
+        });
+        break;
+      case "audio_device_out":
+        setTemporaryMood("surprised", 2400);
+        spawnParticle("🔇", "#fb923c");
+        showBubble({
+          kind: "chat",
+          badge: s.usbBadge,
+          text: pickPhrase("audOut", s.audioDeviceOutPhrases),
+          autoHideMs: 3800,
+        });
+        break;
+      case "device_connected":
+        setTemporaryMood("surprised", 2200);
+        spawnParticle("🔌", "#38bdf8");
+        showBubble({
+          kind: "chat",
+          badge: s.usbBadge,
+          text: pickPhrase("devIn", s.deviceInPhrases),
+          autoHideMs: 3600,
+        });
+        break;
+      case "device_disconnected":
+        setTemporaryMood("thinking", 2200);
+        spawnParticle("🔌", "#94a3b8");
+        showBubble({
+          kind: "chat",
+          badge: s.usbBadge,
+          text: pickPhrase("devOut", s.deviceOutPhrases),
+          autoHideMs: 3400,
+        });
+        break;
     }
   });
 
@@ -2070,36 +2987,331 @@ async function init() {
     }
   });
 
-  // Smart Clipboard reactions (#HEX color & Unix timestamp)
+  // Smart Clipboard reactions (colors, dates, math, JSON, JWT, Base64, Cron, IP, UUID, secrets, errors, screenshots...)
+  const formatRelDuration = (diffSec: number, isEn: boolean): string => {
+    const abs = Math.max(1, Math.abs(Math.round(diffSec)));
+    const days = Math.floor(abs / 86400);
+    const hrs = Math.floor((abs % 86400) / 3600);
+    const mins = Math.floor((abs % 3600) / 60);
+    if (days >= 1) return isEn ? `${days}d ${hrs}h` : `${days} д. ${hrs} ч.`;
+    if (hrs >= 1) return isEn ? `${hrs}h ${mins}m` : `${hrs} ч. ${mins} мин.`;
+    if (mins >= 1) return isEn ? `${mins}m` : `${mins} мин.`;
+    return isEn ? `${abs}s` : `${abs} сек.`;
+  };
+
+  const describeCron = (expr: string, isEn: boolean): string => {
+    const [m, h, dom, mon, dow] = expr.trim().split(/\s+/);
+    const pad2 = (n: string) => n.padStart(2, "0");
+    if (m === "*" && h === "*" && dom === "*" && mon === "*" && dow === "*") {
+      return isEn ? "Runs every minute" : "Каждую минуту";
+    }
+    if (m.startsWith("*/") && h === "*" && dom === "*" && mon === "*" && dow === "*") {
+      const step = m.slice(2);
+      return isEn ? `Every ${step} minutes` : `Каждые ${step} мин.`;
+    }
+    if (m === "0" && h.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
+      const step = h.slice(2);
+      return isEn ? `Every ${step} hours` : `Каждые ${step} ч.`;
+    }
+    if (/^\d+$/.test(m) && /^\d+$/.test(h) && dom === "*" && mon === "*") {
+      const time = `${pad2(h)}:${pad2(m)}`;
+      if (dow === "*") return isEn ? `Every day at ${time}` : `Каждый день в ${time}`;
+      if (dow === "1-5") return isEn ? `Weekdays at ${time}` : `По будням в ${time}`;
+      if (dow === "0,6" || dow === "6,0") return isEn ? `Weekends at ${time}` : `По выходным в ${time}`;
+      return isEn ? `At ${time} (day of week: ${dow})` : `В ${time} (день недели: ${dow})`;
+    }
+    if (/^\d+$/.test(m) && h === "*" && dom === "*" && mon === "*" && dow === "*") {
+      return isEn ? `Every hour at :${pad2(m)}` : `Каждый час в :${pad2(m)}`;
+    }
+    return isEn ? `Schedule: ${expr}` : `Расписание: ${expr}`;
+  };
+
   await listen<ClipboardReactionPayload>("clipboard-reaction", (event) => {
     if (!settings.clipboardHelper || settings.dnd || breakPhase !== "working") return;
-    const { kind, display, hexColor } = event.payload;
+    // Never overwrite important active bubbles (notifications, achievements, breaks, updates, drops)
+    if (bubbleKind !== "none" && bubbleKind !== "chat") return;
+
+    const { kind, raw, display, hexColor, detail } = event.payload;
     const s = t();
-    if (kind === "color" && hexColor) {
-      setTemporaryMood("wink", 2200);
-      spawnParticle("🎨", hexColor);
-      showBubble({
-        kind: "chat",
-        badge: s.clipColorBadge,
-        text: hexColor,
-        swatchColor: hexColor,
-        autoHideMs: 3800,
-      });
-    } else if (kind === "timestamp") {
-      const sec = Number(display);
-      if (Number.isFinite(sec)) {
-        const dt = new Date(sec * 1000);
-        const formatted = new Intl.DateTimeFormat(
-          settings.language === "en" ? "en-US" : "ru-RU",
-          { dateStyle: "medium", timeStyle: "medium" }
-        ).format(dt);
+    const isEn = settings.language === "en";
+    const locale = isEn ? "en-US" : "ru-RU";
+
+    switch (kind) {
+      case "color": {
+        if (!hexColor) return;
+        setTemporaryMood("wink", 2400);
+        spawnParticle("🎨", hexColor);
+        showBubble({
+          kind: "chat",
+          badge: s.clipColorBadge,
+          text: display || hexColor,
+          swatchColor: hexColor,
+          autoHideMs: 4200,
+        });
+        break;
+      }
+      case "timestamp": {
+        const sec = Number(display);
+        if (!Number.isFinite(sec)) return;
+        const formatted = new Intl.DateTimeFormat(locale, {
+          dateStyle: "medium",
+          timeStyle: "medium",
+        }).format(new Date(sec * 1000));
         setTemporaryMood("thinking", 2200);
         showBubble({
           kind: "chat",
           badge: s.clipTimestampBadge,
           text: formatted,
+          autoHideMs: 4600,
+        });
+        break;
+      }
+      case "secret": {
+        setTemporaryMood("suspicious", 2800);
+        spawnParticle("🔒", "#fbbf24");
+        showBubble({
+          kind: "chat",
+          badge: s.clipSecretBadge,
+          text:
+            display === "private_key"
+              ? s.clipSecretPrivateKey
+              : pickPhrase("clipSecret", s.clipSecretKey),
           autoHideMs: 4400,
         });
+        break;
+      }
+      case "jwt": {
+        if (detail) {
+          const expSec = Number(detail);
+          const diff = expSec - Math.floor(Date.now() / 1000);
+          const expired = diff <= 0;
+          setTemporaryMood(expired ? "suspicious" : "thinking", 2600);
+          spawnParticle(expired ? "⌛" : "🔑", expired ? "#f87171" : "#38bdf8");
+          showBubble({
+            kind: "chat",
+            badge: s.clipJwtBadge,
+            text: expired
+              ? s.clipJwtExpired(formatRelDuration(diff, isEn))
+              : s.clipJwtValid(formatRelDuration(diff, isEn)),
+            autoHideMs: 4600,
+          });
+        } else {
+          const count = display.replace("claims:", "");
+          setTemporaryMood("thinking", 2200);
+          showBubble({
+            kind: "chat",
+            badge: s.clipJwtBadge,
+            text: s.clipJwtClaims(count),
+            autoHideMs: 3800,
+          });
+        }
+        break;
+      }
+      case "shell_danger": {
+        setTemporaryMood("surprised", 3000);
+        jumpUntil = performance.now() + 420;
+        spawnParticle("⚠️", "#f87171");
+        const msg =
+          display === "rm_rf"
+            ? s.clipDangerRm
+            : display === "drop_db"
+              ? s.clipDangerDrop
+              : display === "git_force"
+                ? s.clipDangerForce
+                : s.clipDangerReset;
+        showBubble({
+          kind: "chat",
+          badge: s.clipDangerBadge,
+          text: msg,
+          autoHideMs: 4800,
+        });
+        break;
+      }
+      case "error": {
+        setTemporaryMood("sad", 2600);
+        spawnParticle("🐞", "#f87171");
+        showBubble({
+          kind: "chat",
+          badge: s.clipErrorBadge,
+          text: pickPhrase("clipError", s.clipErrorPhrases),
+          autoHideMs: 4200,
+        });
+        break;
+      }
+      case "uuid": {
+        setTemporaryMood("wink", 2200);
+        let text = s.clipUuidText(display);
+        if (detail) {
+          const sec = Number(detail);
+          if (Number.isFinite(sec)) {
+            const dt = new Intl.DateTimeFormat(locale, {
+              dateStyle: "short",
+              timeStyle: "medium",
+            }).format(new Date(sec * 1000));
+            text = s.clipUuidV7(dt);
+          }
+        }
+        showBubble({
+          kind: "chat",
+          badge: s.clipUuidBadge,
+          text,
+          autoHideMs: 4200,
+        });
+        break;
+      }
+      case "ip": {
+        setTemporaryMood("thinking", 2200);
+        const base =
+          display === "loopback"
+            ? s.clipIpLoopback
+            : display === "lan"
+              ? s.clipIpLan
+              : s.clipIpPublic;
+        let extra = "";
+        if (detail?.startsWith("cidr:")) {
+          const [, prefix, hosts] = detail.split(":");
+          const hostsFmt = Number(hosts).toLocaleString(locale);
+          extra = ` • ${s.clipIpCidr(prefix, hostsFmt)}`;
+        } else if (detail?.startsWith("port:")) {
+          extra = ` • ${s.clipIpPort(detail.slice(5))}`;
+        }
+        showBubble({
+          kind: "chat",
+          badge: s.clipIpBadge,
+          text: `${raw} — ${base}${extra}`,
+          autoHideMs: 4400,
+        });
+        break;
+      }
+      case "cron": {
+        setTemporaryMood("thinking", 2400);
+        spawnParticle("⏱️", "#38bdf8");
+        showBubble({
+          kind: "chat",
+          badge: s.clipCronBadge,
+          text: describeCron(display, isEn),
+          autoHideMs: 4600,
+        });
+        break;
+      }
+      case "math": {
+        setTemporaryMood("smug", 2400);
+        spawnParticle("✨", "#fbbf24");
+        const num = Number(display);
+        const niceNum = Number.isFinite(num)
+          ? num.toLocaleString(locale, { maximumFractionDigits: 4 })
+          : display;
+        const exprPreview = detail && detail.length <= 28 ? `${detail} = ` : "= ";
+        showBubble({
+          kind: "chat",
+          badge: s.clipMathBadge,
+          text: `${exprPreview}${niceNum}`,
+          autoHideMs: 4600,
+        });
+        break;
+      }
+      case "url": {
+        let badge = "URL";
+        let text = "";
+        let nextMood: CompanionMood = "wink";
+        if (display === "github") {
+          badge = "GitHub";
+          text = s.clipUrlGithub(detail ?? "GitHub");
+          spawnParticle("⭐", "#fbbf24");
+        } else if (display === "youtube") {
+          badge = "YouTube";
+          text = s.clipUrlYoutube;
+          nextMood = "happy";
+        } else if (display === "stackoverflow") {
+          badge = "StackOverflow";
+          text = s.clipUrlStackOverflow;
+          nextMood = "smug";
+        } else if (display === "localhost") {
+          badge = "Localhost";
+          text = s.clipUrlLocalhost(detail ?? "80");
+          nextMood = "happy";
+        } else if (display === "figma") {
+          badge = "Figma";
+          text = s.clipUrlFigma;
+          spawnParticle("🎨", "#a855f7");
+        } else if (display === "utm") {
+          badge = "UTM";
+          text = s.clipUrlUtm(detail ?? "site");
+          nextMood = "suspicious";
+        }
+        if (text) {
+          setTemporaryMood(nextMood, 2400);
+          showBubble({
+            kind: "chat",
+            badge,
+            text,
+            autoHideMs: 4000,
+          });
+        }
+        break;
+      }
+      case "json": {
+        const invalid = display === "invalid";
+        setTemporaryMood(invalid ? "suspicious" : "happy", 2400);
+        spawnParticle(invalid ? "✗" : "✓", invalid ? "#f87171" : "#4ade80");
+        const text =
+          display === "object"
+            ? s.clipJsonObj(detail ?? "0")
+            : display === "array"
+              ? s.clipJsonArr(detail ?? "0")
+              : s.clipJsonInvalid;
+        showBubble({
+          kind: "chat",
+          badge: s.clipJsonBadge,
+          text,
+          autoHideMs: 4200,
+        });
+        break;
+      }
+      case "base64": {
+        setTemporaryMood("wink", 2400);
+        showBubble({
+          kind: "chat",
+          badge: s.clipBase64Badge,
+          text: `→ ${display}`,
+          autoHideMs: 4600,
+        });
+        break;
+      }
+      case "lorem": {
+        setTemporaryMood("smug", 2200);
+        showBubble({
+          kind: "chat",
+          badge: s.clipLoremBadge,
+          text: pickPhrase("clipLorem", s.clipLoremPhrases),
+          autoHideMs: 3800,
+        });
+        break;
+      }
+      case "long_text": {
+        const charsNum = Number(display);
+        const wordsNum = Number(detail ?? "0");
+        const charsFmt = Number.isFinite(charsNum) ? charsNum.toLocaleString(locale) : display;
+        const wordsFmt = Number.isFinite(wordsNum) ? wordsNum.toLocaleString(locale) : detail ?? "0";
+        setTemporaryMood("surprised", 2200);
+        showBubble({
+          kind: "chat",
+          badge: s.clipLongTextBadge,
+          text: s.clipLongText(charsFmt, wordsFmt),
+          autoHideMs: 4000,
+        });
+        break;
+      }
+      case "image": {
+        setTemporaryMood("wink", 2200);
+        spawnParticle("📸", "#38bdf8");
+        showBubble({
+          kind: "chat",
+          badge: s.clipImageBadge,
+          text: s.clipImageText(display),
+          autoHideMs: 3600,
+        });
+        break;
       }
     }
   });
@@ -2111,6 +3323,7 @@ async function init() {
       unlocked: event.payload.unlocked ?? [],
       equippedAccessory: event.payload.equippedAccessory ?? null,
     };
+    syncBubbleVerticalAnchor();
   });
 
   await listen<WinNotification>("win-notification", (event) => {

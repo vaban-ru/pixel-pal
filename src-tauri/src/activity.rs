@@ -5,7 +5,11 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_ENUMERATE_SUB_KEYS, KEY_READ, REG_QWORD,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -23,6 +27,7 @@ pub struct ActivityPayload {
     pub is_music: bool,
     pub is_watching: bool,
     pub is_cleaning: bool,
+    pub is_in_call: bool,
     pub app_name: String,
     pub window_title: String,
     pub media_title: String,
@@ -66,6 +71,8 @@ pub struct ActivityTracker {
     cached_media: MediaInfo,
     last_media_poll: Instant,
     last_recycle_poll: Instant,
+    cached_mic_in_call: bool,
+    last_mic_poll: Instant,
 }
 
 impl ActivityTracker {
@@ -80,6 +87,8 @@ impl ActivityTracker {
             cached_media: MediaInfo::default(),
             last_media_poll: Instant::now() - Duration::from_secs(10),
             last_recycle_poll: Instant::now() - Duration::from_secs(10),
+            cached_mic_in_call: false,
+            last_mic_poll: Instant::now() - Duration::from_secs(10),
         }
     }
 
@@ -135,6 +144,12 @@ impl ActivityTracker {
             self.cached_media = query_playing_media();
         }
 
+        // 3. Active call / microphone check (~every 2.0s)
+        if now.duration_since(self.last_mic_poll) >= Duration::from_millis(2000) {
+            self.last_mic_poll = now;
+            self.cached_mic_in_call = is_call_mic_active();
+        }
+
         let recently_pressed = self
             .last_keypress
             .map(|t| now.duration_since(t) <= Duration::from_millis(1800))
@@ -183,6 +198,7 @@ impl ActivityTracker {
 
         let is_music = media_is_music || fg_is_music;
         let is_watching = fg_is_video || media_is_video;
+        let is_in_call = self.cached_mic_in_call || is_call_window(&app_lower, &title_lower);
 
         // Pick primary activity by priority
         let activity = if is_cleaning {
@@ -215,6 +231,7 @@ impl ActivityTracker {
             is_music,
             is_watching,
             is_cleaning,
+            is_in_call,
             app_name,
             window_title,
             media_title: self.cached_media.title.clone(),
@@ -223,6 +240,165 @@ impl ActivityTracker {
             has_media_session: self.cached_media.has_session,
         }
     }
+}
+
+fn is_call_window(app: &str, title: &str) -> bool {
+    if title.contains("zoom meeting")
+        || title.contains("zoom workplace")
+        || title.contains("google meet")
+        || title.contains("meet.google.com")
+        || title.contains("телемост")
+        || title.contains("telemost")
+        || title.contains("контур.толк")
+        || title.contains("jitsi meet")
+        || title.contains("whereby")
+        || title.contains("webex")
+    {
+        return true;
+    }
+    if app.contains("zoom") && (title.contains("meeting") || title.contains("конференц")) {
+        return true;
+    }
+    if (app.contains("teams") || app.contains("skype"))
+        && (title.contains("call") || title.contains("meeting") || title.contains("звонок") || title.contains("собрание"))
+    {
+        return true;
+    }
+    false
+}
+
+fn to_wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn read_reg_qword(hkey: HKEY, name: &str) -> Option<u64> {
+    let wname = to_wide_str(name);
+    let mut buf = [0u8; 8];
+    let mut len = 8u32;
+    let mut kind = REG_QWORD;
+    unsafe {
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok()
+            && len == 8
+        {
+            Some(u64::from_le_bytes(buf))
+        } else {
+            None
+        }
+    }
+}
+
+fn check_mic_consent_branch(subkey_path: &str) -> bool {
+    let wpath = to_wide_str(subkey_path);
+    let mut root = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wpath.as_ptr()),
+            0,
+            KEY_ENUMERATE_SUB_KEYS | KEY_READ,
+            &mut root,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut active_call = false;
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 512];
+            let mut name_len = name_buf.len() as u32;
+            let st = RegEnumKeyExW(
+                root,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            );
+            if st == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            idx += 1;
+            if !st.is_ok() || name_len == 0 {
+                if idx > 500 {
+                    break;
+                }
+                continue;
+            }
+            let child_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let low = child_name.to_lowercase();
+            // Skip non-call audio tools/recorders & container branch
+            if low == "nonpackaged"
+                || low.contains("obs64")
+                || low.contains("obs32")
+                || low.contains("audacity")
+                || low.contains("voicemod")
+                || low.contains("nvidia")
+                || low.contains("soundrecorder")
+                || low.contains("krisp")
+            {
+                continue;
+            }
+            // Only treat known comms/browser/call apps using mic as an active call
+            let looks_like_call_app = low.contains("discord")
+                || low.contains("zoom")
+                || low.contains("teams")
+                || low.contains("telegram")
+                || low.contains("skype")
+                || low.contains("slack")
+                || low.contains("whatsapp")
+                || low.contains("viber")
+                || low.contains("webex")
+                || low.contains("chrome")
+                || low.contains("msedge")
+                || low.contains("firefox")
+                || low.contains("brave")
+                || low.contains("opera")
+                || low.contains("yandex");
+            if !looks_like_call_app {
+                continue;
+            }
+
+            let child_full = format!("{subkey_path}\\{child_name}");
+            let wchild = to_wide_str(&child_full);
+            let mut child_key = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wchild.as_ptr()), 0, KEY_READ, &mut child_key)
+                .is_ok()
+            {
+                let start = read_reg_qword(child_key, "LastUsedTimeStart").unwrap_or(0);
+                let stop = read_reg_qword(child_key, "LastUsedTimeStop").unwrap_or(1);
+                let _ = RegCloseKey(child_key);
+                if start > 0 && stop == 0 {
+                    active_call = true;
+                    break;
+                }
+            }
+            if idx > 500 {
+                break;
+            }
+        }
+        let _ = RegCloseKey(root);
+        active_call
+    }
+}
+
+/// Checks Windows 11 microphone ConsentStore to detect active voice/video calls even in background.
+fn is_call_mic_active() -> bool {
+    const BASE: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
+    const NON_PACKAGED: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged";
+    check_mic_consent_branch(NON_PACKAGED) || check_mic_consent_branch(BASE)
 }
 
 fn query_recycle_bin_count() -> Option<i64> {

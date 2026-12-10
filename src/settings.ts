@@ -105,13 +105,24 @@ btnLangToggle?.addEventListener("click", () => {
 });
 
 // Tabs
+function switchToTab(tabId: string) {
+  const btn = document.querySelector<HTMLButtonElement>(`.nav-item[data-tab="${tabId}"]`);
+  const target = document.getElementById(`tab-${tabId}`);
+  if (!btn || !target) return;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  btn.classList.add("active");
+  target.classList.add("active");
+  if (tabId === "achievements") {
+    renderAchievementsGrid();
+  }
+}
+
 document.querySelectorAll<HTMLButtonElement>(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    const target = document.getElementById(`tab-${btn.dataset.tab}`);
-    target?.classList.add("active");
+    if (btn.dataset.tab) {
+      switchToTab(btn.dataset.tab);
+    }
   });
 });
 
@@ -852,6 +863,12 @@ async function init() {
       equippedAccessory: event.payload.equippedAccessory ?? null,
     };
     renderAchievementsGrid();
+  });
+
+  await listen<string>("settings-switch-tab", (event) => {
+    if (typeof event.payload === "string") {
+      switchToTab(event.payload);
+    }
   });
 
   requestAnimationFrame(animatePreview);

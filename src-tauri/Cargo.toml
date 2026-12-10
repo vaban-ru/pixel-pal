@@ -1,6 +1,6 @@
 [package]
 name = "pixel-pal"
-version = "1.5.3"
+version = "1.6.0"
 description = "Personal desktop pixel companion with break reminders and Windows notification reactions"
 authors = ["User"]
 edition = "2021"
@@ -22,8 +22,11 @@ rfd = "0.15"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

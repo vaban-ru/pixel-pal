@@ -29,7 +29,9 @@ Pixel Pal sits cleanly on top of your Windows desktop, tracks your cursor with i
 - **Real-time PC activity reactions** (native Win32 + Windows Media SMTC + WASAPI audio loopback, zero keylogging):
   - **Vibecoding** (Antigravity, Cursor, Windsurf, Claude Code, Codex, OpenCode, Aider, Cline, Kiro, Trae, etc.) — puts on dark neon shades, brews coffee, grooves with `✨ ⚡` sparks, and drops dry remarks about your prompts.
   - **Typing** — pulls out a mechanical keyboard after 2+ seconds of sustained typing and taps keys with alternating paws.
-  - **Music & Real-Time Audio Beat** (Spotify, Yandex Music, YouTube Music, AIMP, and any active Windows SMTC / system audio) — puts on headphones, bounces to the real WASAPI bass beat, draws a 5-bar pixel equalizer, floats `♪ ♫` notes, and reveals a **hover Mini-Player** (`⏮ ⏯ ⏭` + track title).
+  - **Music & Real-Time Audio Beat** (Spotify, Yandex Music, YouTube Music, AIMP, and any active Windows SMTC / system audio) — puts on headphones, bounces to the real WASAPI bass beat, draws a 5-bar pixel equalizer, floats `♪ ♫` notes, and reveals a **crisp pixel-art hover Mini-Player** with pixel SVG controls (`Prev / Play / Pause / Next` + track title).
+  - **Voice & Video Calls** (Discord, Zoom, Google Meet, Microsoft Teams, Telegram Call, Telemost — even in the background via Windows 11 mic usage) — puts on a pixel headset with a pulsing green mic LED, drops a witty call-start quip, stays quiet during the call, and comments when you hang up.
+  - **Laptop Battery & USB Devices** — reacts to charger plug/unplug, low battery (≤ 15%), full charge (100%), USB drives, headphones/audio endpoints, and newly connected USB devices.
   - **Deleting to Recycle Bin** — grabs a wooden broom and sweeps up after you with dust puffs.
   - **Watching video** (YouTube, Twitch, Netflix, VLC, MPV, etc.) — puts on retro 3D glasses, smiles with open eyes, and munches popcorn.
   - **Coding** (VS Code, JetBrains IDEs, terminals) — wears dev glasses and keeps a steaming coffee mug on the desk (plus types when you do).
@@ -39,14 +41,16 @@ Pixel Pal sits cleanly on top of your Windows desktop, tracks your cursor with i
 - **Smart Action-Chain Reactions & Rich Personality (RU + EN)**:
   - Reacts to **connected PC habits**: escaping from coding to YouTube/games/chat/docs/Recycle Bin, returning from videos/games back to code, coding or gaming with music, instant chat jump after a notification, rapid Alt-Tab bursts, long marathons, turbo typing, night-owl sessions, creative apps (Figma, Photoshop, Blender, Premiere, etc.), and time-of-day greetings.
   - **Shake-to-Dizzy**: grab and vigorously shake Pixel Pal with your mouse to make it dizzy with orbiting pixel stars and grumpy quips.
-  - **Sarcastic poke reactions** (with escalation when spammed), 3-stage natural blinking, dynamic pupil sizes (`S`/`M`/`L`), and cozy pillow sleep when idle.
+  - **Sarcastic poke reactions & 6 Easter-Egg Punishments**: escalates when spammed, and after 8+ rapid clicks triggers a random prank — **eating your cursor** (chomps it in its mouth for 3.5s, `Esc` releases immediately), **running away across the screen**, **shrinking to micro-size**, **fake pixel BSOD**, **10-second silent strike**, or **glitch meltdown**.
+  - **App-specific quips & random thoughts**: witty reactions to AI chats, GitHub, terminals, spreadsheets, and rare shower thoughts.
 - **Smart Extras & Achievements**:
   - **Drop Zone**: drag & drop any file onto Pixel Pal to move it to the Windows Recycle Bin (with confirmation), or drop a `.json` skin file for instant live try-on.
   - **Download & Heavy Process Watcher**: keeps watch with a magnifying glass during long browser downloads or heavy renders/builds (`ffmpeg`, `blender`, `cargo`, etc.) and notifies you when done.
-  - **Smart Clipboard Hints**: shows a color swatch when copying `#HEX` codes and readable local dates for Unix timestamps.
-  - **Unlockable Pixel Accessories**: earn achievements through daily PC habits and equip a Crown, Night Cap, Halo, Top Hat, Gold Headphones, or Deal-With-It Glasses on top of any skin.
+  - **Smart Clipboard Reactions (16 local detectors)**: live color swatches (`#HEX`, `rgb()`, `hsl()`), instant math calculator (`1920 * 1080`), Unix timestamps, JWT expiry check, secret/API-key guard (looks away, never leaks keys), dangerous shell/SQL warnings (`rm -rf`, `git push --force`, `DROP TABLE`), stack-trace sympathy, JSON validation, Base64 decode preview, Cron schedule decoder, IPv4/CIDR host count, UUID/UUIDv7 timestamp, notable URLs (GitHub/YouTube/StackOverflow/localhost/UTM), clipboard screenshot dimensions, Lorem Ipsum, and long-text word/char counter.
+  - **Right-Click Pixel Hub**: right-click the companion to open a crisp pixel popup with **Recent Notifications** (last 10, click to jump to the app or copy text), **Clipboard History** (last 8 non-secret items in 1 click), and a quick Settings gear button.
+  - **Unlockable Pixel Accessories**: earn achievements through daily PC habits (clicking an achievement bubble jumps straight to the Achievements tab) and equip a Crown, Night Cap, Halo, Top Hat, Gold Headphones, or Deal-With-It Glasses on top of any skin.
 - **Smart break reminders** — tracks real active PC time, auto-resets when you step away (configurable idle threshold up to 30 min), and delivers varied sarcastic reminders in soft and escalated modes.
-- **Windows notifications** — reads the local Windows notification database (`wpndatabase.db`) with anti-spam grouping, an app ignore list, and an optional setting to **replace native Windows toast popups** so only Pixel Pal displays them.
+- **Windows 11 notifications & unified pixel-art bubbles** — reads `wpndatabase.db` with anti-spam grouping, clean tray app names, per-app native Windows 11 banner suppression (`ShowBanner = 0`, cleanly restored on exit), **click-to-switch to the sending app**, selectable & 1-click copyable bubble text with hover-pause, and dynamic vertical anchoring right above each skin's head/hat.
 - **Multi-frame built-in & custom skins (`companion-skin/1` / `chip-skin/1`)** — 5 animated built-in characters (`base`, `idle2`, `bounce`, `happy`, `sleep`, `angry`), AI skin generator prompt, live JSON validator/preview, tight opaque-bounds prop alignment, and 1-click `.json` export.
 - **Native desktop UX**:
   - Drag anywhere on screen (position is remembered), resize smoothly with `Ctrl + Mouse Wheel`, and automatic **screen-edge shifting** so bubbles and side props never clip in screen corners.
@@ -65,7 +69,7 @@ Pixel Pal ships with 5 built-in pixel-art skins: **Clawd**, **Robo-cube**, **Cyb
 </div>
 
 Want your own character, pet, game hero, or anime mascot?
-1. Open the **Control Panel** (right-click the companion or use the system tray icon) → **Skins & Prompt**.
+1. Open the **Control Panel** (right-click the companion → **⚙**, or click the system tray icon) → **Skins & Prompt**.
 2. Click **Copy Prompt** and paste it into ChatGPT, Claude, or Gemini along with your character description (or reference image).
 3. Paste the generated JSON (or load a `.json` file) into the studio — Pixel Pal validates it in real time and shows a live animated preview.
 4. Click **Save & Apply** to install it, or click the **↓** button on any skin card to export and share it as `.json`!

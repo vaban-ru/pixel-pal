@@ -146,8 +146,33 @@ fn reset_window_position(app: AppHandle, state: State<'_, AppState>) -> Result<(
 }
 
 #[tauri::command]
-fn open_settings(app: AppHandle) {
+fn open_settings(app: AppHandle, tab: Option<String>) {
     show_settings_window(&app);
+    if let Some(tab_id) = tab {
+        if !tab_id.trim().is_empty() {
+            let _ = app.emit("settings-switch-tab", tab_id);
+        }
+    }
+}
+
+#[tauri::command]
+fn activate_notification_app(primary_id: String, app_name: String) -> Result<bool, String> {
+    win_monitor::activate_notification_app(&primary_id, &app_name)
+}
+
+#[tauri::command]
+fn copy_to_clipboard(text: String) -> Result<(), String> {
+    watcher::set_clipboard_text(&text)
+}
+
+#[tauri::command]
+fn eat_cursor(mouth_x: i32, mouth_y: i32, spit_dx: i32, duration_ms: u64) {
+    win_monitor::eat_cursor(mouth_x, mouth_y, spit_dx, duration_ms);
+}
+
+#[tauri::command]
+fn set_temp_scale(app: AppHandle, scale: f64) {
+    apply_main_window_scale(&app, scale);
 }
 
 #[tauri::command]
@@ -197,6 +222,7 @@ fn trigger_test_notification(app: AppHandle) {
     let sample = notifications::WinNotification {
         id: 0,
         app_name: "Telegram".to_string(),
+        primary_id: "Telegram.TelegramDesktop".to_string(),
         title: "Алексей".to_string(),
         body: "Привет! Пойдём пить кофе через 5 минут?".to_string(),
     };
@@ -551,9 +577,7 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let loaded = ensure_settings_loaded(&handle, &setup_settings, &setup_loaded);
-            if loaded.replace_windows_toasts {
-                let _ = win_monitor::set_windows_toasts_suppressed(true);
-            }
+            let _ = win_monitor::set_windows_toasts_suppressed(loaded.replace_windows_toasts);
 
             // Apply saved window size & position (or place in bottom-right of primary monitor on first launch)
             apply_main_window_scale(&handle, loaded.scale);
@@ -665,8 +689,8 @@ pub fn run() {
                 setup_dragging,
             );
             audio_beat::spawn_audio_beat_monitor(handle.clone(), setup_settings.clone());
-            watcher::spawn_watcher(handle.clone(), setup_settings);
-            notifications::spawn_notification_watcher(handle);
+            watcher::spawn_watcher(handle.clone(), setup_settings.clone());
+            notifications::spawn_notification_watcher(handle, setup_settings);
 
             Ok(())
         })
@@ -676,6 +700,10 @@ pub fn run() {
             save_window_position,
             reset_window_position,
             open_settings,
+            activate_notification_app,
+            copy_to_clipboard,
+            eat_cursor,
+            set_temp_scale,
             list_custom_skins,
             save_custom_skin,
             delete_custom_skin,
