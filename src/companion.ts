@@ -1,0 +1,769 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { renderSkinToCanvas } from "./skinEngine";
+import { loadAllSkins, BUILTIN_SKINS } from "./skins";
+import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
+import type {
+  ActivityState,
+  AppSettings,
+  CompanionMood,
+  SkinJson,
+  SkinRecord,
+  WinNotification,
+} from "./types";
+
+const canvas = document.getElementById("pet-canvas") as HTMLCanvasElement;
+const ctx = canvas.getContext("2d")!;
+const stageEl = document.getElementById("stage") as HTMLDivElement;
+const petWrap = document.getElementById("pet-wrap") as HTMLDivElement;
+const gearBtn = document.getElementById("gear-btn") as HTMLButtonElement;
+const particlesEl = document.getElementById("particles") as HTMLDivElement;
+
+const bubbleEl = document.getElementById("bubble") as HTMLDivElement;
+const bubbleHeaderEl = document.getElementById("bubble-header") as HTMLDivElement;
+const bubbleBadgeEl = document.getElementById("bubble-badge") as HTMLSpanElement;
+const bubbleCloseEl = document.getElementById("bubble-close") as HTMLButtonElement;
+const bubbleTextEl = document.getElementById("bubble-text") as HTMLDivElement;
+const bubbleActionsEl = document.getElementById("bubble-actions") as HTMLDivElement;
+const btnBreakDone = document.getElementById("btn-break-done") as HTMLButtonElement;
+const btnBreakSnooze = document.getElementById("btn-break-snooze") as HTMLButtonElement;
+
+let settings: AppSettings = {
+  activeSkinId: "clawd",
+  scale: 1.0,
+  opacity: 1.0,
+  followCursor: true,
+  hideInFullscreen: true,
+  dnd: false,
+  autostart: false,
+  breakIntervalMin: 45,
+  idleResetMin: 4,
+  escalateAfterMin: 5,
+  soundEnabled: true,
+  notificationsEnabled: true,
+  notificationDurationSec: 5,
+  notificationGroupSec: 4,
+  ignoredApps: [],
+  posX: null,
+  posY: null,
+};
+
+let allSkins: SkinRecord[] = [...BUILTIN_SKINS];
+let activeSkin: SkinJson = BUILTIN_SKINS[0].skin;
+
+// Animation & behavioral state
+let targetGazeX = 0;
+let targetGazeY = 0;
+let currentGazeX = 0;
+let currentGazeY = 0;
+
+let blinking = false;
+let nextBlinkAt = performance.now() + 2600;
+let blinkEndsAt = 0;
+
+let mood: CompanionMood = "neutral";
+let moodRevertAt = 0;
+let idleMood: CompanionMood = "neutral";
+let nextIdleMoodAt = performance.now() + 6500;
+let idleMoodEndsAt = 0;
+let talkUntil = 0;
+let jumpUntil = 0;
+let shakeUntil = 0;
+
+// Live Windows user activity state
+let activityState: ActivityState = {
+  activity: "idle",
+  isTyping: false,
+  isMusic: false,
+  isWatching: false,
+  isCleaning: false,
+  appName: "",
+  windowTitle: "",
+};
+let lastMusicNoteAt = 0;
+let lastDustAt = 0;
+let lastVibeSparkAt = 0;
+let lastVibeCommentAt = 0;
+let lastPokeIdx = -1;
+
+// Break timer state
+let activeWorkSec = 0;
+let breakPhase: "working" | "reminding" | "escalated" = "working";
+let reminderStartedAt = 0;
+let wasAwayForBreak = false;
+let sleeping = false;
+let lastZzzAt = 0;
+
+// Bubble state
+let bubbleHideTimer: number | null = null;
+let bubbleKind: "none" | "notification" | "break" | "chat" = "none";
+
+// Notification anti-spam grouping
+interface NotifGroup {
+  appName: string;
+  count: number;
+  lastText: string;
+  timestamp: number;
+}
+let lastNotifGroup: NotifGroup | null = null;
+
+const POKE_PHRASES = [
+  "Руки убери, я занят.",
+  "Чё тыкаешь? Я тебе не кнопка.",
+  "О, опять кликать начал. Работать не пробовал?",
+  "Да-да, очень смешно. Ещё раз ткнёшь — обижусь.",
+  "Хватит меня трогать, пиксели сотрёшь.",
+  "Серьёзно? Из всех окон ты решил потыкать в меня?",
+  "Отстань, я тут вообще-то занят делом.",
+  "Осторожнее, терпение у меня не бесконечное.",
+  "Ты меня проверяешь на прочность или просто скучаешь?",
+  "Ладно, потыкал — и хватит. Иди работай.",
+  "Меня не нажимать надо, а задачи закрывать.",
+  "Вот прям сейчас тебе срочно надо было на меня нажать, да?",
+];
+
+const POKE_MOODS: CompanionMood[] = ["angry", "suspicious", "bored", "smug", "angry"];
+const POKE_PARTICLES: Array<[string, string]> = [
+  ["💢", "#f87171"],
+  ["!", "#fb923c"],
+  ["...", "#94a3b8"],
+  ["⚡", "#facc15"],
+];
+
+const CLEANING_PHRASES = [
+  "Опять хлам выкинул? Ладно, подмету...",
+  "Убираюсь за тобой. Как обычно.",
+  "Чистота сама себя не наведёт, да?",
+];
+
+const VIBECODING_PHRASES = [
+  "О, вайбкодим? Только промпт нормально напиши.",
+  "Опять нейросеть за тебя работает? Уважаю.",
+  "Харнес открыт — можно попить кофе и посмотреть.",
+  "Вайбкодинг пошёл. Главное потом проверить, чё оно нагенерило.",
+];
+
+const IDLE_EMOTION_POOL: Array<{
+  mood: CompanionMood;
+  particle?: [string, string];
+  hop?: boolean;
+}> = [
+  { mood: "happy" },
+  { mood: "excited", particle: ["★", "#fbbf24"], hop: true },
+  { mood: "wink", particle: ["✨", "#7dd3fc"] },
+  { mood: "smug" },
+  { mood: "thinking", particle: ["...", "#94a3b8"] },
+  { mood: "bored" },
+  { mood: "sad" },
+  { mood: "suspicious", particle: ["?", "#facc15"] },
+  { mood: "surprised", particle: ["!", "#38bdf8"] },
+  { mood: "glitch", particle: ["⚡", "#a78bfa"] },
+  { mood: "dizzy", particle: ["~", "#38bdf8"] },
+  { mood: "yawn" },
+  { mood: "focus" },
+];
+
+function spawnParticle(symbol: string, color: string) {
+  const el = document.createElement("span");
+  el.className = "particle";
+  el.textContent = symbol;
+  el.style.color = color;
+  el.style.left = `${30 + Math.random() * 40}%`;
+  el.style.top = `${18 + Math.random() * 22}%`;
+  particlesEl.appendChild(el);
+  setTimeout(() => el.remove(), 1350);
+}
+
+function showBubble(opts: {
+  kind: "notification" | "break" | "chat";
+  badge?: string;
+  text: string;
+  actions?: boolean;
+  escalated?: boolean;
+  autoHideMs?: number;
+}) {
+  if (bubbleHideTimer !== null) {
+    window.clearTimeout(bubbleHideTimer);
+    bubbleHideTimer = null;
+  }
+  bubbleKind = opts.kind;
+  bubbleEl.classList.remove("hidden", "escalated");
+  if (opts.escalated) {
+    bubbleEl.classList.add("escalated");
+  }
+  if (opts.badge) {
+    bubbleHeaderEl.classList.remove("hidden");
+    bubbleBadgeEl.textContent = opts.badge;
+  } else {
+    bubbleHeaderEl.classList.add("hidden");
+  }
+  bubbleTextEl.textContent = opts.text;
+  if (opts.actions) {
+    bubbleActionsEl.classList.remove("hidden");
+  } else {
+    bubbleActionsEl.classList.add("hidden");
+  }
+
+  talkUntil = performance.now() + 1400;
+
+  if (opts.autoHideMs && opts.autoHideMs > 0) {
+    bubbleHideTimer = window.setTimeout(() => {
+      hideBubble();
+    }, opts.autoHideMs);
+  }
+}
+
+function hideBubble() {
+  if (bubbleHideTimer !== null) {
+    window.clearTimeout(bubbleHideTimer);
+    bubbleHideTimer = null;
+  }
+  bubbleKind = "none";
+  bubbleEl.classList.add("hidden");
+  bubbleEl.classList.remove("escalated");
+}
+
+function setTemporaryMood(nextMood: CompanionMood, durationMs: number) {
+  mood = nextMood;
+  moodRevertAt = durationMs > 0 ? performance.now() + durationMs : 0;
+}
+
+function triggerBreakReminder(escalated: boolean) {
+  breakPhase = escalated ? "escalated" : "reminding";
+  if (!escalated) {
+    reminderStartedAt = Date.now();
+  }
+  jumpUntil = performance.now() + (escalated ? 2500 : 1200);
+  setTemporaryMood(escalated ? "angry" : "surprised", 0);
+
+  if (settings.soundEnabled && !settings.dnd) {
+    playBreakChime(escalated);
+  }
+
+  showBubble({
+    kind: "break",
+    badge: escalated ? "Хватит сидеть!" : "Пора размяться",
+    text: escalated
+      ? "Ты сидишь уже слишком долго! Встань хотя бы на пару минут — спина скажет спасибо."
+      : `Прошло ${settings.breakIntervalMin} мин. Встань из-за компа, потянись и дай глазам отдохнуть!`,
+    actions: true,
+    escalated,
+  });
+}
+
+function resetBreakTimer(withPraise = false) {
+  activeWorkSec = 0;
+  breakPhase = "working";
+  reminderStartedAt = 0;
+  wasAwayForBreak = false;
+  if (bubbleKind === "break") {
+    hideBubble();
+  }
+  if (withPraise) {
+    setTemporaryMood("smug", 3200);
+    jumpUntil = performance.now() + 600;
+    showBubble({
+      kind: "chat",
+      badge: "О, вернулся",
+      text: "Ну наконец-то размялся. Таймер сбросил.",
+      autoHideMs: 3200,
+    });
+  } else {
+    mood = "neutral";
+    moodRevertAt = 0;
+  }
+}
+
+function snoozeBreak() {
+  breakPhase = "working";
+  // Set elapsed work time so reminder fires again in 10 minutes
+  const targetSec = settings.breakIntervalMin * 60;
+  activeWorkSec = Math.max(0, targetSec - 10 * 60);
+  hideBubble();
+  setTemporaryMood("neutral", 0);
+  showBubble({
+    kind: "chat",
+    text: "Хорошо, напомню через 10 минут!",
+    autoHideMs: 2200,
+  });
+}
+
+function handleWindowsNotification(notif: WinNotification) {
+  if (!settings.notificationsEnabled || settings.dnd) return;
+
+  const appLower = notif.app_name.toLowerCase();
+  if (
+    settings.ignoredApps.some(
+      (ignored) => ignored.trim() !== "" && appLower.includes(ignored.trim().toLowerCase())
+    )
+  ) {
+    return;
+  }
+
+  const now = Date.now();
+  const groupWindowMs = Math.max(1, settings.notificationGroupSec) * 1000;
+  const bodyText = [notif.title, notif.body].filter(Boolean).join(": ");
+
+  if (
+    lastNotifGroup &&
+    lastNotifGroup.appName === notif.app_name &&
+    now - lastNotifGroup.timestamp <= groupWindowMs
+  ) {
+    lastNotifGroup.count += 1;
+    lastNotifGroup.lastText = bodyText;
+    lastNotifGroup.timestamp = now;
+  } else {
+    lastNotifGroup = {
+      appName: notif.app_name,
+      count: 1,
+      lastText: bodyText,
+      timestamp: now,
+    };
+  }
+
+  // Do not overwrite an active escalated break reminder
+  if (breakPhase === "escalated") return;
+
+  const badge =
+    lastNotifGroup.count > 1
+      ? `${notif.app_name} • +${lastNotifGroup.count}`
+      : notif.app_name;
+
+  if (settings.soundEnabled && lastNotifGroup.count === 1) {
+    playNotificationPop();
+  }
+
+  jumpUntil = performance.now() + 550;
+  setTemporaryMood("surprised", 2400);
+  spawnParticle("!", "#38bdf8");
+
+  showBubble({
+    kind: "notification",
+    badge,
+    text: bodyText || "Новое уведомление",
+    autoHideMs: Math.max(2, settings.notificationDurationSec) * 1000,
+  });
+}
+
+function applySettings(next: AppSettings) {
+  settings = next;
+  stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
+  const found = allSkins.find((s) => s.id === settings.activeSkinId);
+  activeSkin = found ? found.skin : allSkins[0].skin;
+  if (!settings.followCursor) {
+    targetGazeX = 0;
+    targetGazeY = 0;
+  }
+}
+
+async function refreshSkins() {
+  allSkins = await loadAllSkins();
+  const found = allSkins.find((s) => s.id === settings.activeSkinId);
+  activeSkin = found ? found.skin : allSkins[0].skin;
+}
+
+// Resize canvas cleanly to match DPR
+function syncCanvasSize() {
+  const rect = petWrap.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(120, Math.floor(rect.width * dpr));
+  const h = Math.max(100, Math.floor(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+
+// Animation loop
+function animate(now: number) {
+  syncCanvasSize();
+
+  // Smooth gaze interpolation
+  currentGazeX += (targetGazeX - currentGazeX) * 0.16;
+  currentGazeY += (targetGazeY - currentGazeY) * 0.16;
+
+  // Natural blinking
+  if (!sleeping && breakPhase !== "escalated") {
+    if (!blinking && now >= nextBlinkAt) {
+      blinking = true;
+      blinkEndsAt = now + 130;
+    } else if (blinking && now >= blinkEndsAt) {
+      blinking = false;
+      const doubleBlink = Math.random() < 0.2;
+      nextBlinkAt = now + (doubleBlink ? 220 : 2400 + Math.random() * 3800);
+    }
+  } else {
+    blinking = false;
+  }
+
+  // Revert temporary mood
+  if (moodRevertAt > 0 && now >= moodRevertAt && breakPhase === "working") {
+    mood = sleeping ? "sleepy" : "neutral";
+    moodRevertAt = 0;
+  }
+
+  // Random idle emotions while hanging out
+  if (!sleeping && breakPhase === "working" && moodRevertAt === 0) {
+    if (idleMood !== "neutral" && now >= idleMoodEndsAt) {
+      idleMood = "neutral";
+      nextIdleMoodAt = now + 6500 + Math.random() * 8500;
+    } else if (idleMood === "neutral" && now >= nextIdleMoodAt) {
+      const candidates = IDLE_EMOTION_POOL.filter((e) => e.mood !== idleMood);
+      const pick = candidates[Math.floor(Math.random() * candidates.length)];
+      idleMood = pick.mood;
+      idleMoodEndsAt = now + 3400 + Math.random() * 3400;
+      if (pick.particle) {
+        spawnParticle(pick.particle[0], pick.particle[1]);
+      }
+      if (pick.hop) {
+        jumpUntil = now + 420;
+      }
+    }
+  } else {
+    idleMood = "neutral";
+  }
+
+  // Sleeping Zzz particles
+  if (sleeping && now - lastZzzAt > 1900) {
+    lastZzzAt = now;
+    spawnParticle("Z", "#94a3b8");
+  }
+
+  // Music notes while listening to music
+  if (
+    !sleeping &&
+    (activityState.isMusic || activityState.activity === "music") &&
+    now - lastMusicNoteAt > 1800
+  ) {
+    lastMusicNoteAt = now;
+    const note = Math.random() < 0.5 ? "♪" : "♫";
+    spawnParticle(note, "#7dd3fc");
+  }
+
+  // Dust / sparkles while cleaning up after recycle bin delete
+  if (!sleeping && activityState.isCleaning && now - lastDustAt > 950) {
+    lastDustAt = now;
+    spawnParticle(Math.random() < 0.5 ? "✨" : "💨", "#fbbf24");
+  }
+
+  // Chill neon sparkles while vibecoding in an AI harness
+  if (!sleeping && activityState.activity === "vibecoding" && now - lastVibeSparkAt > 2600) {
+    lastVibeSparkAt = now;
+    const sym = Math.random() < 0.5 ? "✨" : "⚡";
+    spawnParticle(sym, "#c084fc");
+  }
+
+  // Talking animation
+  const talkPhase = now < talkUntil ? (Math.floor(now / 120) % 2) + 1 : 0;
+
+  // Determine 2-frame prop animation speed based on current activity
+  let animPeriodMs = 450;
+  if (activityState.isCleaning) animPeriodMs = 190;
+  else if (activityState.isTyping) animPeriodMs = 110;
+  else if (activityState.activity === "gaming") animPeriodMs = 160;
+  else if (activityState.activity === "watching") animPeriodMs = 420;
+  else if (activityState.activity === "chatting") animPeriodMs = 320;
+  else if (activityState.activity === "reading") animPeriodMs = 900;
+  const animFrame = Math.floor(now / animPeriodMs) % 2;
+
+  // Breathing / jumping / shaking / musical groove motion
+  let bobY = Math.sin(now / 700) * 2.2;
+  let shakeX = 0;
+
+  if (now < jumpUntil) {
+    bobY -= Math.abs(Math.sin(now / 110)) * 12;
+  } else if (now < shakeUntil) {
+    shakeX = Math.sin(now / 42) * 3.0;
+  } else if (breakPhase === "escalated") {
+    bobY -= Math.abs(Math.sin(now / 180)) * 6;
+    shakeX = Math.sin(now / 55) * 2.2;
+  } else if (!sleeping && activityState.isCleaning) {
+    shakeX = Math.sin(now / 160) * 3.2;
+    bobY = Math.sin(now / 260) * 2.4;
+  } else if (!sleeping && (activityState.isMusic || activityState.activity === "music")) {
+    bobY = -Math.abs(Math.sin(now / 240)) * 4.5;
+    shakeX = Math.sin(now / 480) * 1.8;
+  } else if (!sleeping && activityState.activity === "vibecoding") {
+    bobY = Math.sin(now / 380) * 3.0;
+    shakeX = Math.sin(now / 760) * 1.1;
+  } else if (!sleeping && activityState.isTyping) {
+    bobY = Math.sin(now / 140) * 1.4;
+  } else if (idleMood === "glitch") {
+    shakeX = Math.sin(now / 35) * 2.0;
+  }
+
+  // Pick effective mood: break/temp mood > sleep > activity default > random idle mood
+  let effectiveMood: CompanionMood;
+  if (breakPhase !== "working" || moodRevertAt > 0) {
+    effectiveMood = mood;
+  } else if (sleeping) {
+    effectiveMood = "sleepy";
+  } else if (activityState.isCleaning) {
+    effectiveMood = "focus";
+  } else if (idleMood !== "neutral") {
+    effectiveMood = idleMood;
+  } else if (activityState.activity === "gaming") {
+    effectiveMood = "excited";
+  } else if (activityState.activity === "vibecoding") {
+    effectiveMood = "smug";
+  } else if (activityState.activity === "coding") {
+    effectiveMood = "focus";
+  } else if (activityState.activity === "watching") {
+    effectiveMood = "happy";
+  } else if (activityState.isMusic || activityState.activity === "music") {
+    effectiveMood = "happy";
+  } else {
+    effectiveMood = mood;
+  }
+
+  // Subtle gaze override for reading or thinking when cursor isn't driving
+  let renderGazeX = currentGazeX;
+  let renderGazeY = currentGazeY;
+  if (!sleeping && activityState.activity === "reading" && !settings.followCursor) {
+    renderGazeX = Math.sin(now / 900) * 0.7;
+    renderGazeY = 0.4;
+  } else if (effectiveMood === "thinking") {
+    renderGazeX = 0.6;
+    renderGazeY = -0.6;
+  }
+
+  renderSkinToCanvas(
+    ctx,
+    activeSkin,
+    {
+      mood: effectiveMood,
+      blinking,
+      talkPhase,
+      gazeX: renderGazeX,
+      gazeY: renderGazeY,
+      bobY,
+      shakeX,
+      activity: sleeping ? "idle" : activityState.activity,
+      isTyping: !sleeping && activityState.isTyping,
+      isMusic: !sleeping && activityState.isMusic,
+      isWatching: !sleeping && activityState.isWatching,
+      isCleaning: !sleeping && activityState.isCleaning,
+      animFrame,
+    },
+    canvas.width,
+    canvas.height
+  );
+
+  requestAnimationFrame(animate);
+}
+
+// Mouse drag vs click (petting)
+let pointerDown = false;
+let downX = 0;
+let downY = 0;
+let dragStarted = false;
+
+petWrap.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  if ((e.target as HTMLElement).closest("button")) return;
+  pointerDown = true;
+  dragStarted = false;
+  downX = e.screenX;
+  downY = e.screenY;
+});
+
+window.addEventListener("mousemove", async (e) => {
+  if (!pointerDown || dragStarted) return;
+  const dist = Math.hypot(e.screenX - downX, e.screenY - downY);
+  if (dist > 4) {
+    dragStarted = true;
+    pointerDown = false;
+    try {
+      const win = getCurrentWindow();
+      await win.startDragging();
+      const pos = await win.outerPosition();
+      await invoke("save_window_position", { x: pos.x, y: pos.y });
+    } catch {
+      // ignore drag errors
+    }
+  }
+});
+
+window.addEventListener("mouseup", () => {
+  if (pointerDown && !dragStarted) {
+    // Sarcastic / grumpy poke reaction
+    const pokeMood = POKE_MOODS[Math.floor(Math.random() * POKE_MOODS.length)];
+    setTemporaryMood(pokeMood, 2400);
+    shakeUntil = performance.now() + 380;
+    const [sym, col] = POKE_PARTICLES[Math.floor(Math.random() * POKE_PARTICLES.length)];
+    spawnParticle(sym, col);
+    if (settings.soundEnabled && !settings.dnd) {
+      playPetChirp();
+    }
+    if (breakPhase === "working") {
+      let idx = Math.floor(Math.random() * POKE_PHRASES.length);
+      if (idx === lastPokeIdx) idx = (idx + 1) % POKE_PHRASES.length;
+      lastPokeIdx = idx;
+      showBubble({ kind: "chat", text: POKE_PHRASES[idx], autoHideMs: 2800 });
+    }
+  }
+  pointerDown = false;
+  dragStarted = false;
+});
+
+// Right-click opens settings
+petWrap.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  void invoke("open_settings");
+});
+
+gearBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  void invoke("open_settings");
+});
+
+// Ctrl + Wheel resizes companion
+window.addEventListener(
+  "wheel",
+  (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.1 : -0.1;
+    const nextScale = Math.round(Math.max(0.5, Math.min(2.5, settings.scale + delta)) * 10) / 10;
+    if (nextScale !== settings.scale) {
+      const next = { ...settings, scale: nextScale };
+      settings = next;
+      void invoke("update_settings", { newSettings: next });
+    }
+  },
+  { passive: false }
+);
+
+bubbleCloseEl.addEventListener("click", () => hideBubble());
+btnBreakDone.addEventListener("click", () => resetBreakTimer(true));
+btnBreakSnooze.addEventListener("click", () => snoozeBreak());
+
+async function init() {
+  // Start rendering immediately with the default built-in skin
+  requestAnimationFrame(animate);
+
+  try {
+    allSkins = await loadAllSkins();
+    const initial = await invoke<AppSettings>("get_settings");
+    applySettings(initial);
+  } catch (err) {
+    console.error("Failed to load initial settings/skins:", err);
+  }
+
+  // Global cursor gaze tracking
+  await listen<{
+    x: number;
+    y: number;
+    winX: number;
+    winY: number;
+    winW: number;
+    winH: number;
+  }>("cursor-moved", (event) => {
+    if (!settings.followCursor || sleeping) return;
+    const { x, y, winX, winY, winW, winH } = event.payload;
+    const centerX = winX + winW / 2;
+    const centerY = winY + winH * 0.62;
+    const dx = x - centerX;
+    const dy = y - centerY;
+    const normDist = 360;
+    targetGazeX = Math.max(-1, Math.min(1, dx / normDist));
+    targetGazeY = Math.max(-1, Math.min(1, dy / normDist));
+  });
+
+  // 1-second idle & break timer tick
+  await listen<{ idleMs: number; fullscreen: boolean }>("idle-tick", (event) => {
+    const idleSec = event.payload.idleMs / 1000;
+    const idleResetSec = settings.idleResetMin * 60;
+
+    // Sleep mode after 90 seconds of inactivity
+    const nowSleeping = idleSec >= 90;
+    if (nowSleeping !== sleeping) {
+      sleeping = nowSleeping;
+      if (sleeping && breakPhase === "working") {
+        mood = "sleepy";
+      } else if (!sleeping && breakPhase === "working") {
+        mood = "neutral";
+      }
+    }
+
+    if (idleSec >= idleResetSec) {
+      // User actually stepped away!
+      if (activeWorkSec >= 60 || breakPhase !== "working") {
+        wasAwayForBreak = true;
+      }
+      activeWorkSec = 0;
+      if (breakPhase !== "working") {
+        breakPhase = "working";
+        hideBubble();
+      }
+      return;
+    }
+
+    // User just returned after stepping away
+    if (wasAwayForBreak && idleSec < 5) {
+      resetBreakTimer(true);
+      return;
+    }
+
+    if (settings.dnd) return;
+
+    // Count active time at PC
+    if (idleSec < 60) {
+      activeWorkSec += 1;
+    }
+
+    const limitSec = settings.breakIntervalMin * 60;
+    if (breakPhase === "working" && activeWorkSec >= limitSec) {
+      triggerBreakReminder(false);
+    } else if (breakPhase === "reminding" && reminderStartedAt > 0) {
+      const elapsedSinceRem = (Date.now() - reminderStartedAt) / 1000;
+      if (elapsedSinceRem >= settings.escalateAfterMin * 60) {
+        triggerBreakReminder(true);
+      }
+    }
+  });
+
+  await listen<ActivityState>("activity-changed", (event) => {
+    const prevCleaning = activityState.isCleaning;
+    const prevAct = activityState.activity;
+    activityState = event.payload;
+    if (activityState.isCleaning && !prevCleaning && breakPhase === "working" && !settings.dnd) {
+      const phrase = CLEANING_PHRASES[Math.floor(Math.random() * CLEANING_PHRASES.length)];
+      showBubble({ kind: "chat", badge: "Уборка", text: phrase, autoHideMs: 3200 });
+    } else if (
+      activityState.activity === "vibecoding" &&
+      prevAct !== "vibecoding" &&
+      breakPhase === "working" &&
+      !settings.dnd &&
+      performance.now() - lastVibeCommentAt > 90000
+    ) {
+      lastVibeCommentAt = performance.now();
+      const phrase = VIBECODING_PHRASES[Math.floor(Math.random() * VIBECODING_PHRASES.length)];
+      showBubble({ kind: "chat", badge: "Вайбкодинг", text: phrase, autoHideMs: 3400 });
+    }
+  });
+
+  await listen<WinNotification>("win-notification", (event) => {
+    handleWindowsNotification(event.payload);
+  });
+
+  await listen<AppSettings>("settings-updated", (event) => {
+    applySettings(event.payload);
+  });
+
+  await listen("skins-updated", async () => {
+    await refreshSkins();
+  });
+
+  await listen<boolean>("test-break", (event) => {
+    triggerBreakReminder(Boolean(event.payload));
+  });
+
+  await listen("break-reset", () => {
+    resetBreakTimer(false);
+    showBubble({ kind: "chat", text: "Таймер перерыва сброшен!", autoHideMs: 2200 });
+  });
+}
+
+void init();

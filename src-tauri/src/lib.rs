@@ -1,0 +1,413 @@
+mod activity;
+mod notifications;
+mod storage;
+mod win_monitor;
+
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use storage::{AppSettings, CustomSkinEntry};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent};
+
+struct AppState {
+    settings: Arc<Mutex<AppSettings>>,
+    settings_loaded: Arc<AtomicBool>,
+}
+
+fn ensure_settings_loaded(
+    app: &AppHandle,
+    settings: &Arc<Mutex<AppSettings>>,
+    settings_loaded: &Arc<AtomicBool>,
+) -> AppSettings {
+    let mut guard = settings.lock().unwrap();
+    if !settings_loaded.load(Ordering::Acquire) {
+        *guard = storage::load_settings(app);
+        settings_loaded.store(true, Ordering::Release);
+    }
+    guard.clone()
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorPayload {
+    x: i32,
+    y: i32,
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IdlePayload {
+    idle_ms: u64,
+    fullscreen: bool,
+}
+
+const BASE_WIN_W: f64 = 320.0;
+const BASE_WIN_H: f64 = 340.0;
+
+fn apply_main_window_scale(app: &AppHandle, scale: f64) {
+    let clamped = scale.clamp(0.5, 2.5);
+    if let Some(win) = app.get_webview_window("main") {
+        let w = (BASE_WIN_W * clamped).round();
+        let h = (BASE_WIN_H * clamped).round();
+        let _ = win.set_size(LogicalSize::new(w, h));
+    }
+}
+
+fn show_settings_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: State<'_, AppState>) -> AppSettings {
+    ensure_settings_loaded(&app, &state.settings, &state.settings_loaded)
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    new_settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let mut updated = new_settings;
+    updated.scale = updated.scale.clamp(0.5, 2.5);
+    updated.opacity = updated.opacity.clamp(0.25, 1.0);
+    updated.break_interval_min = updated.break_interval_min.clamp(1, 240);
+    updated.idle_reset_min = updated.idle_reset_min.clamp(1, 60);
+    updated.escalate_after_min = updated.escalate_after_min.clamp(1, 60);
+
+    storage::save_settings(&app, &updated)?;
+    {
+        let mut guard = state.settings.lock().unwrap();
+        *guard = updated.clone();
+    }
+    apply_main_window_scale(&app, updated.scale);
+    let _ = app.emit("settings-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn save_window_position(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    let updated = {
+        let mut guard = state.settings.lock().unwrap();
+        guard.pos_x = Some(x);
+        guard.pos_y = Some(y);
+        guard.clone()
+    };
+    storage::save_settings(&app, &updated)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_window_position(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.center();
+        if let Ok(pos) = win.outer_position() {
+            let updated = {
+                let mut guard = state.settings.lock().unwrap();
+                guard.pos_x = Some(pos.x);
+                guard.pos_y = Some(pos.y);
+                guard.clone()
+            };
+            storage::save_settings(&app, &updated)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    show_settings_window(&app);
+}
+
+#[tauri::command]
+fn list_custom_skins(app: AppHandle) -> Result<Vec<CustomSkinEntry>, String> {
+    storage::list_custom_skins(&app)
+}
+
+#[tauri::command]
+fn save_custom_skin(app: AppHandle, id: String, raw_json: String) -> Result<String, String> {
+    let saved_id = storage::save_custom_skin(&app, &id, &raw_json)?;
+    let _ = app.emit("skins-updated", &saved_id);
+    Ok(saved_id)
+}
+
+#[tauri::command]
+fn delete_custom_skin(app: AppHandle, id: String) -> Result<(), String> {
+    storage::delete_custom_skin(&app, &id)?;
+    let _ = app.emit("skins-updated", &id);
+    Ok(())
+}
+
+#[tauri::command]
+fn trigger_test_break(app: AppHandle, escalated: bool) {
+    let _ = app.emit("test-break", escalated);
+}
+
+#[tauri::command]
+fn trigger_test_notification(app: AppHandle) {
+    let sample = notifications::WinNotification {
+        id: 0,
+        app_name: "Telegram".to_string(),
+        title: "Алексей".to_string(),
+        body: "Привет! Пойдём пить кофе через 5 минут?".to_string(),
+    };
+    let _ = app.emit("win-notification", &sample);
+}
+
+#[tauri::command]
+fn reset_break_timer(app: AppHandle) {
+    let _ = app.emit("break-reset", ());
+}
+
+fn spawn_system_monitor(
+    app: AppHandle,
+    settings: Arc<Mutex<AppSettings>>,
+    user_hidden: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut last_cursor = (i32::MIN, i32::MIN);
+        let mut tick_count: u32 = 0;
+        let mut hidden_for_fs = false;
+        let mut tracker = activity::ActivityTracker::new();
+        let mut last_activity: Option<activity::ActivityPayload> = None;
+
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            tick_count = tick_count.wrapping_add(1);
+            tracker.poll_keyboard();
+
+            let (follow_cursor, hide_in_fs) = {
+                let s = settings.lock().unwrap();
+                (s.follow_cursor, s.hide_in_fullscreen)
+            };
+
+            if follow_cursor && !user_hidden.load(Ordering::Relaxed) && !hidden_for_fs {
+                let (cx, cy) = win_monitor::get_cursor_pos();
+                if (cx, cy) != last_cursor {
+                    last_cursor = (cx, cy);
+                    if let Some(win) = app.get_webview_window("main") {
+                        if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                            let _ = app.emit(
+                                "cursor-moved",
+                                CursorPayload {
+                                    x: cx,
+                                    y: cy,
+                                    win_x: pos.x,
+                                    win_y: pos.y,
+                                    win_w: size.width,
+                                    win_h: size.height,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Every ~250ms: user activity detection (typing, music, video, recycle bin, coding, etc.)
+            if tick_count % 5 == 0 {
+                let current = tracker.sample();
+                if last_activity.as_ref() != Some(&current) {
+                    last_activity = Some(current.clone());
+                    let _ = app.emit("activity-changed", &current);
+                }
+            }
+
+            // Every ~1 second: idle time & fullscreen check
+            if tick_count % 20 == 0 {
+                let idle_ms = win_monitor::get_idle_ms();
+                let fullscreen = win_monitor::is_fullscreen_app_active();
+
+                if hide_in_fs && !user_hidden.load(Ordering::Relaxed) {
+                    if fullscreen && !hidden_for_fs {
+                        hidden_for_fs = true;
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.hide();
+                        }
+                    } else if !fullscreen && hidden_for_fs {
+                        hidden_for_fs = false;
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                        }
+                    }
+                } else if !hide_in_fs && hidden_for_fs {
+                    hidden_for_fs = false;
+                    if !user_hidden.load(Ordering::Relaxed) {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                        }
+                    }
+                }
+
+                let _ = app.emit(
+                    "idle-tick",
+                    IdlePayload {
+                        idle_ms,
+                        fullscreen,
+                    },
+                );
+            }
+        }
+    });
+}
+
+fn setup_tray(
+    app: &AppHandle,
+    settings: Arc<Mutex<AppSettings>>,
+    user_hidden: Arc<AtomicBool>,
+) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "open_settings", "Настройки...", true, None::<&str>)?;
+    let dnd_item = MenuItem::with_id(app, "toggle_dnd", "Режим «Не беспокоить»", true, None::<&str>)?;
+    let reset_item =
+        MenuItem::with_id(app, "reset_break", "Сбросить таймер перерыва", true, None::<&str>)?;
+    let toggle_vis =
+        MenuItem::with_id(app, "toggle_visible", "Показать / Скрыть", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &dnd_item, &reset_item, &toggle_vis, &sep, &quit_item],
+    )?;
+
+    let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+
+    let settings_for_menu = settings.clone();
+    let hidden_for_menu = user_hidden.clone();
+
+    TrayIconBuilder::new()
+        .icon(icon)
+        .tooltip("Pixel Pal")
+        .menu(&menu)
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            "open_settings" => show_settings_window(app),
+            "toggle_dnd" => {
+                let updated = {
+                    let mut guard = settings_for_menu.lock().unwrap();
+                    guard.dnd = !guard.dnd;
+                    guard.clone()
+                };
+                let _ = storage::save_settings(app, &updated);
+                let _ = app.emit("settings-updated", &updated);
+            }
+            "reset_break" => {
+                let _ = app.emit("break-reset", ());
+            }
+            "toggle_visible" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let is_hidden = hidden_for_menu.load(Ordering::Relaxed);
+                    if is_hidden {
+                        hidden_for_menu.store(false, Ordering::Relaxed);
+                        let _ = win.show();
+                    } else {
+                        hidden_for_menu.store(true, Ordering::Relaxed);
+                        let _ = win.hide();
+                    }
+                }
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_settings_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let settings = Arc::new(Mutex::new(AppSettings::default()));
+    let settings_loaded = Arc::new(AtomicBool::new(false));
+    let user_hidden = Arc::new(AtomicBool::new(false));
+
+    let setup_settings = settings.clone();
+    let setup_loaded = settings_loaded.clone();
+    let setup_hidden = user_hidden.clone();
+
+    tauri::Builder::default()
+        .manage(AppState {
+            settings,
+            settings_loaded,
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let loaded = ensure_settings_loaded(&handle, &setup_settings, &setup_loaded);
+
+            // Apply saved window size & position (or place in bottom-right of primary monitor on first launch)
+            apply_main_window_scale(&handle, loaded.scale);
+            if let Some(win) = handle.get_webview_window("main") {
+                if let (Some(x), Some(y)) = (loaded.pos_x, loaded.pos_y) {
+                    let _ = win.set_position(PhysicalPosition::new(x, y));
+                } else if let Ok(Some(monitor)) = win.primary_monitor() {
+                    let mon_size = monitor.size();
+                    let mon_pos = monitor.position();
+                    let win_size = win.outer_size().unwrap_or(tauri::PhysicalSize::new(320, 340));
+                    let x = mon_pos.x + mon_size.width as i32 - win_size.width as i32 - 36;
+                    let y = mon_pos.y + mon_size.height as i32 - win_size.height as i32 - 72;
+                    let _ = win.set_position(PhysicalPosition::new(x, y));
+                } else {
+                    let _ = win.center();
+                }
+                let _ = win.show();
+            }
+
+            // Hide settings window on close instead of destroying it
+            if let Some(settings_win) = handle.get_webview_window("settings") {
+                let sw = settings_win.clone();
+                settings_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = sw.hide();
+                    }
+                });
+            }
+
+            setup_tray(&handle, setup_settings.clone(), setup_hidden.clone())?;
+            spawn_system_monitor(handle.clone(), setup_settings, setup_hidden);
+            notifications::spawn_notification_watcher(handle);
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            update_settings,
+            save_window_position,
+            reset_window_position,
+            open_settings,
+            list_custom_skins,
+            save_custom_skin,
+            delete_custom_skin,
+            trigger_test_break,
+            trigger_test_notification,
+            reset_break_timer,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

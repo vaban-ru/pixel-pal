@@ -1,0 +1,427 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { renderSkinToCanvas, SKIN_PROMPT, validateSkinJson } from "./skinEngine";
+import { loadAllSkins } from "./skins";
+import type { AppSettings, CompanionMood, SkinJson, SkinRecord } from "./types";
+
+let settings: AppSettings;
+let skins: SkinRecord[] = [];
+let draftSkin: SkinJson | null = null;
+let previewMood: CompanionMood = "neutral";
+
+const toastEl = document.getElementById("toast") as HTMLDivElement;
+let toastTimer: number | null = null;
+
+function showToast(msg: string) {
+  toastEl.textContent = msg;
+  toastEl.classList.remove("hidden");
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toastEl.classList.add("hidden"), 2500);
+}
+
+// Theme switcher (matches Vaban VPN Panel: system -> dark -> light)
+type ThemeMode = "system" | "dark" | "light";
+const THEME_KEY = "dc-theme-mode";
+const btnThemeToggle = document.getElementById("btn-theme-toggle") as HTMLButtonElement | null;
+const themeLabelEl = document.getElementById("theme-label") as HTMLSpanElement | null;
+
+function applyTheme(mode: ThemeMode) {
+  const root = document.documentElement;
+  if (mode === "system") {
+    root.removeAttribute("data-theme");
+  } else {
+    root.setAttribute("data-theme", mode);
+  }
+  localStorage.setItem(THEME_KEY, mode);
+  if (themeLabelEl) {
+    themeLabelEl.textContent =
+      mode === "light"
+        ? "Тема: светлая"
+        : mode === "dark"
+          ? "Тема: тёмная"
+          : "Тема: как в системе";
+  }
+}
+
+let themeMode: ThemeMode = (localStorage.getItem(THEME_KEY) as ThemeMode) || "system";
+if (themeMode !== "system" && themeMode !== "dark" && themeMode !== "light") {
+  themeMode = "system";
+}
+applyTheme(themeMode);
+
+btnThemeToggle?.addEventListener("click", () => {
+  themeMode = themeMode === "system" ? "dark" : themeMode === "dark" ? "light" : "system";
+  applyTheme(themeMode);
+});
+
+// Tabs
+document.querySelectorAll<HTMLButtonElement>(".nav-item").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    const target = document.getElementById(`tab-${btn.dataset.tab}`);
+    target?.classList.add("active");
+  });
+});
+
+// Controls
+const sidebarDnd = document.getElementById("sidebar-dnd") as HTMLInputElement;
+const skinGrid = document.getElementById("skin-grid") as HTMLDivElement;
+const btnCopyPrompt = document.getElementById("btn-copy-prompt") as HTMLButtonElement;
+const skinFileInput = document.getElementById("skin-file-input") as HTMLInputElement;
+const skinJsonInput = document.getElementById("skin-json-input") as HTMLTextAreaElement;
+const skinValidationEl = document.getElementById("skin-validation") as HTMLDivElement;
+const previewCanvas = document.getElementById("preview-canvas") as HTMLCanvasElement;
+const previewCtx = previewCanvas.getContext("2d")!;
+const btnSaveSkin = document.getElementById("btn-save-skin") as HTMLButtonElement;
+
+const breakInterval = document.getElementById("break-interval") as HTMLInputElement;
+const breakIntervalVal = document.getElementById("break-interval-val") as HTMLSpanElement;
+const idleReset = document.getElementById("idle-reset") as HTMLInputElement;
+const idleResetVal = document.getElementById("idle-reset-val") as HTMLSpanElement;
+const escalateAfter = document.getElementById("escalate-after") as HTMLInputElement;
+const escalateAfterVal = document.getElementById("escalate-after-val") as HTMLSpanElement;
+const soundEnabled = document.getElementById("sound-enabled") as HTMLInputElement;
+
+const notifEnabled = document.getElementById("notif-enabled") as HTMLInputElement;
+const notifDuration = document.getElementById("notif-duration") as HTMLInputElement;
+const notifDurationVal = document.getElementById("notif-duration-val") as HTMLSpanElement;
+const notifGroup = document.getElementById("notif-group") as HTMLInputElement;
+const notifGroupVal = document.getElementById("notif-group-val") as HTMLSpanElement;
+const ignoredApps = document.getElementById("ignored-apps") as HTMLInputElement;
+
+const scaleRange = document.getElementById("scale-range") as HTMLInputElement;
+const scaleVal = document.getElementById("scale-val") as HTMLSpanElement;
+const opacityRange = document.getElementById("opacity-range") as HTMLInputElement;
+const opacityVal = document.getElementById("opacity-val") as HTMLSpanElement;
+const followCursor = document.getElementById("follow-cursor") as HTMLInputElement;
+const hideFullscreen = document.getElementById("hide-fullscreen") as HTMLInputElement;
+const autostart = document.getElementById("autostart") as HTMLInputElement;
+
+async function commitSettings(patch: Partial<AppSettings>) {
+  settings = { ...settings, ...patch };
+  syncFormFromSettings();
+  try {
+    settings = await invoke<AppSettings>("update_settings", { newSettings: settings });
+  } catch (err) {
+    showToast(`Ошибка сохранения: ${String(err)}`);
+  }
+}
+
+function syncFormFromSettings() {
+  sidebarDnd.checked = settings.dnd;
+
+  breakInterval.value = String(settings.breakIntervalMin);
+  breakIntervalVal.textContent = `${settings.breakIntervalMin} мин`;
+  idleReset.value = String(settings.idleResetMin);
+  idleResetVal.textContent = `${settings.idleResetMin} мин`;
+  escalateAfter.value = String(settings.escalateAfterMin);
+  escalateAfterVal.textContent = `${settings.escalateAfterMin} мин`;
+  soundEnabled.checked = settings.soundEnabled;
+
+  notifEnabled.checked = settings.notificationsEnabled;
+  notifDuration.value = String(settings.notificationDurationSec);
+  notifDurationVal.textContent = `${settings.notificationDurationSec} сек`;
+  notifGroup.value = String(settings.notificationGroupSec);
+  notifGroupVal.textContent = `${settings.notificationGroupSec} сек`;
+  ignoredApps.value = settings.ignoredApps.join(", ");
+
+  scaleRange.value = String(settings.scale);
+  scaleVal.textContent = `${Math.round(settings.scale * 100)}%`;
+  opacityRange.value = String(settings.opacity);
+  opacityVal.textContent = `${Math.round(settings.opacity * 100)}%`;
+  followCursor.checked = settings.followCursor;
+  hideFullscreen.checked = settings.hideInFullscreen;
+  autostart.checked = settings.autostart;
+
+  document.querySelectorAll<HTMLDivElement>(".skin-card").forEach((el) => {
+    el.classList.toggle("active", el.dataset.skinId === settings.activeSkinId);
+  });
+}
+
+function renderSkinGrid() {
+  skinGrid.innerHTML = "";
+  for (const rec of skins) {
+    const card = document.createElement("div");
+    card.className = `skin-card ${rec.id === settings.activeSkinId ? "active" : ""}`;
+    card.dataset.skinId = rec.id;
+
+    const c = document.createElement("canvas");
+    c.width = 160;
+    c.height = 148;
+    const cctx = c.getContext("2d")!;
+    renderSkinToCanvas(
+      cctx,
+      rec.skin,
+      {
+        mood: "neutral",
+        blinking: false,
+        talkPhase: 0,
+        gazeX: 0,
+        gazeY: 0,
+        bobY: 0,
+        shakeX: 0,
+      },
+      c.width,
+      c.height
+    );
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "skin-name";
+    nameEl.textContent = rec.name;
+
+    const tagEl = document.createElement("div");
+    tagEl.className = "skin-tag";
+    tagEl.textContent = rec.builtin ? "Встроенный" : "Свой скин";
+
+    card.appendChild(c);
+    card.appendChild(nameEl);
+    card.appendChild(tagEl);
+
+    if (!rec.builtin) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "skin-del";
+      delBtn.title = "Удалить скин";
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await invoke("delete_custom_skin", { id: rec.id });
+        if (settings.activeSkinId === rec.id) {
+          await commitSettings({ activeSkinId: skins[0].id });
+        }
+        skins = await loadAllSkins();
+        renderSkinGrid();
+        showToast(`Скин «${rec.name}» удалён`);
+      });
+      card.appendChild(delBtn);
+    }
+
+    card.addEventListener("click", () => {
+      void commitSettings({ activeSkinId: rec.id });
+    });
+
+    skinGrid.appendChild(card);
+  }
+}
+
+// Skin Studio live validation & preview
+function evaluateDraftJson() {
+  const raw = skinJsonInput.value.trim();
+  if (!raw) {
+    draftSkin = null;
+    btnSaveSkin.disabled = true;
+    skinValidationEl.className = "validation-box hidden";
+    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+    return;
+  }
+
+  const res = validateSkinJson(raw);
+  if (res.valid && res.skin) {
+    draftSkin = res.skin;
+    btnSaveSkin.disabled = false;
+    const warnText = res.warnings.length ? ` (предупреждений: ${res.warnings.length})` : "";
+    skinValidationEl.className = "validation-box ok";
+    skinValidationEl.textContent = `✓ Скин «${res.skin.name}» валиден и готов к установке!${warnText}`;
+  } else {
+    draftSkin = null;
+    btnSaveSkin.disabled = true;
+    skinValidationEl.className = "validation-box error";
+    skinValidationEl.innerHTML = res.errors.map((e) => `• ${e}`).join("<br>");
+  }
+}
+
+function animatePreview(now: number) {
+  const skinToShow = draftSkin ?? skins.find((s) => s.id === settings?.activeSkinId)?.skin;
+  if (skinToShow) {
+    const gx = Math.sin(now / 1300) * 0.65;
+    const gy = Math.cos(now / 1700) * 0.35;
+    const bobY = Math.sin(now / 700) * 2;
+    renderSkinToCanvas(
+      previewCtx,
+      skinToShow,
+      {
+        mood: previewMood,
+        blinking: false,
+        talkPhase: 0,
+        gazeX: gx,
+        gazeY: gy,
+        bobY,
+        shakeX: 0,
+      },
+      previewCanvas.width,
+      previewCanvas.height
+    );
+  }
+  requestAnimationFrame(animatePreview);
+}
+
+// Event listeners
+btnCopyPrompt.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(SKIN_PROMPT);
+    showToast("Промпт скопирован! Вставь его в любую нейросеть.");
+  } catch {
+    // Fallback
+    const ta = document.createElement("textarea");
+    ta.value = SKIN_PROMPT;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    showToast("Промпт скопирован!");
+  }
+});
+
+skinJsonInput.addEventListener("input", () => evaluateDraftJson());
+
+skinFileInput.addEventListener("change", async () => {
+  const file = skinFileInput.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  skinJsonInput.value = text;
+  evaluateDraftJson();
+  skinFileInput.value = "";
+});
+
+document.querySelectorAll<HTMLButtonElement>(".mood-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mood-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    previewMood = btn.dataset.mood as CompanionMood;
+  });
+});
+
+btnSaveSkin.addEventListener("click", async () => {
+  if (!draftSkin) return;
+  try {
+    const savedId = await invoke<string>("save_custom_skin", {
+      id: draftSkin.id,
+      rawJson: JSON.stringify(draftSkin),
+    });
+    skins = await loadAllSkins();
+    await commitSettings({ activeSkinId: savedId });
+    renderSkinGrid();
+    skinJsonInput.value = "";
+    evaluateDraftJson();
+    showToast(`Скин «${draftSkin.name}» сохранён и применён!`);
+  } catch (err) {
+    showToast(`Ошибка сохранения скина: ${String(err)}`);
+  }
+});
+
+sidebarDnd.addEventListener("change", () => void commitSettings({ dnd: sidebarDnd.checked }));
+breakInterval.addEventListener("input", () => {
+  breakIntervalVal.textContent = `${breakInterval.value} мин`;
+});
+breakInterval.addEventListener("change", () =>
+  void commitSettings({ breakIntervalMin: Number(breakInterval.value) })
+);
+
+idleReset.addEventListener("input", () => {
+  idleResetVal.textContent = `${idleReset.value} мин`;
+});
+idleReset.addEventListener("change", () =>
+  void commitSettings({ idleResetMin: Number(idleReset.value) })
+);
+
+escalateAfter.addEventListener("input", () => {
+  escalateAfterVal.textContent = `${escalateAfter.value} мин`;
+});
+escalateAfter.addEventListener("change", () =>
+  void commitSettings({ escalateAfterMin: Number(escalateAfter.value) })
+);
+
+soundEnabled.addEventListener("change", () =>
+  void commitSettings({ soundEnabled: soundEnabled.checked })
+);
+
+notifEnabled.addEventListener("change", () =>
+  void commitSettings({ notificationsEnabled: notifEnabled.checked })
+);
+notifDuration.addEventListener("input", () => {
+  notifDurationVal.textContent = `${notifDuration.value} сек`;
+});
+notifDuration.addEventListener("change", () =>
+  void commitSettings({ notificationDurationSec: Number(notifDuration.value) })
+);
+notifGroup.addEventListener("input", () => {
+  notifGroupVal.textContent = `${notifGroup.value} сек`;
+});
+notifGroup.addEventListener("change", () =>
+  void commitSettings({ notificationGroupSec: Number(notifGroup.value) })
+);
+ignoredApps.addEventListener("change", () => {
+  const list = ignoredApps.value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  void commitSettings({ ignoredApps: list });
+});
+
+scaleRange.addEventListener("input", () => {
+  scaleVal.textContent = `${Math.round(Number(scaleRange.value) * 100)}%`;
+});
+scaleRange.addEventListener("change", () =>
+  void commitSettings({ scale: Number(scaleRange.value) })
+);
+
+opacityRange.addEventListener("input", () => {
+  opacityVal.textContent = `${Math.round(Number(opacityRange.value) * 100)}%`;
+});
+opacityRange.addEventListener("change", () =>
+  void commitSettings({ opacity: Number(opacityRange.value) })
+);
+
+followCursor.addEventListener("change", () =>
+  void commitSettings({ followCursor: followCursor.checked })
+);
+hideFullscreen.addEventListener("change", () =>
+  void commitSettings({ hideInFullscreen: hideFullscreen.checked })
+);
+autostart.addEventListener("change", () =>
+  void commitSettings({ autostart: autostart.checked })
+);
+
+document.getElementById("btn-test-break")?.addEventListener("click", () => {
+  void invoke("trigger_test_break", { escalated: false });
+});
+document.getElementById("btn-test-escalate")?.addEventListener("click", () => {
+  void invoke("trigger_test_break", { escalated: true });
+});
+document.getElementById("btn-reset-timer")?.addEventListener("click", () => {
+  void invoke("reset_break_timer");
+  showToast("Таймер перерыва сброшен");
+});
+document.getElementById("btn-test-notif")?.addEventListener("click", () => {
+  void invoke("trigger_test_notification");
+});
+document.getElementById("btn-reset-pos")?.addEventListener("click", () => {
+  void invoke("reset_window_position");
+  showToast("Компаньон возвращён в центр экрана");
+});
+
+async function init() {
+  try {
+    settings = await invoke<AppSettings>("get_settings");
+    skins = await loadAllSkins();
+    syncFormFromSettings();
+    renderSkinGrid();
+  } catch (err) {
+    console.error("Failed to initialize settings window:", err);
+  }
+
+  await listen<AppSettings>("settings-updated", (event) => {
+    settings = event.payload;
+    syncFormFromSettings();
+  });
+
+  await listen("skins-updated", async () => {
+    skins = await loadAllSkins();
+    renderSkinGrid();
+  });
+
+  requestAnimationFrame(animatePreview);
+}
+
+void init();
