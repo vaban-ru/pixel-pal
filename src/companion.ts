@@ -18,7 +18,6 @@ const canvas = document.getElementById("pet-canvas") as HTMLCanvasElement;
 const ctx = canvas.getContext("2d")!;
 const stageEl = document.getElementById("stage") as HTMLDivElement;
 const petWrap = document.getElementById("pet-wrap") as HTMLDivElement;
-const gearBtn = document.getElementById("gear-btn") as HTMLButtonElement;
 const particlesEl = document.getElementById("particles") as HTMLDivElement;
 
 const bubbleEl = document.getElementById("bubble") as HTMLDivElement;
@@ -129,7 +128,6 @@ function t() {
 function applyCompanionLanguage() {
   const s = t();
   document.documentElement.lang = settings.language === "en" ? "en" : "ru";
-  gearBtn.title = s.gearTooltip;
   bubbleCloseEl.title = s.closeTooltip;
   btnBreakDone.textContent = s.btnBreakDone;
   btnBreakSnooze.textContent = s.btnBreakSnooze;
@@ -659,11 +657,6 @@ window.addEventListener("mouseup", () => {
 // Right-click opens settings
 petWrap.addEventListener("contextmenu", (e) => {
   e.preventDefault();
-  void invoke("open_settings");
-});
-
-gearBtn.addEventListener("click", (e) => {
-  e.stopPropagation();
   void invoke("open_settings");
 });
 
