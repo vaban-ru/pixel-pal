@@ -327,6 +327,7 @@ export interface RenderState {
   isCleaning?: boolean;
   isInCall?: boolean;
   eatingCursor?: boolean;
+  flyVel?: [number, number] | null; // normalized [-1..1, -1..1] while thrown & bouncing!
   isWatchingTask?: boolean;
   animFrame?: number; // 0 or 1 for 2-frame prop animations
   showHeadphones?: boolean;
@@ -510,9 +511,9 @@ export function getBubbleBottomPercent(
   }
 
   const topHeadVirtual = Math.max(4, STAGE_CY + relTop - headgearPad);
-  // .pet-wrap occupies bottom 46% of #stage; add 2.6% crisp gap for bubble tail
-  const pct = ((STAGE_H - topHeadVirtual) / STAGE_H) * 46 + 2.6;
-  return Math.round(Math.max(30, Math.min(46.5, pct)) * 10) / 10;
+  // .pet-wrap occupies bottom 33.04% of #stage (152/460); add 1.9% crisp gap for bubble tail
+  const pct = ((STAGE_H - topHeadVirtual) / STAGE_H) * 33.04 + 1.9;
+  return Math.round(Math.max(21.5, Math.min(34.5, pct)) * 10) / 10;
 }
 
 /**
@@ -747,6 +748,32 @@ export function renderSkinToCanvas(
   const eyeLX = CX - baseEyeOffX;
   const eyeRX = CX + baseEyeOffX;
   const eyeY = CY + baseEyeOffY;
+
+  // 0.6. Crisp pixel-art wind speed-lines trailing behind character while flying/bouncing!
+  if (state.flyVel) {
+    const [fvx, fvy] = state.flyVel;
+    const spd = Math.hypot(fvx, fvy);
+    if (spd > 0.18) {
+      const nx = -fvx / spd;
+      const ny = -fvy / spd;
+      const px = -ny;
+      const py = nx;
+      const offsets = [-24, -8, 10, 24];
+      const baseLen = Math.round(10 + Math.min(1, spd) * 14);
+      for (let i = 0; i < offsets.length; i++) {
+        const perp = offsets[i];
+        const phase = ((Math.floor(vfxTime * 24) + i * 3) % 6) * 2;
+        const startDist = Math.round(bodyHalfW * 0.72) + 4 + phase;
+        const lineLen = baseLen - (i % 2) * 4;
+        const col = i % 2 === 0 ? "#e0f2fe" : "#7dd3fc";
+        for (let s = 0; s < lineLen; s += 2) {
+          const lx = Math.round(CX + px * perp + nx * (startDist + s));
+          const ly = Math.round(CY + py * perp + ny * (startDist + s));
+          drawPixelBlock(lx, ly, 2, col, 0.75 - (s / Math.max(1, lineLen)) * 0.45);
+        }
+      }
+    }
+  }
 
   // 1. Face / Body base (multi-frame sprite animation + optional crisp RGB glitch ghosts)
   const bodyFrame = pickBodyFrame(faceBase, state.bodyFrame);

@@ -62,8 +62,8 @@ struct IdlePayload {
     fullscreen: bool,
 }
 
-const BASE_WIN_W: f64 = 360.0;
-const BASE_WIN_H: f64 = 330.0;
+const BASE_WIN_W: f64 = 480.0;
+const BASE_WIN_H: f64 = 460.0;
 
 fn apply_main_window_scale(app: &AppHandle, scale: f64) {
     let clamped = scale.clamp(0.5, 2.5);
@@ -100,6 +100,8 @@ fn update_settings(
     updated.idle_reset_min = updated.idle_reset_min.clamp(1, 30);
     updated.escalate_after_min = updated.escalate_after_min.clamp(1, 60);
     updated.bubble_font_size = updated.bubble_font_size.clamp(10, 22);
+    updated.hub_width = updated.hub_width.map(|w| w.clamp(200, 680));
+    updated.hub_height = updated.hub_height.map(|h| h.clamp(120, 480));
 
     storage::save_settings(&app, &updated)?;
     {
@@ -412,13 +414,13 @@ fn spawn_system_monitor(
                             false
                         };
 
-                        // Tight hitbox strictly around the centered character body (bottom 46%, center 44% width)
+                        // Tight hitbox strictly around the centered character body (bottom 33%, center 34% width)
                         let in_pet =
-                            (0.28..=0.72).contains(&rel_x) && (0.55..=0.96).contains(&rel_y);
-                        // Bubble lives in upper area [0.02..0.98] x [0.01..0.55] (or lower when flipped)
+                            (0.33..=0.67).contains(&rel_x) && (0.66..=0.98).contains(&rel_y);
+                        // Bubble / Pixel Hub lives in upper area
                         let in_bubble = has_bubble
-                            && (0.02..=0.98).contains(&rel_x)
-                            && (0.01..=0.98).contains(&rel_y);
+                            && (0.01..=0.99).contains(&rel_x)
+                            && (0.01..=0.99).contains(&rel_y);
 
                         let should_ignore = over_taskbar || !(dragging || in_pet || in_bubble);
                         if should_ignore != ignoring_cursor {

@@ -33,15 +33,15 @@ body {
 .bubble {
   --bubble-shift-x: 0px;
   --tail-shift-x: 0px;
-  --bubble-bottom: 36%;
+  --bubble-bottom: 26%;
   --bubble-border: #38bdf8;
   --bubble-bg: #101624;
   position: absolute;
   bottom: calc(var(--bubble-bottom) + 6px);
   left: 50%;
   transform: translateX(calc(-50% + var(--bubble-shift-x)));
-  width: 62%;
-  max-width: 62%;
+  width: 48%;
+  max-width: 48%;
   background: var(--bubble-bg);
   color: #f1f5f9;
   border: 2px solid var(--bubble-border);
@@ -330,8 +330,8 @@ body {
 .pet-wrap {
   position: relative;
   width: 100%;
-  height: 46%;
-  flex: 0 0 46%;
+  height: 33.04%;
+  flex: 0 0 33.04%;
   min-height: 0;
   display: flex;
   align-items: center;
@@ -353,14 +353,17 @@ body {
 .pixel-hub {
   --hub-shift-x: 0px;
   --hub-tail-shift-x: 0px;
-  --bubble-bottom: 36%;
+  --bubble-bottom: 26%;
   position: absolute;
   bottom: calc(var(--bubble-bottom) + 6px);
   left: 50%;
   transform: translateX(calc(-50% + var(--hub-shift-x)));
-  width: 62%;
-  max-width: 62%;
-  max-height: 55%;
+  width: var(--hub-w, 270px);
+  height: var(--hub-h, 220px);
+  max-width: 96%;
+  max-height: calc(100% - var(--bubble-bottom) - 14px);
+  min-width: 210px;
+  min-height: 130px;
   background: #101624;
   color: #f1f5f9;
   border: 2px solid #38bdf8;
@@ -376,6 +379,83 @@ body {
   z-index: 12;
   transition: opacity 0.14s ease, transform 0.14s ease;
   image-rendering: pixelated;
+}
+
+.pixel-hub.resizing {
+  transition: none;
+  border-color: #7dd3fc;
+}
+
+/* Crisp pixel resize edges & corners on Pixel Hub */
+.hub-resize {
+  position: absolute;
+  z-index: 4;
+}
+
+.hub-resize--n {
+  top: -5px;
+  left: 10px;
+  right: 10px;
+  height: 9px;
+  cursor: ns-resize;
+}
+
+.hub-resize--w {
+  left: -5px;
+  top: 10px;
+  bottom: 10px;
+  width: 9px;
+  cursor: ew-resize;
+}
+
+.hub-resize--e {
+  right: -5px;
+  top: 10px;
+  bottom: 10px;
+  width: 9px;
+  cursor: ew-resize;
+}
+
+.hub-resize--nw {
+  top: -5px;
+  left: -5px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.hub-resize--ne {
+  top: -5px;
+  right: -5px;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+
+.hub-resize--sw {
+  bottom: -5px;
+  left: -5px;
+  width: 16px;
+  height: 16px;
+  cursor: nesw-resize;
+}
+
+/* Subtle crisp pixel L-grip indicator on bottom-left corner */
+.hub-resize--sw::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  width: 7px;
+  height: 7px;
+  border-left: 2px solid #7dd3fc;
+  border-bottom: 2px solid #7dd3fc;
+  opacity: 0.78;
+}
+
+.hub-resize--sw:hover::after {
+  border-color: #ffffff;
+  opacity: 1;
 }
 
 .pixel-hub::after {
@@ -467,7 +547,8 @@ body {
   flex-direction: column;
   gap: 5px;
   overflow-y: auto;
-  max-height: 128px;
+  flex: 1;
+  min-height: 0;
   padding-right: 2px;
 }
 
@@ -635,12 +716,12 @@ body {
 .mini-player {
   --bubble-shift-x: 0px;
   --tail-shift-x: 0px;
-  --bubble-bottom: 38%;
+  --bubble-bottom: 26%;
   position: absolute;
   bottom: calc(var(--bubble-bottom) + 6px);
   left: 50%;
   transform: translateX(calc(-50% + var(--bubble-shift-x)));
-  width: 60%;
+  width: 48%;
   background: #101624;
   border: 2px solid #38bdf8;
   border-radius: 0;

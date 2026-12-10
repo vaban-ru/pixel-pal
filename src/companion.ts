@@ -421,14 +421,13 @@ async function updateOverlayPlacement() {
     miniPlayerEl.classList.toggle("below", isNearTop);
     pixelHubEl.classList.toggle("below", isNearTop);
 
-    // Shift bubble & mini-player horizontally inside the 360px transparent window so they NEVER clip off screen edges!
+    // Shift bubble, mini-player & resizable Pixel Hub horizontally so they NEVER clip off screen edges!
     const winW = size.width;
-    const computeShift = (widthFraction: number) => {
-      const boxW = winW * widthFraction;
+    const computeShiftPx = (boxPhysW: number) => {
       const marginPhys = Math.round(10 * dpr);
-      const maxShiftPhys = Math.max(0, (winW - boxW) / 2 - Math.round(6 * dpr));
-      const centeredLeft = pos.x + (winW - boxW) / 2;
-      const centeredRight = centeredLeft + boxW;
+      const maxShiftPhys = Math.max(0, (winW - boxPhysW) / 2 - Math.round(6 * dpr));
+      const centeredLeft = pos.x + (winW - boxPhysW) / 2;
+      const centeredRight = centeredLeft + boxPhysW;
       let shiftPhys = 0;
       if (centeredRight > monRight - marginPhys) {
         shiftPhys = monRight - marginPhys - centeredRight;
@@ -439,14 +438,26 @@ async function updateOverlayPlacement() {
       return Math.round(shiftPhys / dpr);
     };
 
-    const shiftCss = computeShift(0.62);
+    const visibleLeftPhys = Math.max(pos.x + Math.round(6 * dpr), monLeft + Math.round(10 * dpr));
+    const visibleRightPhys = Math.min(pos.x + winW - Math.round(6 * dpr), monRight - Math.round(10 * dpr));
+    const maxVisibleHubCssW = Math.max(210, Math.floor((visibleRightPhys - visibleLeftPhys) / dpr));
+    lastMaxVisibleHubCssW = maxVisibleHubCssW;
+    pixelHubEl.style.maxWidth = `${maxVisibleHubCssW}px`;
+
+    const shiftCss = computeShiftPx(winW * 0.48);
+    const rawHubCssW =
+      settings.hubWidth ||
+      pixelHubEl.offsetWidth ||
+      Math.round(260 * Math.min(1.45, Math.max(0.85, settings.scale)));
+    const clampedHubCssW = Math.min(rawHubCssW, maxVisibleHubCssW);
+    const hubShiftCss = computeShiftPx(clampedHubCssW * dpr);
 
     bubbleEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
     bubbleEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
-    pixelHubEl.style.setProperty("--hub-shift-x", `${shiftCss}px`);
-    pixelHubEl.style.setProperty("--hub-tail-shift-x", `${shiftCss}px`);
+    pixelHubEl.style.setProperty("--hub-shift-x", `${hubShiftCss}px`);
+    pixelHubEl.style.setProperty("--hub-tail-shift-x", `${hubShiftCss}px`);
 
     // Flip side props inward when companion sits near left or right edge of monitor
     const petCenterX = pos.x + winW / 2;
@@ -956,6 +967,9 @@ function handleWindowsNotification(notif: WinNotification) {
 }
 
 let fallAnimToken = 0;
+let isFlyingPhysics = false;
+let flyVelNorm: [number, number] | null = null;
+let flyImpactUntil = 0;
 
 async function computeDockedGeometry() {
   try {
@@ -975,64 +989,170 @@ async function computeDockedGeometry() {
     const footOffsetPhysY = Math.round(footWinCssY * dpr);
     const taskbarTopY = mon.workArea.position.y + mon.workArea.size.height;
     const dockedWinY = taskbarTopY - footOffsetPhysY;
-    const minX = mon.workArea.position.x - Math.round(size.width * 0.28);
-    const maxX = mon.workArea.position.x + mon.workArea.size.width - Math.round(size.width * 0.72);
-    return { win, pos, size, mon, dpr, dockedWinY, minX, maxX };
+    const minX = mon.workArea.position.x - Math.round(size.width * 0.33);
+    const maxX = mon.workArea.position.x + mon.workArea.size.width - Math.round(size.width * 0.67);
+    const minY = mon.workArea.position.y - Math.round(size.height * 0.64);
+    return { win, pos, size, mon, dpr, dockedWinY, minX, maxX, minY };
   } catch {
     return null;
   }
 }
 
-async function snapToTaskbarIfDocked(animated = false, savePos = true) {
+async function snapToTaskbarIfDocked(
+  animated = false,
+  savePos = true,
+  initVx = 0,
+  initVy = 0
+) {
   const token = ++fallAnimToken;
+  isFlyingPhysics = false;
+  flyVelNorm = null;
   if (!settings.dockToTaskbar) return;
   const geo = await computeDockedGeometry();
   if (!geo || token !== fallAnimToken || dragStarted) return;
 
-  const targetX = Math.max(geo.minX, Math.min(geo.maxX, geo.pos.x));
+  const startX = Math.max(geo.minX, Math.min(geo.maxX, geo.pos.x));
   const dropDist = geo.dockedWinY - geo.pos.y;
+  const initSpeed = Math.hypot(initVx, initVy);
+  const needsPhysics = animated && (dropDist > 10 || initSpeed > 120 * geo.dpr);
 
-  if (animated && dropDist > 12) {
-    let curY = geo.pos.y;
-    let vy = 0;
+  if (needsPhysics) {
+    let curX = startX;
+    let curY = Math.min(geo.dockedWinY, geo.pos.y);
+    let vx = Math.max(-3200 * geo.dpr, Math.min(3200 * geo.dpr, initVx));
+    let vy = Math.max(-2800 * geo.dpr, Math.min(2800 * geo.dpr, initVy));
     let lastTs = performance.now();
-    const gravity = 4200 * geo.dpr;
-    const maxVy = 3200 * geo.dpr;
+    let bouncedCount = 0;
+    const gravity = 3800 * geo.dpr;
+    const maxVy = 3400 * geo.dpr;
+    isFlyingPhysics = true;
+    flyVelNorm = [
+      Math.max(-1, Math.min(1, vx / (1100 * geo.dpr))),
+      Math.max(-1, Math.min(1, vy / (1100 * geo.dpr))),
+    ];
 
-    const stepFall = (ts: number) => {
-      if (token !== fallAnimToken || dragStarted || !settings.dockToTaskbar) return;
-      const dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000));
+    const stepPhysics = (ts: number) => {
+      if (token !== fallAnimToken || dragStarted || !settings.dockToTaskbar) {
+        isFlyingPhysics = false;
+        flyVelNorm = null;
+        return;
+      }
+      const dt = Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000));
       lastTs = ts;
+
       vy = Math.min(maxVy, vy + gravity * dt);
+      curX += vx * dt;
       curY += vy * dt;
 
+      // Left / right monitor wall bounce
+      if (curX < geo.minX) {
+        curX = geo.minX;
+        if (Math.abs(vx) > 220 * geo.dpr) {
+          vx = Math.abs(vx) * 0.72;
+          bouncedCount++;
+          shakeUntil = ts + 180;
+          flyImpactUntil = ts + 260;
+          spawnParticle("💥", "#fbbf24");
+          if (settings.soundEnabled && !settings.dnd && bouncedCount <= 3) playPetChirp();
+        } else {
+          vx = 0;
+        }
+      } else if (curX > geo.maxX) {
+        curX = geo.maxX;
+        if (Math.abs(vx) > 220 * geo.dpr) {
+          vx = -Math.abs(vx) * 0.72;
+          bouncedCount++;
+          shakeUntil = ts + 180;
+          flyImpactUntil = ts + 260;
+          spawnParticle("💥", "#fbbf24");
+          if (settings.soundEnabled && !settings.dnd && bouncedCount <= 3) playPetChirp();
+        } else {
+          vx = 0;
+        }
+      }
+
+      // Top ceiling bounce
+      if (curY < geo.minY) {
+        curY = geo.minY;
+        if (vy < -180 * geo.dpr) {
+          vy = Math.abs(vy) * 0.62;
+          bouncedCount++;
+          shakeUntil = ts + 160;
+          flyImpactUntil = ts + 240;
+          spawnParticle("✦", "#7dd3fc");
+        } else {
+          vy = 0;
+        }
+      }
+
+      // Taskbar floor bounce + slide friction
+      let onFloor = false;
       if (curY >= geo.dockedWinY) {
+        curY = geo.dockedWinY;
+        onFloor = true;
+        if (Math.abs(vy) > 240 * geo.dpr) {
+          vy = -Math.abs(vy) * 0.56;
+          vx *= 0.82;
+          bouncedCount++;
+          shakeUntil = ts + 150;
+          flyImpactUntil = ts + 220;
+          spawnParticle("✦", "#38bdf8");
+          if (settings.soundEnabled && !settings.dnd && bouncedCount === 1 && initSpeed > 500 * geo.dpr) {
+            playPetChirp();
+          }
+        } else {
+          vy = 0;
+          vx *= Math.pow(0.04, dt);
+        }
+      }
+
+      flyVelNorm = [
+        Math.max(-1, Math.min(1, vx / (1100 * geo.dpr))),
+        Math.max(-1, Math.min(1, vy / (1100 * geo.dpr))),
+      ];
+
+      const finalX = Math.round(curX);
+      const finalY = Math.round(curY);
+
+      if (onFloor && vy === 0 && Math.abs(vx) < 28 * geo.dpr) {
+        isFlyingPhysics = false;
+        flyVelNorm = null;
         void geo.win
-          .setPosition(new PhysicalPosition(targetX, geo.dockedWinY))
+          .setPosition(new PhysicalPosition(finalX, geo.dockedWinY))
           .then(() => {
             void updateOverlayPlacement();
             if (savePos) {
-              void invoke("save_window_position", { x: targetX, y: geo.dockedWinY }).catch(() => {});
+              void invoke("save_window_position", { x: finalX, y: geo.dockedWinY }).catch(() => {});
             }
           })
           .catch(() => {});
-        if (dropDist > 85 * geo.dpr) {
-          triggerHop(Math.min(82, Math.round(44 + dropDist / (9 * geo.dpr))));
+        if (initSpeed > 780 * geo.dpr && !dragDizzyTriggered) {
+          const s = t();
+          sayReaction({
+            key: "throw_bounce",
+            badge: s.throwBadge,
+            text: pickPhrase("throwBounce", s.throwPhrases),
+            cooldownMs: 12_000,
+            autoHideMs: 3200,
+            direct: true,
+            mood: "excited",
+            moodMs: 1800,
+          });
         }
         return;
       }
 
-      void geo.win.setPosition(new PhysicalPosition(targetX, Math.round(curY))).catch(() => {});
-      requestAnimationFrame(stepFall);
+      void geo.win.setPosition(new PhysicalPosition(finalX, finalY)).catch(() => {});
+      requestAnimationFrame(stepPhysics);
     };
 
-    requestAnimationFrame(stepFall);
+    requestAnimationFrame(stepPhysics);
   } else {
     try {
-      await geo.win.setPosition(new PhysicalPosition(targetX, geo.dockedWinY));
+      await geo.win.setPosition(new PhysicalPosition(startX, geo.dockedWinY));
       void updateOverlayPlacement();
       if (savePos) {
-        void invoke("save_window_position", { x: targetX, y: geo.dockedWinY }).catch(() => {});
+        void invoke("save_window_position", { x: startX, y: geo.dockedWinY }).catch(() => {});
       }
     } catch {
       // ignore
@@ -1050,6 +1170,10 @@ function applySettings(next: AppSettings) {
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
   const fontSize = Math.max(10, Math.min(22, settings.bubbleFontSize || 13));
   document.documentElement.style.setProperty("--bubble-font-size", `${fontSize}px`);
+  const defaultHubW = Math.round(260 * Math.min(1.45, Math.max(0.85, settings.scale)));
+  const defaultHubH = Math.round(215 * Math.min(1.45, Math.max(0.85, settings.scale)));
+  pixelHubEl.style.setProperty("--hub-w", `${settings.hubWidth ?? defaultHubW}px`);
+  pixelHubEl.style.setProperty("--hub-h", `${settings.hubHeight ?? defaultHubH}px`);
   void updateOverlayPlacement();
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
@@ -1465,6 +1589,8 @@ function animate(now: number) {
   let effectiveMood: CompanionMood;
   if (isBsod) {
     effectiveMood = "glitch";
+  } else if (isFlyingPhysics) {
+    effectiveMood = now < flyImpactUntil ? "dizzy" : "surprised";
   } else if (isEatingCursor) {
     effectiveMood = "smug";
   } else if (isOnStrike) {
@@ -1524,7 +1650,7 @@ function animate(now: number) {
     bodyFrame = "sleep";
   } else if (effectiveMood === "angry" || breakPhase === "escalated") {
     bodyFrame = Math.floor(now / 220) % 2 === 0 ? "angry" : "bounce";
-  } else if (hopY < -3 || dragStarted) {
+  } else if (hopY < -3 || dragStarted || isFlyingPhysics) {
     bodyFrame = "bounce";
   } else if (sceneBodyFrame !== null) {
     bodyFrame = sceneBodyFrame;
@@ -1540,7 +1666,10 @@ function animate(now: number) {
   // Gaze override
   let renderGazeX = currentGazeX;
   let renderGazeY = currentGazeY;
-  if (isOnStrike) {
+  if (isFlyingPhysics && flyVelNorm) {
+    renderGazeX = flyVelNorm[0];
+    renderGazeY = flyVelNorm[1];
+  } else if (isOnStrike) {
     renderGazeX = -0.95;
     renderGazeY = 0.25;
   } else if (sceneGazeOverride) {
@@ -1591,6 +1720,7 @@ function animate(now: number) {
       isCleaning: !isAsleep && effectiveCleaning,
       isInCall: !isAsleep && activityState.isInCall,
       eatingCursor: isEatingCursor,
+      flyVel: isFlyingPhysics ? flyVelNorm : null,
       isWatchingTask: !isAsleep && settings.watcherEnabled && watcherStatus.active,
       animFrame,
       audioBands: settings.audioReactive && !isAsleep ? audioBands : undefined,
@@ -1613,13 +1743,17 @@ let dragStarted = false;
 let dragMovePending = false;
 let lastTargetX = 0;
 let lastTargetY = 0;
+let dragVelocitySamples: Array<{ x: number; y: number; t: number }> = [];
 
 petWrap.addEventListener("mousedown", async (e) => {
   if (e.button !== 0) return;
   if ((e.target as HTMLElement).closest("button")) return;
   fallAnimToken++;
+  isFlyingPhysics = false;
+  flyVelNorm = null;
   pointerDown = true;
   dragStarted = false;
+  dragVelocitySamples = [{ x: e.screenX, y: e.screenY, t: performance.now() }];
   downScreenX = e.screenX;
   downScreenY = e.screenY;
   dragLastShakeX = e.screenX;
@@ -1651,6 +1785,10 @@ window.addEventListener("mousemove", (e) => {
 
   // Detect vigorous shaking while dragging -> makes companion dizzy!
   const now = performance.now();
+  dragVelocitySamples.push({ x: e.screenX, y: e.screenY, t: now });
+  while (dragVelocitySamples.length > 2 && now - dragVelocitySamples[0].t > 95) {
+    dragVelocitySamples.shift();
+  }
   const sdx = e.screenX - dragLastShakeX;
   const sdy = e.screenY - dragLastShakeY;
   let reversed = false;
@@ -1714,8 +1852,24 @@ window.addEventListener("mouseup", () => {
     pointerDown = false;
     void invoke("set_dragging", { dragging: false }).catch(() => {});
     if (settings.dockToTaskbar) {
-      void snapToTaskbarIfDocked(true);
+      // Compute throw velocity from recent cursor samples for 2D bounce physics!
+      let vx = 0;
+      let vy = 0;
+      const nowUp = performance.now();
+      const dpr = window.devicePixelRatio || 1;
+      if (dragVelocitySamples.length >= 2) {
+        const last = dragVelocitySamples[dragVelocitySamples.length - 1];
+        const first = dragVelocitySamples[0];
+        const dtSec = (last.t - first.t) / 1000;
+        if (nowUp - last.t <= 80 && dtSec >= 0.008) {
+          vx = ((last.x - first.x) / dtSec) * dpr;
+          vy = ((last.y - first.y) / dtSec) * dpr;
+        }
+      }
+      dragVelocitySamples = [];
+      void snapToTaskbarIfDocked(true, true, vx, vy);
     } else {
+      dragVelocitySamples = [];
       void updateOverlayPlacement();
       void invoke("save_window_position", { x: lastTargetX, y: lastTargetY }).catch(() => {});
     }
@@ -1804,7 +1958,7 @@ async function triggerPokePunishment() {
         ]);
         const dpr = window.devicePixelRatio || 1;
         const mouthX = Math.round(pos.x + size.width * 0.5);
-        const mouthY = Math.round(pos.y + size.height * 0.8);
+        const mouthY = Math.round(pos.y + size.height * 0.86);
         const monCenter = mon ? mon.position.x + mon.size.width / 2 : mouthX;
         const spitDx = mouthX > monCenter ? -Math.round(160 * dpr) : Math.round(160 * dpr);
         void invoke("eat_cursor", { mouthX, mouthY, spitDx, durationMs: 3500 }).catch(() => {});
@@ -2036,6 +2190,77 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && hubVisible) {
     closeHub();
   }
+});
+
+// Resizable Right-Click Pixel Hub (edges & corners, remembered in settings.json!)
+let lastMaxVisibleHubCssW = 460;
+let hubResizingDir: string | null = null;
+let hubResizeStartX = 0;
+let hubResizeStartY = 0;
+let hubResizeStartW = 0;
+let hubResizeStartH = 0;
+let hubResizeCurW = 0;
+let hubResizeCurH = 0;
+
+pixelHubEl.querySelectorAll<HTMLElement>(".hub-resize").forEach((handle) => {
+  handle.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    hubResizingDir = handle.dataset.resize ?? "sw";
+    hubResizeStartX = e.screenX;
+    hubResizeStartY = e.screenY;
+    hubResizeStartW = pixelHubEl.offsetWidth;
+    hubResizeStartH = pixelHubEl.offsetHeight;
+    hubResizeCurW = hubResizeStartW;
+    hubResizeCurH = hubResizeStartH;
+    pixelHubEl.classList.add("resizing");
+    void invoke("set_dragging", { dragging: true }).catch(() => {});
+  });
+});
+
+window.addEventListener("mousemove", (e) => {
+  if (!hubResizingDir) return;
+  const dx = e.screenX - hubResizeStartX;
+  const dy = e.screenY - hubResizeStartY;
+  const maxW = Math.max(210, Math.min(Math.floor(window.innerWidth * 0.96), lastMaxVisibleHubCssW));
+  const maxH = Math.max(150, Math.floor(window.innerHeight * 0.66));
+
+  let nextW = hubResizeStartW;
+  let nextH = hubResizeStartH;
+
+  if (hubResizingDir.includes("w")) {
+    nextW = hubResizeStartW - dx;
+  } else if (hubResizingDir.includes("e")) {
+    nextW = hubResizeStartW + dx;
+  }
+
+  if (hubResizingDir.includes("n")) {
+    nextH = hubResizeStartH - dy;
+  } else if (hubResizingDir.includes("s")) {
+    nextH = hubResizeStartH + dy;
+  }
+
+  hubResizeCurW = Math.round(Math.max(210, Math.min(maxW, nextW)));
+  hubResizeCurH = Math.round(Math.max(130, Math.min(maxH, nextH)));
+  pixelHubEl.style.setProperty("--hub-w", `${hubResizeCurW}px`);
+  pixelHubEl.style.setProperty("--hub-h", `${hubResizeCurH}px`);
+  void updateOverlayPlacement();
+});
+
+window.addEventListener("mouseup", () => {
+  if (!hubResizingDir) return;
+  hubResizingDir = null;
+  pixelHubEl.classList.remove("resizing");
+  void invoke("set_dragging", { dragging: false }).catch(() => {});
+  void updateOverlayPlacement();
+  const next = {
+    ...settings,
+    hubWidth: hubResizeCurW,
+    hubHeight: hubResizeCurH,
+  };
+  settings = next;
+  void invoke("update_settings", { newSettings: next }).catch(() => {});
 });
 
 // Ctrl + Wheel resizes companion
@@ -2290,7 +2515,7 @@ async function init() {
     if (!settings.followCursor || sleeping || settings.dnd) return;
     const { x, y, winX, winY, winW, winH } = event.payload;
     const centerX = winX + winW / 2;
-    const centerY = winY + winH * 0.74;
+    const centerY = winY + winH * 0.82;
     const dx = x - centerX;
     const dy = y - centerY;
     const normDist = 360;

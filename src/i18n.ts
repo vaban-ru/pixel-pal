@@ -205,6 +205,14 @@ export const UI_STRINGS = {
     creativeBadge: "Творчество",
     typingBadge: "Турбо-печать",
     dizzyBadge: "Укачало!",
+    throwBadge: "Полёт!",
+    throwPhrases: [
+      "УИИИИ!! Я тебе не баскетбольный мячик!",
+      "Бум-бум! Отскок засчитан, но аккуратнее!",
+      "Паркур! Приземлился на все лапы!",
+      "Ой-ой, стены жёсткие! Ещё разок — и я обижусь!",
+      "Полетели! Жаль, парашют не выдали.",
+    ],
     dizzyPhrases: [
       "Ой-ой... меня укачало! Хватит трясти!",
       "Земля кружится... отпусти меня!",
@@ -902,6 +910,14 @@ export const UI_STRINGS = {
     creativeBadge: "Creative",
     typingBadge: "Turbo Typing",
     dizzyBadge: "So Dizzy!",
+    throwBadge: "Wheee!",
+    throwPhrases: [
+      "WHEEEE!! Hey, I'm not a basketball!",
+      "Boing! Nice bounce, go easy on me though!",
+      "Parkour! Landed right on my feet!",
+      "Oof, those screen walls are hard!",
+      "Flying without a parachute again!",
+    ],
     dizzyPhrases: [
       "Whoa... I'm dizzy! Stop shaking me!",
       "The room is spinning... put me down!",

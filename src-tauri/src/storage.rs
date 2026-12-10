@@ -26,6 +26,10 @@ pub struct AppSettings {
     pub replace_windows_toasts: bool,
     #[serde(default = "default_bubble_font_size")]
     pub bubble_font_size: u32,
+    #[serde(default)]
+    pub hub_width: Option<u32>,
+    #[serde(default)]
+    pub hub_height: Option<u32>,
     pub active_skin_id: String,
     pub scale: f64,
     pub opacity: f64,
@@ -64,6 +68,8 @@ impl Default for AppSettings {
             auto_check_updates: true,
             replace_windows_toasts: false,
             bubble_font_size: default_bubble_font_size(),
+            hub_width: None,
+            hub_height: None,
             active_skin_id: "clawd".to_string(),
             scale: 1.0,
             opacity: 1.0,
