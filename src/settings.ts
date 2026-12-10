@@ -478,9 +478,10 @@ scaleRange.addEventListener("change", () =>
 bubbleFontRange.addEventListener("input", () => {
   bubbleFontVal.textContent = `${bubbleFontRange.value} px`;
 });
-bubbleFontRange.addEventListener("change", () =>
-  void commitSettings({ bubbleFontSize: Number(bubbleFontRange.value) })
-);
+bubbleFontRange.addEventListener("change", async () => {
+  await commitSettings({ bubbleFontSize: Number(bubbleFontRange.value) });
+  void invoke("trigger_test_notification");
+});
 
 opacityRange.addEventListener("input", () => {
   opacityVal.textContent = `${Math.round(Number(opacityRange.value) * 100)}%`;
