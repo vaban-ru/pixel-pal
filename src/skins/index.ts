@@ -3,6 +3,7 @@ import clawdJson from "./clawd.json";
 import roboCubeJson from "./robo-cube.json";
 import cyberOctopusJson from "./cyber-octopus.json";
 import friendlyGhostJson from "./friendly-ghost.json";
+import clippyJson from "./clippy.json";
 import { validateSkinJson } from "../skinEngine";
 import type { CustomSkinEntry, SkinJson, SkinRecord } from "../types";
 
@@ -34,6 +35,13 @@ export const BUILTIN_SKINS: SkinRecord[] = [
     author: (friendlyGhostJson as unknown as SkinJson).author,
     builtin: true,
     skin: friendlyGhostJson as unknown as SkinJson,
+  },
+  {
+    id: (clippyJson as unknown as SkinJson).id,
+    name: (clippyJson as unknown as SkinJson).name,
+    author: (clippyJson as unknown as SkinJson).author,
+    builtin: true,
+    skin: clippyJson as unknown as SkinJson,
   },
 ];
 

@@ -40,7 +40,7 @@ Pixel Pal sits cleanly on top of your Windows desktop, tracks your cursor with i
   - Falls asleep when you're idle and smoothly follows your cursor across the screen.
 - **Smart break reminders** — tracks real active PC time, automatically resets when you step away, and escalates if you ignore the reminder.
 - **Windows notifications** — reads the local Windows notification database (`wpndatabase.db`) with anti-spam grouping, an app ignore list, and an optional setting to **replace native Windows toast popups** so only Pixel Pal displays them.
-- **Built-in & custom skins (`companion-skin/1` / `chip-skin/1`)** — 4 built-in characters, AI skin generator prompt, live JSON validator/preview, and 1-click `.json` export for sharing.
+- **Built-in & custom skins (`companion-skin/1` / `chip-skin/1`)** — 5 built-in characters, AI skin generator prompt, live JSON validator/preview, and 1-click `.json` export for sharing.
 - **Native desktop UX**:
   - Drag anywhere on screen (position is remembered), resize smoothly with `Ctrl + Mouse Wheel`.
   - Control Panel with **RU / EN** localization, Light / Dark / System themes, Do Not Disturb (puts Pixel Pal to sleep), Windows autostart, auto-hide in fullscreen games & videos, and **one-click auto-updates** from GitHub Releases.
@@ -49,7 +49,7 @@ Pixel Pal sits cleanly on top of your Windows desktop, tracks your cursor with i
 
 ## Skins & Creating Your Own
 
-Pixel Pal ships with 4 built-in pixel-art skins: **Clawd**, **Robo-cube**, **Cyber Octopus**, and **Friendly Ghost**.
+Pixel Pal ships with 5 built-in pixel-art skins: **Clawd**, **Robo-cube**, **Cyber Octopus**, **Friendly Ghost**, and **Clippy**.
 
 <div align="center">
 
