@@ -1,7 +1,24 @@
+<div align="center">
+
 # Pixel Pal
 
-Лёгкий пиксель-арт компаньон для рабочего стола Windows на **Tauri v2 + TypeScript + Rust**.  
-Живёт поверх окон, следит взглядом за курсором, реагирует на то, что вы делаете за компьютером, показывает системные уведомления Windows, напоминает делать перерывы и поддерживает кастомные JSON-скины (включая генерацию через нейросети).
+**Пиксель-арт компаньон для рабочего стола Windows, который реагирует на то, что вы делаете за ПК**
+
+[![Release](https://img.shields.io/github/v/release/vaban-ru/pixel-pal?style=flat-square&color=50a8eb)](https://github.com/vaban-ru/pixel-pal/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/vaban-ru/pixel-pal/total?style=flat-square&color=5fc97c)](https://github.com/vaban-ru/pixel-pal/releases)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/vaban-ru/pixel-pal/releases/latest)
+[![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-stable-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![License](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](#лицензия)
+
+<br />
+
+![Pixel Pal Demo](assets/demo.gif)
+
+</div>
+
+Живёт поверх окон, следит взглядом за курсором, реагирует на ваши действия (вайбкодинг, печать, музыку, видео, уборку корзины), показывает системные уведомления Windows, напоминает делать перерывы и поддерживает кастомные JSON-скины (включая генерацию через нейросети).
 
 ---
 
