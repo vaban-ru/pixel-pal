@@ -261,18 +261,19 @@ function renderSkinGrid() {
   }
 }
 
-function exportSkinAsJson(rec: SkinRecord) {
+async function exportSkinAsJson(rec: SkinRecord) {
   const json = JSON.stringify(rec.skin, null, 2);
-  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${rec.id}.json`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  showToast(t().toastSkinExported(rec.name));
+  try {
+    const savedPath = await invoke<string | null>("export_skin_to_file", {
+      defaultName: `${rec.id}.json`,
+      rawJson: json,
+    });
+    if (savedPath) {
+      showToast(t().toastSkinExported(rec.name));
+    }
+  } catch (err) {
+    showToast(`${t().toastSaveError}: ${String(err)}`);
+  }
 }
 
 // Delete skin confirmation modal

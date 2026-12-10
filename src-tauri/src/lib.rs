@@ -160,6 +160,24 @@ fn delete_custom_skin(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn export_skin_to_file(default_name: String, raw_json: String) -> Result<Option<String>, String> {
+    let file_name = if default_name.ends_with(".json") {
+        default_name
+    } else {
+        format!("{default_name}.json")
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(&file_name)
+        .add_filter("Pixel Pal Skin (JSON)", &["json"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, raw_json).map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
 fn trigger_test_break(app: AppHandle, escalated: bool) {
     let _ = app.emit("test-break", escalated);
 }
@@ -475,6 +493,7 @@ pub fn run() {
             list_custom_skins,
             save_custom_skin,
             delete_custom_skin,
+            export_skin_to_file,
             trigger_test_break,
             trigger_test_notification,
             reset_break_timer,

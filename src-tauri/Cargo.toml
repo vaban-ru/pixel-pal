@@ -1,6 +1,6 @@
 [package]
 name = "pixel-pal"
-version = "1.2.3"
+version = "1.2.4"
 description = "Personal desktop pixel companion with break reminders and Windows notification reactions"
 authors = ["User"]
 edition = "2021"
@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 quick-xml = "0.37"
+rfd = "0.15"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
