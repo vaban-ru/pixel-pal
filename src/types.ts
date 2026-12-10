@@ -10,6 +10,7 @@ export interface AppSettings {
   opacity: number;
   followCursor: boolean;
   hideInFullscreen: boolean;
+  dockToTaskbar: boolean;
   dnd: boolean;
   autostart: boolean;
   breakIntervalMin: number;

@@ -318,6 +318,7 @@ export interface RenderState {
   vfxTime?: number; // continuous time in seconds for pixel-art VFX
   showShadow?: boolean; // draw crisp pixel ground shadow (default true)
   showPillow?: boolean; // draw cozy pixel pillow under character (nap / sleep)
+  dockedFloor?: boolean; // stand flush on taskbar edge — clamp bobbing/props & hard-clip at feet!
   preferSide?: "left" | "right"; // edge-aware side preference so props stay onscreen in corners
   activity?: ActivityKind;
   isTyping?: boolean;
@@ -514,6 +515,22 @@ export function getBubbleBottomPercent(
   return Math.round(Math.max(30, Math.min(46.5, pct)) * 10) / 10;
 }
 
+/**
+ * Returns the exact canvas pixel Y (0..canvasH) of the bottom edge of the skin's feet,
+ * used to dock any built-in or custom skin flush on top of the Windows taskbar.
+ */
+export function getSkinFootCanvasY(skin: SkinJson, canvasW: number, canvasH: number): number {
+  const STAGE_W = 180;
+  const STAGE_H = 158;
+  const STAGE_CY = Math.floor(STAGE_H / 2) + 4;
+  const pxScale = Math.max(1, Math.min(canvasW / STAGE_W, canvasH / STAGE_H));
+  const baseOffsetY = Math.floor((canvasH - STAGE_H * pxScale) / 2);
+  const faceBase = resolveSprite(skin, skin.faceBase ?? "faceBase");
+  const relBottom = faceBase ? faceBase.bounds.maxY - faceBase.anchor[1] : 46;
+  const footFloorVirtualY = STAGE_CY + relBottom + 1;
+  return baseOffsetY + Math.floor(Math.round(footFloorVirtualY) * pxScale);
+}
+
 export function renderSkinToCanvas(
   ctx: CanvasRenderingContext2D,
   skin: SkinJson,
@@ -535,9 +552,11 @@ export function renderSkinToCanvas(
   const baseOffsetY = Math.floor((canvasH - STAGE_H * pxScale) / 2);
 
   // Snap ALL body motion to whole virtual pixels so every pixel stays razor-sharp!
+  const dockedFloor = Boolean(state.dockedFloor);
   const walkX = Math.round(state.walkX ?? 0);
   const vShakeX = Math.round(state.shakeX);
-  const vBobY = Math.round(state.bobY);
+  // When docked on the taskbar, only bob UPWARD so feet never sink into the taskbar!
+  const vBobY = dockedFloor ? Math.min(0, Math.round(state.bobY)) : Math.round(state.bobY);
 
   const CX = STAGE_CX + walkX + vShakeX;
   const CY = STAGE_CY + vBobY;
@@ -556,6 +575,7 @@ export function renderSkinToCanvas(
   const bodyRight = CX + relRight;
   const bodyHalfW = Math.max(20, Math.round((relRight - relLeft) / 2));
   const baseBodyBottom = STAGE_CY + relBottom;
+  const footFloorVirtualY = baseBodyBottom + 1;
   const bodyBottom = CY + relBottom;
   const sideSign = state.preferSide === "left" ? -1 : 1; // flip side props inward when near right screen edge!
 
@@ -570,6 +590,25 @@ export function renderSkinToCanvas(
   // Crisp seamless single virtual pixel helper (exact adjacent integer boundaries -> ZERO grid lines or overlap!)
   const pxX = (vx: number) => baseOffsetX + Math.floor(Math.round(vx) * pxScale);
   const pxY = (vy: number) => baseOffsetY + Math.floor(Math.round(vy) * pxScale);
+
+  // Ironclad taskbar floor clip: guarantee ZERO pixels ever cross below the taskbar edge!
+  const footFloorPxY = pxY(footFloorVirtualY);
+  if (dockedFloor) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, canvasW, Math.max(0, footFloorPxY));
+    ctx.clip();
+  }
+
+  // Lift bottom-anchored props so they rest flush ON TOP of the taskbar instead of getting cut off
+  const clampPropY = (sp: ResolvedSprite | null, desiredY: number): number => {
+    if (!dockedFloor || !sp) return desiredY;
+    const spriteBottom = desiredY + (sp.bounds.maxY - sp.anchor[1]) + 1;
+    if (spriteBottom > footFloorVirtualY) {
+      return desiredY - (spriteBottom - footFloorVirtualY);
+    }
+    return desiredY;
+  };
 
   const drawPx = (vx: number, vy: number, color: string, alpha = 1) => {
     const prevAlpha = ctx.globalAlpha;
@@ -659,7 +698,7 @@ export function renderSkinToCanvas(
   const sceneP = Math.max(0, Math.min(1, state.sceneProgress ?? 0));
   const drawPillowUnder = Boolean(state.showPillow) || scene === "nap_pillow";
 
-  if (state.showShadow !== false && !drawPillowUnder) {
+  if (state.showShadow !== false && !drawPillowUnder && !dockedFloor) {
     const liftPx = Math.max(0, -vBobY);
     const shadowScale = Math.max(0.6, 1 - liftPx * 0.025);
     const shadowAlpha = Math.max(0.08, 0.22 - liftPx * 0.008);
@@ -682,19 +721,21 @@ export function renderSkinToCanvas(
 
   // 0.5. Background mini-scene props (behind character): Cozy pillow & stroll dust puffs
   if (drawPillowUnder) {
+    const pillowSp = resolveActivitySprite(skin, "propPillow");
     drawSprite(
-      resolveActivitySprite(skin, "propPillow"),
+      pillowSp,
       "on",
       STAGE_CX + walkX,
-      Math.min(STAGE_H - 12, baseBodyBottom - 2)
+      clampPropY(pillowSp, Math.min(STAGE_H - 12, baseBodyBottom - 2))
     );
   }
 
   if (scene === "stroll" && state.strollDir) {
     const dustPhase = Math.floor(vfxTime * 7) % 2 === 0 ? "a" : "b";
     const dustX = CX - state.strollDir * (Math.min(bodyHalfW, 42) + 4);
-    const dustY = baseBodyBottom - 3;
-    drawSprite(resolveActivitySprite(skin, "propDustPuff"), dustPhase, dustX, dustY);
+    const dustSp = resolveActivitySprite(skin, "propDustPuff");
+    const dustY = clampPropY(dustSp, baseBodyBottom - 3);
+    drawSprite(dustSp, dustPhase, dustX, dustY);
   }
 
   // Layout offsets (keep eyes/eyelids strictly locked to skin layout so eyelid overlays never show seams!)
@@ -1185,13 +1226,15 @@ export function renderSkinToCanvas(
     drawSprite(resolveActivitySprite(skin, "propButterfly"), flapFrame, bx, by);
   } else if (scene === "reading_chill") {
     const pageFrame = Math.floor(vfxTime * 1.4) % 2 === 0 ? "a" : "b";
-    drawSprite(resolveActivitySprite(skin, "propBook"), pageFrame, CX, bodyBottom - 1);
+    const bookSp = resolveActivitySprite(skin, "propBook");
     const pawSp = resolveActivitySprite(skin, "propSmallPaw");
-    drawSprite(pawSp, "a", CX - 18, bodyBottom + 1);
-    drawSprite(pawSp, "a", CX + 18, bodyBottom + 1);
+    drawSprite(bookSp, pageFrame, CX, clampPropY(bookSp, bodyBottom - 1));
+    drawSprite(pawSp, "a", CX - 18, clampPropY(pawSp, bodyBottom + 1));
+    drawSprite(pawSp, "a", CX + 18, clampPropY(pawSp, bodyBottom + 1));
   } else if (scene === "gaming_handheld") {
     const hhFrame = Math.floor(vfxTime * 6.5) % 2 === 0 ? "a" : "b";
-    drawSprite(resolveActivitySprite(skin, "propHandheld"), hhFrame, CX, bodyBottom - 3);
+    const hhSp = resolveActivitySprite(skin, "propHandheld");
+    drawSprite(hhSp, hhFrame, CX, clampPropY(hhSp, bodyBottom - 3));
   }
 
   // 5.8. Crisp Pixel-Art Mood VFX (always aligned to skin geometry)
@@ -1360,27 +1403,36 @@ export function renderSkinToCanvas(
     const leftPropX = state.preferSide === "right" ? bodyRight + 11 : bodyLeft - 11;
 
     if (act === "cleaning" || state.isCleaning) {
-      drawSprite(resolveActivitySprite(skin, "propBroom"), frameKey, rightPropX, bodyBottom - 16);
+      const sp = resolveActivitySprite(skin, "propBroom");
+      drawSprite(sp, frameKey, rightPropX, clampPropY(sp, bodyBottom - 16));
     } else if (act === "gaming") {
-      drawSprite(resolveActivitySprite(skin, "propGamepad"), frameKey, CX, bodyBottom - 2);
+      const sp = resolveActivitySprite(skin, "propGamepad");
+      drawSprite(sp, frameKey, CX, clampPropY(sp, bodyBottom - 2));
     } else if (act === "watching" || state.isWatching) {
-      drawSprite(resolveActivitySprite(skin, "propPopcorn"), frameKey, rightPropX, bodyBottom - 12);
+      const popSp = resolveActivitySprite(skin, "propPopcorn");
+      drawSprite(popSp, frameKey, rightPropX, clampPropY(popSp, bodyBottom - 12));
       if (state.isTyping) {
-        drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+        const kbSp = resolveActivitySprite(skin, "propKeyboard");
+        drawSprite(kbSp, frameKey, CX, clampPropY(kbSp, bodyBottom + 1));
       }
     } else if (act === "coding" || act === "vibecoding") {
-      drawSprite(resolveActivitySprite(skin, "propCoffee"), frameKey, leftPropX, bodyBottom - 10);
+      const cofSp = resolveActivitySprite(skin, "propCoffee");
+      drawSprite(cofSp, frameKey, leftPropX, clampPropY(cofSp, bodyBottom - 10));
       if (state.isTyping) {
-        drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+        const kbSp = resolveActivitySprite(skin, "propKeyboard");
+        drawSprite(kbSp, frameKey, CX, clampPropY(kbSp, bodyBottom + 1));
       }
     } else if (act === "typing" || state.isTyping) {
-      drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+      const kbSp = resolveActivitySprite(skin, "propKeyboard");
+      drawSprite(kbSp, frameKey, CX, clampPropY(kbSp, bodyBottom + 1));
     } else if (act === "chatting") {
       drawSprite(resolveActivitySprite(skin, "propChat"), frameKey, rightPropX, bodyTop + 14);
     } else if (act === "reading") {
-      drawSprite(resolveActivitySprite(skin, "propBook"), frameKey, CX, bodyBottom - 1);
+      const bookSp = resolveActivitySprite(skin, "propBook");
+      drawSprite(bookSp, frameKey, CX, clampPropY(bookSp, bodyBottom - 1));
     } else if (state.isWatchingTask) {
-      drawSprite(resolveActivitySprite(skin, "propMagnifier"), frameKey, rightPropX, bodyBottom - 18);
+      const magSp = resolveActivitySprite(skin, "propMagnifier");
+      drawSprite(magSp, frameKey, rightPropX, clampPropY(magSp, bodyBottom - 18));
     }
   }
 
@@ -1392,7 +1444,7 @@ export function renderSkinToCanvas(
       const barGap = 2;
       const totalW = 5 * barW + 4 * barGap;
       const startX = CX - Math.floor(totalW / 2);
-      const baseY = Math.min(STAGE_H - 4, baseBodyBottom + 8);
+      const baseY = dockedFloor ? baseBodyBottom : Math.min(STAGE_H - 4, baseBodyBottom + 8);
       const eqColors = ["#38bdf8", "#60a5fa", "#818cf8", "#c084fc", "#f472b6"];
       for (let i = 0; i < 5; i++) {
         const h = Math.max(2, Math.min(14, Math.round(state.audioBands[i] * 14)));
@@ -1404,6 +1456,10 @@ export function renderSkinToCanvas(
         }
       }
     }
+  }
+
+  if (dockedFloor) {
+    ctx.restore();
   }
 }
 

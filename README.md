@@ -53,6 +53,7 @@ Pixel Pal sits cleanly on top of your Windows desktop, tracks your cursor with i
 - **Windows 11 notifications & unified pixel-art bubbles** — reads `wpndatabase.db` with anti-spam grouping, clean tray app names, per-app native Windows 11 banner suppression (`ShowBanner = 0`, cleanly restored on exit), **click-to-switch to the sending app**, selectable & 1-click copyable bubble text with hover-pause, and dynamic vertical anchoring right above each skin's head/hat.
 - **Multi-frame built-in & custom skins (`companion-skin/1` / `chip-skin/1`)** — 5 animated built-in characters (`base`, `idle2`, `bounce`, `happy`, `sleep`, `angry`), AI skin generator prompt, live JSON validator/preview, tight opaque-bounds prop alignment, and 1-click `.json` export.
 - **Native desktop UX**:
+  - **Stand on the Taskbar** mode: perches the companion flush on top of the Windows taskbar (exact per-skin foot alignment, strict clipping so no sprites cross into the taskbar, click-through over taskbar icons, and gravity drop when lifted and released).
   - Drag anywhere on screen (position is remembered), resize smoothly with `Ctrl + Mouse Wheel`, and automatic **screen-edge shifting** so bubbles and side props never clip in screen corners.
   - Control Panel with **RU / EN** localization, Light / Dark / System themes, Do Not Disturb (puts Pixel Pal to sleep on a pillow), Windows autostart, auto-hide in fullscreen games & videos, and **one-click auto-updates** from GitHub Releases.
 

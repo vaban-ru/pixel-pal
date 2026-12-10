@@ -141,6 +141,7 @@ fn reset_window_position(app: AppHandle, state: State<'_, AppState>) -> Result<(
             };
             storage::save_settings(&app, &updated)?;
         }
+        let _ = app.emit("position-reset", ());
     }
     Ok(())
 }
@@ -381,9 +382,9 @@ fn spawn_system_monitor(
             tick_count = tick_count.wrapping_add(1);
             tracker.poll_keyboard();
 
-            let (follow_cursor, hide_in_fs) = {
+            let (follow_cursor, hide_in_fs, dock_to_taskbar) = {
                 let s = settings.lock().unwrap();
-                (s.follow_cursor, s.hide_in_fullscreen)
+                (s.follow_cursor, s.hide_in_fullscreen, s.dock_to_taskbar)
             };
 
             let (cx, cy) = win_monitor::get_cursor_pos();
@@ -397,6 +398,20 @@ fn spawn_system_monitor(
                         let rel_x = (cx - pos.x) as f64 / (size.width.max(1) as f64);
                         let rel_y = (cy - pos.y) as f64 / (size.height.max(1) as f64);
 
+                        // When docked on the taskbar, ALWAYS keep the taskbar area strictly click-through!
+                        let over_taskbar = if dock_to_taskbar && !dragging {
+                            win.current_monitor()
+                                .ok()
+                                .flatten()
+                                .map(|m| {
+                                    let wa = m.work_area();
+                                    cy >= wa.position.y + wa.size.height as i32
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+
                         // Tight hitbox strictly around the centered character body (bottom 46%, center 44% width)
                         let in_pet =
                             (0.28..=0.72).contains(&rel_x) && (0.55..=0.96).contains(&rel_y);
@@ -405,7 +420,7 @@ fn spawn_system_monitor(
                             && (0.02..=0.98).contains(&rel_x)
                             && (0.01..=0.98).contains(&rel_y);
 
-                        let should_ignore = !(dragging || in_pet || in_bubble);
+                        let should_ignore = over_taskbar || !(dragging || in_pet || in_bubble);
                         if should_ignore != ignoring_cursor {
                             ignoring_cursor = should_ignore;
                             let _ = win.set_ignore_cursor_events(should_ignore);

@@ -31,6 +31,8 @@ pub struct AppSettings {
     pub opacity: f64,
     pub follow_cursor: bool,
     pub hide_in_fullscreen: bool,
+    #[serde(default)]
+    pub dock_to_taskbar: bool,
     pub dnd: bool,
     pub autostart: bool,
     pub break_interval_min: u32,
@@ -67,6 +69,7 @@ impl Default for AppSettings {
             opacity: 1.0,
             follow_cursor: true,
             hide_in_fullscreen: true,
+            dock_to_taskbar: false,
             dnd: false,
             autostart: false,
             break_interval_min: 45,

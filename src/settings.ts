@@ -161,6 +161,7 @@ const bubbleFontVal = document.getElementById("bubble-font-val") as HTMLSpanElem
 const opacityRange = document.getElementById("opacity-range") as HTMLInputElement;
 const opacityVal = document.getElementById("opacity-val") as HTMLSpanElement;
 const followCursor = document.getElementById("follow-cursor") as HTMLInputElement;
+const dockTaskbar = document.getElementById("dock-taskbar") as HTMLInputElement;
 const hideFullscreen = document.getElementById("hide-fullscreen") as HTMLInputElement;
 const autostart = document.getElementById("autostart") as HTMLInputElement;
 
@@ -213,6 +214,7 @@ function syncFormFromSettings() {
   opacityRange.value = String(settings.opacity);
   opacityVal.textContent = `${Math.round(settings.opacity * 100)}%`;
   followCursor.checked = settings.followCursor;
+  dockTaskbar.checked = Boolean(settings.dockToTaskbar);
   hideFullscreen.checked = settings.hideInFullscreen;
   autostart.checked = settings.autostart;
 
@@ -709,6 +711,9 @@ opacityRange.addEventListener("change", () =>
 
 followCursor.addEventListener("change", () =>
   void commitSettings({ followCursor: followCursor.checked })
+);
+dockTaskbar.addEventListener("change", () =>
+  void commitSettings({ dockToTaskbar: dockTaskbar.checked })
 );
 hideFullscreen.addEventListener("change", () =>
   void commitSettings({ hideInFullscreen: hideFullscreen.checked })

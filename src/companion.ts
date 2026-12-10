@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import {
   getBubbleBottomPercent,
+  getSkinFootCanvasY,
   renderSkinToCanvas,
   validateSkinJson,
   type BodyFrameHint,
@@ -70,6 +71,7 @@ let settings: AppSettings = {
   opacity: 1.0,
   followCursor: true,
   hideInFullscreen: true,
+  dockToTaskbar: false,
   dnd: false,
   autostart: false,
   breakIntervalMin: 45,
@@ -953,18 +955,113 @@ function handleWindowsNotification(notif: WinNotification) {
   });
 }
 
+let fallAnimToken = 0;
+
+async function computeDockedGeometry() {
+  try {
+    const win = getCurrentWindow();
+    const [pos, size, mon] = await Promise.all([
+      win.outerPosition(),
+      win.outerSize(),
+      currentMonitor(),
+    ]);
+    if (!mon) return null;
+    syncCanvasSize();
+    const dpr = mon.scaleFactor || window.devicePixelRatio || 1;
+    const skinForLayout = previewDroppedSkin ? previewDroppedSkin.skin : activeSkin;
+    const rect = petWrap.getBoundingClientRect();
+    const footCanvasY = getSkinFootCanvasY(skinForLayout, canvas.width, canvas.height);
+    const footWinCssY = rect.top + (footCanvasY / Math.max(1, canvas.height)) * rect.height;
+    const footOffsetPhysY = Math.round(footWinCssY * dpr);
+    const taskbarTopY = mon.workArea.position.y + mon.workArea.size.height;
+    const dockedWinY = taskbarTopY - footOffsetPhysY;
+    const minX = mon.workArea.position.x - Math.round(size.width * 0.28);
+    const maxX = mon.workArea.position.x + mon.workArea.size.width - Math.round(size.width * 0.72);
+    return { win, pos, size, mon, dpr, dockedWinY, minX, maxX };
+  } catch {
+    return null;
+  }
+}
+
+async function snapToTaskbarIfDocked(animated = false, savePos = true) {
+  const token = ++fallAnimToken;
+  if (!settings.dockToTaskbar) return;
+  const geo = await computeDockedGeometry();
+  if (!geo || token !== fallAnimToken || dragStarted) return;
+
+  const targetX = Math.max(geo.minX, Math.min(geo.maxX, geo.pos.x));
+  const dropDist = geo.dockedWinY - geo.pos.y;
+
+  if (animated && dropDist > 12) {
+    let curY = geo.pos.y;
+    let vy = 0;
+    let lastTs = performance.now();
+    const gravity = 4200 * geo.dpr;
+    const maxVy = 3200 * geo.dpr;
+
+    const stepFall = (ts: number) => {
+      if (token !== fallAnimToken || dragStarted || !settings.dockToTaskbar) return;
+      const dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000));
+      lastTs = ts;
+      vy = Math.min(maxVy, vy + gravity * dt);
+      curY += vy * dt;
+
+      if (curY >= geo.dockedWinY) {
+        void geo.win
+          .setPosition(new PhysicalPosition(targetX, geo.dockedWinY))
+          .then(() => {
+            void updateOverlayPlacement();
+            if (savePos) {
+              void invoke("save_window_position", { x: targetX, y: geo.dockedWinY }).catch(() => {});
+            }
+          })
+          .catch(() => {});
+        if (dropDist > 85 * geo.dpr) {
+          triggerHop(Math.min(82, Math.round(44 + dropDist / (9 * geo.dpr))));
+        }
+        return;
+      }
+
+      void geo.win.setPosition(new PhysicalPosition(targetX, Math.round(curY))).catch(() => {});
+      requestAnimationFrame(stepFall);
+    };
+
+    requestAnimationFrame(stepFall);
+  } else {
+    try {
+      await geo.win.setPosition(new PhysicalPosition(targetX, geo.dockedWinY));
+      void updateOverlayPlacement();
+      if (savePos) {
+        void invoke("save_window_position", { x: targetX, y: geo.dockedWinY }).catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function applySettings(next: AppSettings) {
   const prevDnd = settings.dnd;
+  const prevDock = settings.dockToTaskbar;
+  const prevScale = settings.scale;
+  const prevSkin = settings.activeSkinId;
   settings = { ...next, language: next.language === "en" ? "en" : "ru" };
   applyCompanionLanguage();
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
   const fontSize = Math.max(10, Math.min(22, settings.bubbleFontSize || 13));
-  bubbleEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
-  miniPlayerEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
-  pixelHubEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
+  document.documentElement.style.setProperty("--bubble-font-size", `${fontSize}px`);
   void updateOverlayPlacement();
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
+  if (
+    settings.dockToTaskbar &&
+    (!prevDock || settings.scale !== prevScale || settings.activeSkinId !== prevSkin)
+  ) {
+    const animateDrop = !prevDock;
+    window.setTimeout(() => {
+      void snapToTaskbarIfDocked(animateDrop);
+    }, 90);
+  }
   if (!settings.followCursor || settings.dnd) {
     targetGazeX = 0;
     targetGazeY = 0;
@@ -984,6 +1081,9 @@ async function refreshSkins() {
   allSkins = await loadAllSkins();
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
+  if (settings.dockToTaskbar) {
+    window.setTimeout(() => void snapToTaskbarIfDocked(false), 60);
+  }
 }
 
 // Resize canvas cleanly to match DPR
@@ -1316,7 +1416,11 @@ function animate(now: number) {
   currentWalkX += (targetWalkX - currentWalkX) * (1 - Math.exp(-8 * dt));
 
   // Strictly whole-pixel vertical bob & horizontal shake (NO stretch, NO rotate, NO skew!)
-  let bobY = Math.round(Math.sin(timeSec * (isAsleep ? 1.8 : 2.6)) * (isAsleep ? 1 : 2)) + Math.round(hopY);
+  // When standing on the taskbar, keep feet firmly planted instead of floating up and down!
+  const idleFloat = settings.dockToTaskbar
+    ? 0
+    : Math.round(Math.sin(timeSec * (isAsleep ? 1.8 : 2.6)) * (isAsleep ? 1 : 2));
+  let bobY = idleFloat + Math.round(hopY);
   let shakeX = 0;
 
   if (dragStarted) {
@@ -1324,7 +1428,7 @@ function animate(now: number) {
   } else if (mood === "dizzy" && moodRevertAt > now) {
     // Crisp gentle whole-pixel dizzy sway (no rubbery stretch!)
     shakeX = Math.round(Math.sin(timeSec * 5.2) * 2);
-    bobY = Math.round(Math.cos(timeSec * 4.2) * 1) + Math.round(hopY);
+    bobY = (settings.dockToTaskbar ? 0 : Math.round(Math.cos(timeSec * 4.2) * 1)) + Math.round(hopY);
   } else if (now < shakeUntil) {
     shakeX = Math.round(Math.sin(now / 38) * 3);
   } else if (breakPhase === "escalated") {
@@ -1332,7 +1436,7 @@ function animate(now: number) {
     shakeX = Math.round(Math.sin(timeSec * 32) * 2);
   } else if (!isAsleep && effectiveCleaning) {
     shakeX = Math.round(Math.sin(timeSec * 6) * 3);
-    bobY = -Math.round(Math.abs(Math.sin(timeSec * 6)) * 2) + Math.round(hopY);
+    bobY = (settings.dockToTaskbar ? 0 : -Math.round(Math.abs(Math.sin(timeSec * 6)) * 2)) + Math.round(hopY);
   } else if (
     !isAsleep &&
     settings.audioReactive &&
@@ -1346,7 +1450,7 @@ function animate(now: number) {
     bobY = -Math.round(Math.max(0, Math.sin(timeSec * 5.2)) * 4) + Math.round(hopY);
     shakeX = Math.round(Math.sin(timeSec * 2.6) * 2);
   } else if (!isAsleep && activityState.isTyping) {
-    bobY = -Math.round(Math.abs(Math.sin(timeSec * 14)) * 2) + Math.round(hopY);
+    bobY = (settings.dockToTaskbar ? 0 : -Math.round(Math.abs(Math.sin(timeSec * 14)) * 2)) + Math.round(hopY);
   } else if (strollDir !== 0) {
     // Crisp walking trot step
     bobY = -(Math.floor(now / 140) % 2) * 2 + Math.round(hopY);
@@ -1478,6 +1582,7 @@ function animate(now: number) {
       vfxTime: timeSec,
       showShadow: !dragStarted,
       showPillow: isAsleep,
+      dockedFloor: settings.dockToTaskbar,
       preferSide: preferPropSide,
       activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
       isTyping: !isAsleep && activityState.isTyping,
@@ -1512,6 +1617,7 @@ let lastTargetY = 0;
 petWrap.addEventListener("mousedown", async (e) => {
   if (e.button !== 0) return;
   if ((e.target as HTMLElement).closest("button")) return;
+  fallAnimToken++;
   pointerDown = true;
   dragStarted = false;
   downScreenX = e.screenX;
@@ -1607,8 +1713,12 @@ window.addEventListener("mouseup", () => {
     dragStarted = false;
     pointerDown = false;
     void invoke("set_dragging", { dragging: false }).catch(() => {});
-    void updateOverlayPlacement();
-    void invoke("save_window_position", { x: lastTargetX, y: lastTargetY }).catch(() => {});
+    if (settings.dockToTaskbar) {
+      void snapToTaskbarIfDocked(true);
+    } else {
+      void updateOverlayPlacement();
+      void invoke("save_window_position", { x: lastTargetX, y: lastTargetY }).catch(() => {});
+    }
     // If dragged far across the screen without getting dizzy, occasionally comment on relocating!
     if (!dragDizzyTriggered && movedDist > 180) {
       const s = t();
@@ -1643,13 +1753,17 @@ async function leapAwayAcrossMonitor() {
     const minY = monTop + Math.round(16 * dpr);
     const maxY = Math.max(minY, monTop + monH - size.height - Math.round(52 * dpr));
 
-    // Jump toward the opposite side horizontally with a playful vertical hop
+    // Jump toward the opposite side horizontally with a playful vertical hop (stays on taskbar when docked!)
     const midX = monLeft + monW / 2;
     const dirX = pos.x + size.width / 2 > midX ? -1 : 1;
     const jumpX = Math.round((240 + Math.random() * 200) * dpr) * dirX;
     const jumpY = Math.round((Math.random() - 0.5) * 220 * dpr);
     const nextX = Math.max(minX, Math.min(maxX, pos.x + jumpX));
-    const nextY = Math.max(minY, Math.min(maxY, pos.y + jumpY));
+    let nextY = Math.max(minY, Math.min(maxY, pos.y + jumpY));
+    if (settings.dockToTaskbar) {
+      const geo = await computeDockedGeometry();
+      if (geo) nextY = geo.dockedWinY;
+    }
     await win.setPosition(new PhysicalPosition(nextX, nextY));
     void updateOverlayPlacement();
   } catch {
@@ -1730,6 +1844,9 @@ async function triggerPokePunishment() {
       setTemporaryMood("smug", 6200);
       spawnParticle("🔬", "#38bdf8");
       void invoke("set_temp_scale", { scale: tinyScale }).catch(() => {});
+      if (settings.dockToTaskbar) {
+        window.setTimeout(() => void snapToTaskbarIfDocked(false, false), 90);
+      }
       showBubble({
         kind: "chat",
         badge: s.punishBadge,
@@ -1738,7 +1855,11 @@ async function triggerPokePunishment() {
       });
       window.setTimeout(() => {
         void invoke("set_temp_scale", { scale: settings.scale }).catch(() => {});
-        void updateOverlayPlacement();
+        if (settings.dockToTaskbar) {
+          window.setTimeout(() => void snapToTaskbarIfDocked(false, false), 90);
+        } else {
+          void updateOverlayPlacement();
+        }
         if (breakPhase === "working" && !settings.dnd) {
           showBubble({
             kind: "chat",
@@ -2144,6 +2265,9 @@ async function init() {
     const initial = await invoke<AppSettings>("get_settings");
     applySettings(initial);
     void updateOverlayPlacement();
+    if (settings.dockToTaskbar) {
+      window.setTimeout(() => void snapToTaskbarIfDocked(false, false), 140);
+    }
     const loadedAch = await invoke<AchievementsData>("get_achievements");
     achievements = {
       stats: { ...DEFAULT_ACHIEVEMENTS.stats, ...loadedAch.stats },
@@ -3336,6 +3460,14 @@ async function init() {
 
   await listen("skins-updated", async () => {
     await refreshSkins();
+  });
+
+  await listen("position-reset", () => {
+    if (settings.dockToTaskbar) {
+      void snapToTaskbarIfDocked(true);
+    } else {
+      void updateOverlayPlacement();
+    }
   });
 
   await listen<boolean>("test-break", (event) => {

@@ -6,6 +6,10 @@
   -webkit-user-select: none;
 }
 
+:root {
+  --bubble-font-size: 13px;
+}
+
 html,
 body {
   width: 100%;
@@ -27,7 +31,6 @@ body {
 }
 
 .bubble {
-  --bubble-font-size: 13px;
   --bubble-shift-x: 0px;
   --tail-shift-x: 0px;
   --bubble-bottom: 36%;
@@ -348,7 +351,6 @@ body {
 
 /* Right-click Pixel Hub (Notifications + Clipboard History + Settings) */
 .pixel-hub {
-  --bubble-font-size: 13px;
   --hub-shift-x: 0px;
   --hub-tail-shift-x: 0px;
   --bubble-bottom: 36%;
@@ -427,7 +429,7 @@ body {
 .hub-tab {
   flex: 1;
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
-  font-size: calc(var(--bubble-font-size) * 0.78);
+  font-size: calc(var(--bubble-font-size) * 0.88);
   font-weight: 700;
   padding: 4px 6px;
   border: 2px solid #334155;
@@ -517,7 +519,7 @@ body {
   justify-content: space-between;
   gap: 6px;
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
-  font-size: calc(var(--bubble-font-size) * 0.72);
+  font-size: calc(var(--bubble-font-size) * 0.82);
   color: #7dd3fc;
   font-weight: 700;
 }
@@ -530,8 +532,8 @@ body {
 
 .hub-item-text {
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
-  font-size: calc(var(--bubble-font-size) * 0.78);
-  line-height: 1.25;
+  font-size: calc(var(--bubble-font-size) * 0.94);
+  line-height: 1.28;
   color: #e2e8f0;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -541,8 +543,10 @@ body {
 }
 
 .hub-item-copy {
-  width: 20px;
-  height: 20px;
+  width: calc(var(--bubble-font-size) * 1.25);
+  height: calc(var(--bubble-font-size) * 1.25);
+  min-width: 20px;
+  min-height: 20px;
   flex-shrink: 0;
   background: #1e293b;
   border: 2px solid #334155;
@@ -573,7 +577,7 @@ body {
 
 .hub-empty {
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
-  font-size: calc(var(--bubble-font-size) * 0.78);
+  font-size: calc(var(--bubble-font-size) * 0.92);
   color: #94a3b8;
   text-align: center;
   padding: 12px 6px;
@@ -591,7 +595,7 @@ body {
 
 .hub-clear-btn {
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
-  font-size: calc(var(--bubble-font-size) * 0.74);
+  font-size: calc(var(--bubble-font-size) * 0.84);
   font-weight: 700;
   padding: 3px 8px;
   background: #1e293b;
@@ -607,7 +611,6 @@ body {
 
 /* Floating Crisp Pixel-Art SMTC Mini-Player on hover */
 .mini-player {
-  --bubble-font-size: 14px;
   --bubble-shift-x: 0px;
   --tail-shift-x: 0px;
   --bubble-bottom: 38%;
