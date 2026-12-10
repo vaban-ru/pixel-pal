@@ -227,6 +227,14 @@ struct SkinDroppedPayload {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct FilesDropPendingPayload {
+    paths: Vec<String>,
+    count: usize,
+    first_name: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct FilesTrashedPayload {
     count: usize,
     first_name: String,
@@ -268,6 +276,19 @@ fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
         return Err(format!("SHFileOperationW failed with code {res}"));
     }
     Ok(count)
+}
+
+#[tauri::command]
+fn confirm_trash_files(paths: Vec<String>) -> Result<FilesTrashedPayload, String> {
+    let pb: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let first_name = pb
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let count = move_files_to_recycle_bin(&pb)?;
+    Ok(FilesTrashedPayload { count, first_name })
 }
 
 #[tauri::command]
@@ -592,22 +613,29 @@ pub fn run() {
                                         return;
                                     }
                                 }
-                                // Otherwise move dropped files safely to the Recycle Bin (if enabled)
+                                // Otherwise ask user to confirm before moving dropped files to Recycle Bin
                                 let drop_to_trash =
                                     drop_settings.lock().unwrap().drop_to_trash;
                                 if drop_to_trash {
-                                    let first_name = paths[0]
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("file")
-                                        .to_string();
-                                    if let Ok(count) = move_files_to_recycle_bin(paths) {
-                                        if count > 0 {
-                                            let _ = drop_handle.emit(
-                                                "files-trashed",
-                                                FilesTrashedPayload { count, first_name },
-                                            );
-                                        }
+                                    let valid_paths: Vec<String> = paths
+                                        .iter()
+                                        .filter(|p| p.exists())
+                                        .map(|p| p.to_string_lossy().to_string())
+                                        .collect();
+                                    if !valid_paths.is_empty() {
+                                        let first_name = paths[0]
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("file")
+                                            .to_string();
+                                        let _ = drop_handle.emit(
+                                            "files-drop-pending",
+                                            FilesDropPendingPayload {
+                                                count: valid_paths.len(),
+                                                first_name,
+                                                paths: valid_paths,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -657,6 +685,7 @@ pub fn run() {
             reset_break_timer,
             set_bubble_visible,
             set_dragging,
+            confirm_trash_files,
             media_control,
             get_achievements,
             save_achievements,

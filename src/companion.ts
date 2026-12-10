@@ -116,7 +116,9 @@ let lastPokeIdx = -1;
 // Real-time WASAPI audio beat state
 let audioBands: number[] = [0, 0, 0, 0, 0];
 let audioLevel = 0;
+let audioBass = 0;
 let beatImpulse = 0;
+let smoothStretch = 0;
 let lastAudioAt = 0;
 let lastSpikeAt = 0;
 
@@ -128,6 +130,7 @@ let hoverLeaveTimer: number | null = null;
 // Drop Zone state
 let dropCleanUntil = 0;
 let previewDroppedSkin: { skin: SkinJson; rawJson: string } | null = null;
+let pendingTrashPaths: string[] | null = null;
 
 // Download & heavy process watcher state
 let watcherStatus: WatcherStatusPayload = { active: false, kind: "", name: "" };
@@ -146,7 +149,8 @@ let lastZzzAt = 0;
 
 // Bubble state
 let bubbleHideTimer: number | null = null;
-let bubbleKind: "none" | "notification" | "break" | "chat" | "update" | "drop_skin" = "none";
+let bubbleKind: "none" | "notification" | "break" | "chat" | "update" | "drop_skin" | "drop_trash" =
+  "none";
 let pendingUpdateDownloadUrl: string | null = null;
 
 // Notification anti-spam grouping
@@ -278,7 +282,7 @@ function checkAndSaveAchievements(forceSave = false) {
 }
 
 function showBubble(opts: {
-  kind: "notification" | "break" | "chat" | "update" | "drop_skin";
+  kind: "notification" | "break" | "chat" | "update" | "drop_skin" | "drop_trash";
   badge?: string;
   text: string;
   swatchColor?: string;
@@ -343,6 +347,9 @@ function hideBubble() {
   }
   if (bubbleKind === "drop_skin") {
     previewDroppedSkin = null;
+  }
+  if (bubbleKind === "drop_trash") {
+    pendingTrashPaths = null;
   }
   bubbleKind = "none";
   bubbleSwatchEl.classList.add("hidden");
@@ -606,9 +613,10 @@ function animate(now: number) {
   const talkPhase = now < talkUntil ? (Math.floor(now / 120) % 2) + 1 : 0;
 
   // Decay real-time audio beat impulse & bands when silent
-  beatImpulse *= 0.84;
+  beatImpulse *= 0.85;
   if (now - lastAudioAt > 450) {
     audioLevel *= 0.85;
+    audioBass *= 0.85;
     for (let i = 0; i < 5; i++) audioBands[i] *= 0.82;
   }
 
@@ -625,12 +633,16 @@ function animate(now: number) {
   else if (watcherStatus.active) animPeriodMs = 520;
   const animFrame = Math.floor(now / animPeriodMs) % 2;
 
-  // Breathing / jumping / shaking / real-time audio beat groove motion
+  // Breathing / jumping / shaking / real-time audio beat groove & squash-and-stretch
   let bobY = Math.sin(now / (isAsleep ? 1100 : 700)) * (isAsleep ? 1.5 : 2.2);
   let shakeX = 0;
+  let targetStretch = 0;
+
+  const isMusicActive = activityState.isMusic || activityState.activity === "music";
 
   if (now < jumpUntil) {
     bobY -= Math.abs(Math.sin(now / 110)) * 12;
+    targetStretch = 0.14;
   } else if (now < shakeUntil) {
     shakeX = Math.sin(now / 42) * 3.0;
   } else if (breakPhase === "escalated") {
@@ -642,14 +654,20 @@ function animate(now: number) {
   } else if (
     !isAsleep &&
     settings.audioReactive &&
-    audioLevel > 0.04 &&
-    (activityState.isMusic || activityState.activity === "music" || beatImpulse > 0.12)
+    (audioLevel > 0.025 || beatImpulse > 0.05) &&
+    (isMusicActive || beatImpulse > 0.08)
   ) {
-    bobY = -beatImpulse * 9.0 - audioLevel * 2.2;
-    shakeX = Math.sin(now / 380) * (1.2 + audioLevel * 1.4);
-  } else if (!isAsleep && (activityState.isMusic || activityState.activity === "music")) {
-    bobY = -Math.abs(Math.sin(now / 240)) * 4.5;
-    shakeX = Math.sin(now / 480) * 1.8;
+    // Stretch vertically on bass/beat, squash slightly in between beats!
+    const energy = Math.min(1, beatImpulse * 0.95 + audioBass * 0.6 + audioLevel * 0.35);
+    bobY = -energy * 5.5;
+    shakeX = Math.sin(now / 360) * (1.2 + audioLevel * 1.6);
+    targetStretch = energy * 0.24 - 0.05;
+  } else if (!isAsleep && isMusicActive) {
+    // Fallback rhythmic squash-and-stretch even when audio loopback is silent/muted
+    const wave = Math.sin(now / 190);
+    bobY = -Math.max(0, wave) * 4.5;
+    shakeX = Math.sin(now / 380) * 1.8;
+    targetStretch = wave * 0.13;
   } else if (!isAsleep && activityState.activity === "vibecoding") {
     bobY = Math.sin(now / 380) * 3.0;
     shakeX = Math.sin(now / 760) * 1.1;
@@ -658,6 +676,11 @@ function animate(now: number) {
   } else if (idleMood === "glitch") {
     shakeX = Math.sin(now / 35) * 2.0;
   }
+
+  // Smooth springy interpolation for squash & stretch (volume-preserving: Y up -> X slightly narrower)
+  smoothStretch += (targetStretch - smoothStretch) * 0.34;
+  const stretchY = 1 + smoothStretch;
+  const stretchX = 1 - smoothStretch * 0.45;
 
   // Pick effective mood: break/temp mood > sleep/DND > activity default > random idle mood
   let effectiveMood: CompanionMood;
@@ -705,6 +728,8 @@ function animate(now: number) {
       gazeY: renderGazeY,
       bobY,
       shakeX,
+      stretchX,
+      stretchY,
       activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
       isTyping: !isAsleep && activityState.isTyping,
       isMusic: !isAsleep && activityState.isMusic,
@@ -854,10 +879,44 @@ btnBreakDone.addEventListener("click", async () => {
     hideBubble();
     return;
   }
+  if (bubbleKind === "drop_trash" && pendingTrashPaths) {
+    const pathsToTrash = pendingTrashPaths;
+    pendingTrashPaths = null;
+    hideBubble();
+    try {
+      const res = await invoke<{ count: number; firstName: string }>("confirm_trash_files", {
+        paths: pathsToTrash,
+      });
+      if (res.count > 0) {
+        dropCleanUntil = performance.now() + 4500;
+        achievements.stats.dropsEaten += 1;
+        checkAndSaveAchievements(true);
+        setTemporaryMood("happy", 2600);
+        jumpUntil = performance.now() + 480;
+        spawnParticle("😋", "#fbbf24");
+        spawnParticle("✨", "#4ade80");
+        if (settings.soundEnabled && !settings.dnd) {
+          playPetChirp();
+        }
+        if (breakPhase === "working" && !settings.dnd) {
+          const s = t();
+          showBubble({
+            kind: "chat",
+            badge: s.dropTrashBadge,
+            text: res.count === 1 ? s.dropTrashOne(res.firstName) : s.dropTrashMany(res.count),
+            autoHideMs: 3600,
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return;
+  }
   resetBreakTimer(true);
 });
 btnBreakSnooze.addEventListener("click", () => {
-  if (bubbleKind === "update" || bubbleKind === "drop_skin") {
+  if (bubbleKind === "update" || bubbleKind === "drop_skin" || bubbleKind === "drop_trash") {
     hideBubble();
     return;
   }
@@ -1058,10 +1117,11 @@ async function init() {
     if (!settings.audioReactive || settings.dnd) return;
     const { level, bass, beat, spike, bands } = event.payload;
     audioLevel = level;
+    audioBass = bass;
     audioBands = bands;
     lastAudioAt = performance.now();
     if (beat) {
-      beatImpulse = Math.min(1.0, 0.55 + bass * 0.65);
+      beatImpulse = Math.min(1.0, 0.72 + bass * 0.55);
     }
     if (
       spike &&
@@ -1111,28 +1171,28 @@ async function init() {
     }
   });
 
-  await listen<{ count: number; firstName: string }>("files-trashed", (event) => {
-    const { count, firstName } = event.payload;
-    dropCleanUntil = performance.now() + 4500;
-    achievements.stats.dropsEaten += 1;
-    checkAndSaveAchievements(true);
-    setTemporaryMood("happy", 2600);
-    jumpUntil = performance.now() + 480;
-    spawnParticle("😋", "#fbbf24");
-    spawnParticle("✨", "#4ade80");
-    if (settings.soundEnabled && !settings.dnd) {
-      playPetChirp();
-    }
-    if (breakPhase === "working" && !settings.dnd) {
+  await listen<{ paths: string[]; count: number; firstName: string }>(
+    "files-drop-pending",
+    (event) => {
+      const { paths, count, firstName } = event.payload;
+      if (!paths || paths.length === 0) return;
+      pendingTrashPaths = paths;
+      setTemporaryMood("surprised", 3000);
+      jumpUntil = performance.now() + 360;
+      if (settings.soundEnabled && !settings.dnd) {
+        playNotificationPop();
+      }
       const s = t();
       showBubble({
-        kind: "chat",
-        badge: s.dropTrashBadge,
-        text: count === 1 ? s.dropTrashOne(firstName) : s.dropTrashMany(count),
-        autoHideMs: 3600,
+        kind: "drop_trash",
+        badge: s.dropTrashConfirmBadge,
+        text: count === 1 ? s.dropTrashConfirmOne(firstName) : s.dropTrashConfirmMany(count),
+        actions: true,
+        primaryLabel: s.btnDropTrashConfirm,
+        secondaryLabel: s.btnDropCancel,
       });
     }
-  });
+  );
 
   // Downloads & heavy processes watcher
   await listen<WatcherStatusPayload>("watcher-status", (event) => {

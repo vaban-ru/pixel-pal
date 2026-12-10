@@ -229,6 +229,8 @@ export interface RenderState {
   gazeY: number; // -1..1
   bobY: number; // pixel offset for breathing/jumping
   shakeX: number; // pixel offset for angry/excited
+  stretchX?: number; // horizontal scale around feet (1 = normal)
+  stretchY?: number; // vertical scale around feet (1 = normal)
   activity?: ActivityKind;
   isTyping?: boolean;
   isMusic?: boolean;
@@ -390,6 +392,19 @@ export function renderSkinToCanvas(
   const pxScale = Math.max(1, Math.min(canvasW / STAGE_W, canvasH / STAGE_H));
   const offsetX = Math.floor((canvasW - STAGE_W * pxScale) / 2) + Math.round(state.shakeX);
   const offsetY = Math.floor((canvasH - STAGE_H * pxScale) / 2) + Math.round(state.bobY);
+
+  const sxFactor = state.stretchX ?? 1;
+  const syFactor = state.stretchY ?? 1;
+  const hasStretch = Math.abs(sxFactor - 1) > 0.002 || Math.abs(syFactor - 1) > 0.002;
+  if (hasStretch) {
+    // Anchor squash & stretch to bottom-center of the character so feet stay grounded
+    const pivotX = offsetX + CX * pxScale;
+    const pivotY = offsetY + (CY + 44) * pxScale;
+    ctx.save();
+    ctx.translate(pivotX, pivotY);
+    ctx.scale(sxFactor, syFactor);
+    ctx.translate(-pivotX, -pivotY);
+  }
 
   const palette = resolvePalette(skin);
 
@@ -726,6 +741,10 @@ export function renderSkinToCanvas(
         }
       }
     }
+  }
+
+  if (hasStretch) {
+    ctx.restore();
   }
 }
 

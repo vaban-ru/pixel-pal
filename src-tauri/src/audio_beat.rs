@@ -60,7 +60,7 @@ fn goertzel_energy(samples: &[f32], sample_rate: f32, target_hz: f32) -> f32 {
         q1 = q0;
     }
     let power = (q1 * q1 + q2 * q2 - q1 * q2 * coeff).max(0.0);
-    (power.sqrt() / (n as f32) * 4.5).clamp(0.0, 1.0)
+    (power.sqrt() / (n as f32) * 9.0).clamp(0.0, 1.0)
 }
 
 pub fn spawn_audio_beat_monitor(app: AppHandle, settings: Arc<Mutex<AppSettings>>) {
@@ -213,9 +213,9 @@ unsafe fn run_loopback_session(
             sq_sum += s * s;
         }
         let rms = (sq_sum / (mono_buf.len() as f32)).sqrt();
-        let level = (rms * 3.8).clamp(0.0, 1.0);
+        let level = (rms * 6.5).clamp(0.0, 1.0);
 
-        if level < 0.012 {
+        if level < 0.008 {
             if !was_silent && last_emit.elapsed() >= Duration::from_millis(120) {
                 was_silent = true;
                 smooth_bands = [0.0; 5];
@@ -250,21 +250,21 @@ unsafe fn run_loopback_session(
         let bass = (raw_bands[0] * 0.65 + raw_bands[1] * 0.35).clamp(0.0, 1.0);
         let now = Instant::now();
 
-        let beat = bass > 0.20
-            && bass > avg_bass * 1.42
-            && now.duration_since(last_beat) >= Duration::from_millis(190);
+        let beat = bass > 0.06
+            && bass > avg_bass * 1.24
+            && now.duration_since(last_beat) >= Duration::from_millis(165);
         if beat {
             last_beat = now;
         }
 
-        let spike = level > 0.68
-            && avg_level < 0.20
+        let spike = level > 0.72
+            && avg_level < 0.18
             && now.duration_since(last_spike) >= Duration::from_secs(6);
         if spike {
             last_spike = now;
         }
 
-        avg_bass = avg_bass * 0.88 + bass * 0.12;
+        avg_bass = avg_bass * 0.86 + bass * 0.14;
         avg_level = avg_level * 0.92 + level * 0.08;
 
         if last_emit.elapsed() >= Duration::from_millis(38) || beat || spike {
