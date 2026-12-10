@@ -32,6 +32,8 @@ const btnBreakSnooze = document.getElementById("btn-break-snooze") as HTMLButton
 
 let settings: AppSettings = {
   language: "ru",
+  autoCheckUpdates: true,
+  replaceWindowsToasts: false,
   activeSkinId: "clawd",
   scale: 1.0,
   opacity: 1.0,
@@ -99,7 +101,8 @@ let lastZzzAt = 0;
 
 // Bubble state
 let bubbleHideTimer: number | null = null;
-let bubbleKind: "none" | "notification" | "break" | "chat" = "none";
+let bubbleKind: "none" | "notification" | "break" | "chat" | "update" = "none";
+let pendingUpdateDownloadUrl: string | null = null;
 
 // Notification anti-spam grouping
 interface NotifGroup {
@@ -163,10 +166,12 @@ function spawnParticle(symbol: string, color: string) {
 }
 
 function showBubble(opts: {
-  kind: "notification" | "break" | "chat";
+  kind: "notification" | "break" | "chat" | "update";
   badge?: string;
   text: string;
   actions?: boolean;
+  primaryLabel?: string;
+  secondaryLabel?: string;
   escalated?: boolean;
   autoHideMs?: number;
 }) {
@@ -187,6 +192,9 @@ function showBubble(opts: {
   }
   bubbleTextEl.textContent = opts.text;
   if (opts.actions) {
+    const s = t();
+    btnBreakDone.textContent = opts.primaryLabel ?? s.btnBreakDone;
+    btnBreakSnooze.textContent = opts.secondaryLabel ?? s.btnBreakSnooze;
     bubbleActionsEl.classList.remove("hidden");
   } else {
     bubbleActionsEl.classList.add("hidden");
@@ -637,8 +645,52 @@ window.addEventListener(
 );
 
 bubbleCloseEl.addEventListener("click", () => hideBubble());
-btnBreakDone.addEventListener("click", () => resetBreakTimer(true));
-btnBreakSnooze.addEventListener("click", () => snoozeBreak());
+btnBreakDone.addEventListener("click", () => {
+  if (bubbleKind === "update" && pendingUpdateDownloadUrl) {
+    const url = pendingUpdateDownloadUrl;
+    pendingUpdateDownloadUrl = null;
+    btnBreakDone.textContent = t().btnInstallingUpdate;
+    void invoke("install_update", { downloadUrl: url }).catch(() => hideBubble());
+    return;
+  }
+  resetBreakTimer(true);
+});
+btnBreakSnooze.addEventListener("click", () => {
+  if (bubbleKind === "update") {
+    hideBubble();
+    return;
+  }
+  snoozeBreak();
+});
+
+async function runAutoUpdateCheck() {
+  if (!settings.autoCheckUpdates || settings.dnd || breakPhase !== "working") return;
+  try {
+    const info = await invoke<{
+      currentVersion: string;
+      latestVersion: string;
+      hasUpdate: boolean;
+      downloadUrl: string | null;
+    }>("check_for_updates");
+    if (info.hasUpdate && info.downloadUrl) {
+      pendingUpdateDownloadUrl = info.downloadUrl;
+      const s = t();
+      setTemporaryMood("excited", 3000);
+      jumpUntil = performance.now() + 550;
+      spawnParticle("★", "#50a8eb");
+      showBubble({
+        kind: "update",
+        badge: s.updateBubbleBadge,
+        text: s.updateAvailable(info.latestVersion),
+        actions: true,
+        primaryLabel: s.btnUpdateNow,
+        secondaryLabel: s.btnUpdateLater,
+      });
+    }
+  } catch {
+    // Silent fail for background auto-update checks
+  }
+}
 
 async function init() {
   // Start rendering immediately with the default built-in skin
@@ -766,6 +818,10 @@ async function init() {
     resetBreakTimer(false);
     showBubble({ kind: "chat", text: t().timerResetBubble, autoHideMs: 2200 });
   });
+
+  // Silent auto-update check 7s after startup, then every 6 hours
+  window.setTimeout(() => void runAutoUpdateCheck(), 7000);
+  window.setInterval(() => void runAutoUpdateCheck(), 6 * 60 * 60 * 1000);
 }
 
 void init();

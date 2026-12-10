@@ -2,6 +2,8 @@ export type AppLanguage = "ru" | "en";
 
 export interface AppSettings {
   language: AppLanguage;
+  autoCheckUpdates: boolean;
+  replaceWindowsToasts: boolean;
   activeSkinId: string;
   scale: number;
   opacity: number;

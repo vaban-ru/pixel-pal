@@ -39,14 +39,29 @@ Pixel Pal sits cleanly on top of your Windows desktop, tracks your cursor with i
   - Grumpy, sarcastic quips when you poke it.
   - Falls asleep when you're idle and smoothly follows your cursor across the screen.
 - **Smart break reminders** — tracks real active PC time, automatically resets when you step away, and escalates if you ignore the reminder.
-- **Windows notifications** — reads the local Windows notification database (`wpndatabase.db`) with anti-spam grouping and an app ignore list.
-- **Custom pixel-art skins (`companion-skin/1` / `chip-skin/1`)**:
-  - Built-in skins: **Clawd** and **Robo-cube**.
-  - Built-in Control Panel includes a ready-to-use AI skin prompt (for ChatGPT / Claude / Gemini), live JSON validator, and animated mood preview.
+- **Windows notifications** — reads the local Windows notification database (`wpndatabase.db`) with anti-spam grouping, an app ignore list, and an optional setting to **replace native Windows toast popups** so only Pixel Pal displays them.
+- **Built-in & custom skins (`companion-skin/1` / `chip-skin/1`)** — 4 built-in characters, AI skin generator prompt, live JSON validator/preview, and 1-click `.json` export for sharing.
 - **Native desktop UX**:
-  - Drag anywhere on screen (position is remembered).
-  - Resize smoothly with `Ctrl + Mouse Wheel`.
-  - Control Panel with Light / Dark / System theme switcher, Do Not Disturb mode, Windows autostart, and auto-hide in fullscreen games & videos.
+  - Drag anywhere on screen (position is remembered), resize smoothly with `Ctrl + Mouse Wheel`.
+  - Control Panel with **RU / EN** localization, Light / Dark / System themes, Do Not Disturb (puts Pixel Pal to sleep), Windows autostart, auto-hide in fullscreen games & videos, and **one-click auto-updates** from GitHub Releases.
+
+---
+
+## Skins & Creating Your Own
+
+Pixel Pal ships with 4 built-in pixel-art skins: **Clawd**, **Robo-cube**, **Cyber Octopus**, and **Friendly Ghost**.
+
+<div align="center">
+
+![Pixel Pal Built-in Skins](assets/skins.png)
+
+</div>
+
+Want your own character, pet, game hero, or anime mascot?
+1. Open the **Control Panel** (right-click the companion or click the gear icon) → **Skins & Prompt**.
+2. Click **Copy Prompt** and paste it into ChatGPT, Claude, or Gemini along with your character description (or reference image).
+3. Paste the generated JSON (or load a `.json` file) into the studio — Pixel Pal validates it in real time and shows a live animated preview.
+4. Click **Save & Apply** to install it, or click the **↓** button on any skin card to export and share it as `.json`!
 
 ---
 

@@ -119,6 +119,8 @@ const escalateAfterVal = document.getElementById("escalate-after-val") as HTMLSp
 const soundEnabled = document.getElementById("sound-enabled") as HTMLInputElement;
 
 const notifEnabled = document.getElementById("notif-enabled") as HTMLInputElement;
+const replaceToasts = document.getElementById("replace-toasts") as HTMLInputElement;
+const autoCheckUpdates = document.getElementById("auto-check-updates") as HTMLInputElement;
 const notifDuration = document.getElementById("notif-duration") as HTMLInputElement;
 const notifDurationVal = document.getElementById("notif-duration-val") as HTMLSpanElement;
 const notifGroup = document.getElementById("notif-group") as HTMLInputElement;
@@ -158,6 +160,8 @@ function syncFormFromSettings() {
   soundEnabled.checked = settings.soundEnabled;
 
   notifEnabled.checked = settings.notificationsEnabled;
+  replaceToasts.checked = Boolean(settings.replaceWindowsToasts);
+  autoCheckUpdates.checked = settings.autoCheckUpdates !== false;
   notifDuration.value = String(settings.notificationDurationSec);
   notifDurationVal.textContent = `${settings.notificationDurationSec} ${s.unitSec}`;
   notifGroup.value = String(settings.notificationGroupSec);
@@ -214,23 +218,35 @@ function renderSkinGrid() {
     card.appendChild(nameEl);
     card.appendChild(tagEl);
 
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "skin-card-actions";
+
+    // Export / Share JSON button (works for both built-in and custom skins)
+    const exportBtn = document.createElement("button");
+    exportBtn.className = "skin-card-export";
+    exportBtn.type = "button";
+    exportBtn.title = t().skinExportTitle;
+    exportBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>`;
+    exportBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      exportSkinAsJson(rec);
+    });
+    actionsEl.appendChild(exportBtn);
+
     if (!rec.builtin) {
       const delBtn = document.createElement("button");
       delBtn.className = "skin-card-del";
+      delBtn.type = "button";
       delBtn.title = t().skinDeleteTitle;
       delBtn.textContent = "×";
-      delBtn.addEventListener("click", async (e) => {
+      delBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        await invoke("delete_custom_skin", { id: rec.id });
-        if (settings.activeSkinId === rec.id) {
-          await commitSettings({ activeSkinId: skins[0].id });
-        }
-        skins = await loadAllSkins();
-        renderSkinGrid();
-        showToast(t().toastSkinDeleted);
+        openDeleteModal(rec);
       });
-      card.appendChild(delBtn);
+      actionsEl.appendChild(delBtn);
     }
+
+    card.appendChild(actionsEl);
 
     card.addEventListener("click", () => {
       void commitSettings({ activeSkinId: rec.id });
@@ -239,6 +255,55 @@ function renderSkinGrid() {
     skinGrid.appendChild(card);
   }
 }
+
+function exportSkinAsJson(rec: SkinRecord) {
+  const json = JSON.stringify(rec.skin, null, 2);
+  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${rec.id}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(t().toastSkinExported(rec.name));
+}
+
+// Delete skin confirmation modal
+const deleteModalEl = document.getElementById("delete-modal") as HTMLDivElement | null;
+const deleteModalDescEl = document.getElementById("delete-modal-desc") as HTMLParagraphElement | null;
+const btnModalCancel = document.getElementById("btn-modal-cancel") as HTMLButtonElement | null;
+const btnModalConfirm = document.getElementById("btn-modal-confirm") as HTMLButtonElement | null;
+let pendingDeleteSkin: SkinRecord | null = null;
+
+function openDeleteModal(rec: SkinRecord) {
+  pendingDeleteSkin = rec;
+  if (deleteModalDescEl) deleteModalDescEl.textContent = t().deleteModalDesc(rec.name);
+  deleteModalEl?.classList.remove("hidden");
+}
+
+function closeDeleteModal() {
+  pendingDeleteSkin = null;
+  deleteModalEl?.classList.add("hidden");
+}
+
+btnModalCancel?.addEventListener("click", () => closeDeleteModal());
+deleteModalEl?.addEventListener("click", (e) => {
+  if (e.target === deleteModalEl) closeDeleteModal();
+});
+btnModalConfirm?.addEventListener("click", async () => {
+  const rec = pendingDeleteSkin;
+  closeDeleteModal();
+  if (!rec) return;
+  await invoke("delete_custom_skin", { id: rec.id });
+  if (settings.activeSkinId === rec.id) {
+    await commitSettings({ activeSkinId: skins[0].id });
+  }
+  skins = await loadAllSkins();
+  renderSkinGrid();
+  showToast(t().toastSkinDeleted);
+});
 
 // Skin Studio live validation & preview
 function evaluateDraftJson() {
@@ -371,6 +436,12 @@ soundEnabled.addEventListener("change", () =>
 
 notifEnabled.addEventListener("change", () =>
   void commitSettings({ notificationsEnabled: notifEnabled.checked })
+);
+replaceToasts.addEventListener("change", () =>
+  void commitSettings({ replaceWindowsToasts: replaceToasts.checked })
+);
+autoCheckUpdates.addEventListener("change", () =>
+  void commitSettings({ autoCheckUpdates: autoCheckUpdates.checked })
 );
 notifDuration.addEventListener("input", () => {
   notifDurationVal.textContent = `${notifDuration.value} ${t().unitSec}`;

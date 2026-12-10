@@ -7,11 +7,19 @@ fn default_language() -> String {
     "ru".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub replace_windows_toasts: bool,
     pub active_skin_id: String,
     pub scale: f64,
     pub opacity: f64,
@@ -35,6 +43,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: default_language(),
+            auto_check_updates: true,
+            replace_windows_toasts: false,
             active_skin_id: "clawd".to_string(),
             scale: 1.0,
             opacity: 1.0,
@@ -99,6 +109,7 @@ pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), Stri
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())?;
     let _ = crate::win_monitor::set_autostart(settings.autostart);
+    let _ = crate::win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
     Ok(())
 }
 

@@ -261,6 +261,17 @@
                 </span>
               </label>
 
+              <label class="switch-row" style="margin-bottom: 12px; border-bottom: 1px solid var(--border);">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="replaceToastsTitle">Заменять всплывающие баннеры Windows</span>
+                  <span class="switch-row__desc" data-i18n="replaceToastsDesc">Скрывает стандартные тосты Windows, чтобы уведомления показывал только Pixel Pal (восстанавливаются при выходе)</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="replace-toasts" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
+
               <div class="field">
                 <label class="field__label" for="notif-duration" data-i18n="notifDurationLabel">Сколько секунд показывать облачко</label>
                 <div class="range-wrap">
@@ -378,6 +389,17 @@
               </div>
             </header>
             <div class="base-card__body">
+              <label class="switch-row switch-row--first">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="autoUpdateTitle">Автопроверка обновлений при запуске</span>
+                  <span class="switch-row__desc" data-i18n="autoUpdateDesc">Автоматически проверять новые релизы на GitHub</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="auto-check-updates" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
+
               <div class="btn-row">
                 <button id="btn-check-updates" class="base-button base-button--secondary" type="button" data-i18n="btnCheckUpdates">
                   Проверить обновления
@@ -390,6 +412,17 @@
           </section>
         </section>
       </main>
+    </div>
+
+    <div id="delete-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <h3 id="delete-modal-title" class="modal-card__title" data-i18n="deleteModalTitle">Удалить скин?</h3>
+        <p id="delete-modal-desc" class="modal-card__desc"></p>
+        <div class="modal-card__actions">
+          <button id="btn-modal-cancel" class="base-button base-button--secondary" type="button" data-i18n="btnCancel">Отмена</button>
+          <button id="btn-modal-confirm" class="base-button base-button--danger" type="button" data-i18n="btnDelete">Удалить</button>
+        </div>
+      </div>
     </div>
 
     <div id="toast" class="toast hidden"></div>

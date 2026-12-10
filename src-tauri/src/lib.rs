@@ -338,6 +338,9 @@ fn setup_tray(
                 }
             }
             "quit" => {
+                if settings_for_menu.lock().unwrap().replace_windows_toasts {
+                    let _ = win_monitor::set_windows_toasts_suppressed(false);
+                }
                 app.exit(0);
             }
             _ => {}
@@ -375,6 +378,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let loaded = ensure_settings_loaded(&handle, &setup_settings, &setup_loaded);
+            if loaded.replace_windows_toasts {
+                let _ = win_monitor::set_windows_toasts_suppressed(true);
+            }
 
             // Apply saved window size & position (or place in bottom-right of primary monitor on first launch)
             apply_main_window_scale(&handle, loaded.scale);

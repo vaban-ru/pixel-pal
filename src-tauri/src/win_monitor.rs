@@ -3,8 +3,8 @@ use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -124,5 +124,36 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
         let _ = RegCloseKey(hkey);
         result
+    }
+}
+
+const PUSH_NOTIF_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications";
+const TOAST_ENABLED_VAL: &str = "ToastEnabled";
+
+/// Suppress or restore Windows native toast popups via HKCU\...\PushNotifications\ToastEnabled.
+/// Notifications still get written to wpndatabase.db so Pixel Pal can render them instead.
+pub fn set_windows_toasts_suppressed(suppressed: bool) -> Result<(), String> {
+    let subkey = to_wide(PUSH_NOTIF_SUBKEY);
+    let value_name = to_wide(TOAST_ENABLED_VAL);
+    let mut hkey = HKEY::default();
+    unsafe {
+        RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey)
+            .ok()
+            .map_err(|e| format!("RegCreateKeyW failed: {e}"))?;
+
+        let val: u32 = if suppressed { 0 } else { 1 };
+        let bytes = val.to_le_bytes();
+        let res = RegSetValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            0,
+            REG_DWORD,
+            Some(&bytes),
+        )
+        .ok()
+        .map_err(|e| format!("RegSetValueExW ToastEnabled failed: {e}"));
+
+        let _ = RegCloseKey(hkey);
+        res
     }
 }

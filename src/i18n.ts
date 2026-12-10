@@ -28,6 +28,13 @@ export const UI_STRINGS = {
     skinMetaBuiltin: "Встроенный",
     skinMetaCustom: "Пользовательский",
     skinDeleteTitle: "Удалить скин",
+    skinExportTitle: "Поделиться (.json)",
+    toastSkinExported: (name: string) => `Скин «${name}» выгружен в .json`,
+    deleteModalTitle: "Удалить скин?",
+    deleteModalDesc: (name: string) =>
+      `Скин «${name}» будет удалён без возможности восстановления.`,
+    btnCancel: "Отмена",
+    btnDelete: "Удалить",
 
     // Breaks tab
     breaksTitle: "Напоминания о перерывах",
@@ -51,6 +58,9 @@ export const UI_STRINGS = {
     notifCardTitle: "Обработка уведомлений",
     notifEnabledTitle: "Реагировать на уведомления Windows",
     notifEnabledDesc: "Эмоция + облачко с названием приложения и текстом",
+    replaceToastsTitle: "Заменять всплывающие баннеры Windows",
+    replaceToastsDesc:
+      "Скрывает стандартные тосты Windows, чтобы уведомления показывал только Pixel Pal (восстанавливаются при выходе)",
     notifDurationLabel: "Сколько секунд показывать облачко",
     notifGroupLabel: "Окно анти-спам группировки (секунд)",
     ignoredAppsLabel: "Игнорируемые приложения (через запятую)",
@@ -75,6 +85,8 @@ export const UI_STRINGS = {
     // Updates card
     updatesCardTitle: "Обновления",
     updatesVersionLabel: "Текущая версия",
+    autoUpdateTitle: "Автопроверка обновлений при запуске",
+    autoUpdateDesc: "Автоматически проверять новые релизы на GitHub",
     btnCheckUpdates: "Проверить обновления",
     btnCheckingUpdates: "Проверяю...",
     btnInstallUpdate: "Скачать и установить",
@@ -82,6 +94,9 @@ export const UI_STRINGS = {
     updateUpToDate: "Установлена последняя версия",
     updateAvailable: (ver: string) => `Доступна новая версия v${ver}!`,
     updateError: "Не удалось проверить обновления",
+    updateBubbleBadge: "Обновление",
+    btnUpdateNow: "Обновить",
+    btnUpdateLater: "Позже",
 
     // Units & Toasts
     unitMin: "мин",
@@ -168,6 +183,13 @@ export const UI_STRINGS = {
     skinMetaBuiltin: "Built-in",
     skinMetaCustom: "Custom",
     skinDeleteTitle: "Delete skin",
+    skinExportTitle: "Export / Share (.json)",
+    toastSkinExported: (name: string) => `Exported «${name}» as .json`,
+    deleteModalTitle: "Delete skin?",
+    deleteModalDesc: (name: string) =>
+      `Skin «${name}» will be permanently deleted.`,
+    btnCancel: "Cancel",
+    btnDelete: "Delete",
 
     // Breaks tab
     breaksTitle: "Break Reminders",
@@ -191,6 +213,9 @@ export const UI_STRINGS = {
     notifCardTitle: "Notification Handling",
     notifEnabledTitle: "React to Windows notifications",
     notifEnabledDesc: "Show an expression and bubble with app name and message",
+    replaceToastsTitle: "Replace native Windows toast popups",
+    replaceToastsDesc:
+      "Hides Windows popup banners so only Pixel Pal displays them (restored automatically on exit)",
     notifDurationLabel: "Bubble display duration (seconds)",
     notifGroupLabel: "Anti-spam grouping window (seconds)",
     ignoredAppsLabel: "Ignored apps (comma-separated)",
@@ -215,6 +240,8 @@ export const UI_STRINGS = {
     // Updates card
     updatesCardTitle: "Updates",
     updatesVersionLabel: "Current version",
+    autoUpdateTitle: "Auto-check for updates on startup",
+    autoUpdateDesc: "Automatically check GitHub Releases for new versions",
     btnCheckUpdates: "Check for updates",
     btnCheckingUpdates: "Checking...",
     btnInstallUpdate: "Download & Install",
@@ -222,6 +249,9 @@ export const UI_STRINGS = {
     updateUpToDate: "You are on the latest version",
     updateAvailable: (ver: string) => `New version v${ver} is available!`,
     updateError: "Failed to check for updates",
+    updateBubbleBadge: "Update",
+    btnUpdateNow: "Update",
+    btnUpdateLater: "Later",
 
     // Units & Toasts
     unitMin: "min",

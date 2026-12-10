@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import clawdJson from "./clawd.json";
 import roboCubeJson from "./robo-cube.json";
+import cyberOctopusJson from "./cyber-octopus.json";
+import friendlyGhostJson from "./friendly-ghost.json";
 import { validateSkinJson } from "../skinEngine";
 import type { CustomSkinEntry, SkinJson, SkinRecord } from "../types";
 
@@ -18,6 +20,20 @@ export const BUILTIN_SKINS: SkinRecord[] = [
     author: (roboCubeJson as unknown as SkinJson).author,
     builtin: true,
     skin: roboCubeJson as unknown as SkinJson,
+  },
+  {
+    id: (cyberOctopusJson as unknown as SkinJson).id,
+    name: (cyberOctopusJson as unknown as SkinJson).name,
+    author: (cyberOctopusJson as unknown as SkinJson).author,
+    builtin: true,
+    skin: cyberOctopusJson as unknown as SkinJson,
+  },
+  {
+    id: (friendlyGhostJson as unknown as SkinJson).id,
+    name: (friendlyGhostJson as unknown as SkinJson).name,
+    author: (friendlyGhostJson as unknown as SkinJson).author,
+    builtin: true,
+    skin: friendlyGhostJson as unknown as SkinJson,
   },
 ];
 

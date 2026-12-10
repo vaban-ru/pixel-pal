@@ -404,19 +404,43 @@ body {
   color: var(--ink-muted);
 }
 
-.skin-card-del {
+.skin-card-actions {
   position: absolute;
   top: 8px;
   right: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+.skin-card-export,
+.skin-card-del {
   width: 24px;
   height: 24px;
   border-radius: var(--radius-full);
   border: none;
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
   line-height: 1;
   cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.skin-card-export {
+  background: var(--field-bg);
+  color: var(--ink-secondary);
+}
+
+.skin-card-export:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.skin-card-del {
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 15px;
 }
 
 .skin-card-del:hover {
@@ -609,6 +633,63 @@ body {
 
 .base-button--danger-soft:hover:not(:disabled) {
   filter: brightness(1.08);
+}
+
+.base-button--danger {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.base-button--danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+/* ============================================
+   BaseModal (Vaban VPN Panel confirmation modal)
+   ============================================ */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 12, 17, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 200;
+  transition: opacity 160ms ease;
+}
+
+.modal-overlay.hidden {
+  display: none;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  box-shadow: var(--shadow-md);
+}
+
+.modal-card__title {
+  font-size: 17px;
+  font-weight: 500;
+  color: var(--ink);
+  margin-bottom: 8px;
+}
+
+.modal-card__desc {
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+  margin-bottom: 18px;
+  line-height: 1.45;
+}
+
+.modal-card__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 /* ============================================
