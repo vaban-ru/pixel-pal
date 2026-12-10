@@ -58,7 +58,6 @@ const hubTabClipEl = document.getElementById("hub-tab-clip") as HTMLButtonElemen
 const hubSettingsEl = document.getElementById("hub-settings") as HTMLButtonElement;
 const hubCloseEl = document.getElementById("hub-close") as HTMLButtonElement;
 const hubListEl = document.getElementById("hub-list") as HTMLDivElement;
-const hubFooterEl = document.getElementById("hub-footer") as HTMLDivElement;
 const hubClearEl = document.getElementById("hub-clear") as HTMLButtonElement;
 
 let settings: AppSettings = {
@@ -351,6 +350,7 @@ function applyCompanionLanguage() {
   document.documentElement.lang = settings.language === "en" ? "en" : "ru";
   bubbleCloseEl.title = s.closeTooltip;
   bubbleCopyEl.title = s.copyTooltip;
+  hubSettingsEl.textContent = s.hubSettingsLabel;
   hubSettingsEl.title = s.hubSettingsTooltip;
   hubCloseEl.title = s.closeTooltip;
   hubClearEl.textContent = s.hubClear;
@@ -479,7 +479,7 @@ function renderHubList() {
   hubListEl.innerHTML = "";
 
   if (hubTab === "notifs") {
-    hubFooterEl.classList.toggle("hidden", notifHistory.length === 0);
+    hubClearEl.classList.toggle("hidden", notifHistory.length === 0);
     if (notifHistory.length === 0) {
       const empty = document.createElement("div");
       empty.className = "hub-empty";
@@ -542,7 +542,7 @@ function renderHubList() {
       hubListEl.appendChild(row);
     }
   } else {
-    hubFooterEl.classList.toggle("hidden", clipHistory.length === 0);
+    hubClearEl.classList.toggle("hidden", clipHistory.length === 0);
     if (clipHistory.length === 0) {
       const empty = document.createElement("div");
       empty.className = "hub-empty";

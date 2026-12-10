@@ -570,6 +570,7 @@ export const UI_STRINGS = {
     // Right-click Pixel Hub (Notifications & Clipboard History)
     hubTabNotifs: "Уведы",
     hubTabClip: "Буфер",
+    hubSettingsLabel: "Настройки",
     hubSettingsTooltip: "Открыть настройки",
     hubClear: "Очистить",
     hubNotifsEmpty: "Пока тихо — перехваченных уведомлений ещё не было.",
@@ -1266,6 +1267,7 @@ export const UI_STRINGS = {
     // Right-click Pixel Hub (Notifications & Clipboard History)
     hubTabNotifs: "Alerts",
     hubTabClip: "Clipboard",
+    hubSettingsLabel: "Settings",
     hubSettingsTooltip: "Open settings",
     hubClear: "Clear",
     hubNotifsEmpty: "All quiet — no intercepted notifications yet.",

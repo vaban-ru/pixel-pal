@@ -585,23 +585,45 @@ body {
 
 .hub-footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   flex-shrink: 0;
+  padding-top: 2px;
+  border-top: 2px solid #1e293b;
 }
 
-.hub-footer.hidden {
-  display: none;
-}
-
+.hub-settings-btn,
 .hub-clear-btn {
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
   font-size: calc(var(--bubble-font-size) * 0.84);
   font-weight: 700;
-  padding: 3px 8px;
+  padding: 4px 9px;
   background: #1e293b;
   border: 2px solid #334155;
-  color: #94a3b8;
+  border-radius: 0;
+  color: #e2e8f0;
   cursor: pointer;
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.35);
+}
+
+.hub-settings-btn {
+  flex: 1;
+  text-align: center;
+}
+
+.hub-settings-btn:hover {
+  background: #28364e;
+  border-color: #7dd3fc;
+  color: #ffffff;
+}
+
+.hub-clear-btn {
+  color: #94a3b8;
+}
+
+.hub-clear-btn.hidden {
+  display: none;
 }
 
 .hub-clear-btn:hover {
