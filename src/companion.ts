@@ -896,13 +896,14 @@ function animate(now: number) {
         const gy = Math.max(-1, Math.min(1, (by - 78) / 48));
         sceneGazeOverride = [gx, gy];
         if (sceneP > 0.45 && sceneP < 0.62) {
-          sceneMood = "excited";
+          // Keep eyes WIDE OPEN with pupils locked on the butterfly while jumping!
+          sceneMood = "surprised";
           sceneBodyFrame = "bounce";
           if (!idleSceneMidFired) {
             idleSceneMidFired = true;
             triggerHop(115, 0);
           }
-        } else if (sceneP >= 0.78) {
+        } else if (sceneP >= 0.84) {
           sceneMood = "happy";
           sceneBodyFrame = "happy";
         } else {
@@ -912,13 +913,10 @@ function animate(now: number) {
         break;
       }
       case "juggling": {
-        sceneMood = sceneP > 0.85 ? "happy" : "focus";
+        // Keep eyes OPEN & focused while balls are in the air!
+        sceneMood = "focus";
         sceneGazeOverride = [Math.sin(timeSec * 4.8) * 0.65, -0.75];
         sceneBodyFrame = Math.floor(now / 260) % 2 === 0 ? "base" : "idle2";
-        if (sceneP > 0.85) {
-          sceneBodyFrame = "happy";
-          sceneBlush = 0.4;
-        }
         break;
       }
       case "stroll": {
@@ -1042,6 +1040,7 @@ function animate(now: number) {
   }
 
   // Strictly non-overlapping effective mood priority
+  // Eyes stay OPEN during watching, music, gaming, reading, chatting (never watch movies with closed eyes!)
   let effectiveMood: CompanionMood;
   if (breakPhase !== "working" || moodRevertAt > 0) {
     effectiveMood = mood;
@@ -1050,15 +1049,15 @@ function animate(now: number) {
   } else if (effectiveCleaning) {
     effectiveMood = "focus";
   } else if (activityState.activity === "gaming") {
-    effectiveMood = "excited";
+    effectiveMood = "neutral";
   } else if (activityState.activity === "vibecoding") {
     effectiveMood = "smug";
   } else if (activityState.activity === "coding") {
     effectiveMood = "focus";
   } else if (activityState.activity === "watching") {
-    effectiveMood = "happy";
+    effectiveMood = "neutral";
   } else if (isMusicActive) {
-    effectiveMood = "happy";
+    effectiveMood = "neutral";
   } else if (sceneMood !== null) {
     effectiveMood = sceneMood;
   } else {
@@ -1084,6 +1083,9 @@ function animate(now: number) {
     effectiveMood === "heart" ||
     effectiveMood === "excited" ||
     effectiveMood === "wink" ||
+    activityState.activity === "watching" ||
+    activityState.activity === "gaming" ||
+    isMusicActive ||
     idleScene === "butterfly_chase"
   ) {
     pupilSize = "L";

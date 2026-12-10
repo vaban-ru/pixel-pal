@@ -797,9 +797,21 @@ export function renderSkinToCanvas(
     drawCheek(blushRX, blushY);
   }
 
-  // 3. Mouth
+  // 3. Mouth (smile gently when watching movies, playing games, or vibing to music with open eyes!)
   const mouth = resolveSprite(skin, skin.mouth ?? "mouth");
-  const mouthFrame = pickMouthFrame(mouth, state.mood, state.talkPhase);
+  const actForMouth = state.activity ?? "idle";
+  const happyOpenEyeActivity =
+    state.mood === "neutral" &&
+    state.talkPhase === 0 &&
+    (actForMouth === "watching" ||
+      Boolean(state.isWatching) ||
+      actForMouth === "music" ||
+      Boolean(state.isMusic) ||
+      actForMouth === "gaming" ||
+      scene === "juggling");
+  const mouthFrame = happyOpenEyeActivity
+    ? pickMouthFrame(mouth, "happy", 0)
+    : pickMouthFrame(mouth, state.mood, state.talkPhase);
   const mouthX = CX + baseMouthOffX;
   const mouthY = CY + baseMouthOffY;
   drawSprite(mouth, mouthFrame, mouthX, mouthY);
@@ -881,8 +893,8 @@ export function renderSkinToCanvas(
       fillDealLens(lx0, ly0, lx1, ly1);
       fillDealLens(rx0, ry0, rx1, ry1);
     } else if (mode === "3d") {
-      drawLensFrame(lx0, ly0, lx1, ly1, "#ef4444", 0.42);
-      drawLensFrame(rx0, ry0, rx1, ry1, "#22d3ee", 0.42);
+      drawLensFrame(lx0, ly0, lx1, ly1, "#ef4444", 0.32);
+      drawLensFrame(rx0, ry0, rx1, ry1, "#22d3ee", 0.32);
     } else if (mode === "vibe") {
       drawLensFrame(lx0, ly0, lx1, ly1, "#1e1b4b", 0.55);
       drawLensFrame(rx0, ry0, rx1, ry1, "#1e1b4b", 0.55);
