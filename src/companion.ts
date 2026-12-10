@@ -347,13 +347,23 @@ function handleWindowsNotification(notif: WinNotification) {
 }
 
 function applySettings(next: AppSettings) {
+  const prevDnd = settings.dnd;
   settings = next;
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
-  if (!settings.followCursor) {
+  if (!settings.followCursor || settings.dnd) {
     targetGazeX = 0;
     targetGazeY = 0;
+  }
+  if (settings.dnd && !prevDnd) {
+    hideBubble();
+    if (breakPhase === "working") {
+      mood = "sleepy";
+      moodRevertAt = 0;
+    }
+  } else if (!settings.dnd && prevDnd && !sleeping && breakPhase === "working") {
+    mood = "neutral";
   }
 }
 
@@ -383,8 +393,10 @@ function animate(now: number) {
   currentGazeX += (targetGazeX - currentGazeX) * 0.16;
   currentGazeY += (targetGazeY - currentGazeY) * 0.16;
 
+  const isAsleep = sleeping || settings.dnd;
+
   // Natural blinking
-  if (!sleeping && breakPhase !== "escalated") {
+  if (!isAsleep && breakPhase !== "escalated") {
     if (!blinking && now >= nextBlinkAt) {
       blinking = true;
       blinkEndsAt = now + 130;
@@ -399,12 +411,12 @@ function animate(now: number) {
 
   // Revert temporary mood
   if (moodRevertAt > 0 && now >= moodRevertAt && breakPhase === "working") {
-    mood = sleeping ? "sleepy" : "neutral";
+    mood = isAsleep ? "sleepy" : "neutral";
     moodRevertAt = 0;
   }
 
   // Random idle emotions while hanging out
-  if (!sleeping && breakPhase === "working" && moodRevertAt === 0) {
+  if (!isAsleep && breakPhase === "working" && moodRevertAt === 0) {
     if (idleMood !== "neutral" && now >= idleMoodEndsAt) {
       idleMood = "neutral";
       nextIdleMoodAt = now + 6500 + Math.random() * 8500;
@@ -424,15 +436,15 @@ function animate(now: number) {
     idleMood = "neutral";
   }
 
-  // Sleeping Zzz particles
-  if (sleeping && now - lastZzzAt > 1900) {
+  // Sleeping Zzz particles (idle sleep or Do Not Disturb)
+  if (isAsleep && now - lastZzzAt > 1900) {
     lastZzzAt = now;
     spawnParticle("Z", "#94a3b8");
   }
 
   // Music notes while listening to music
   if (
-    !sleeping &&
+    !isAsleep &&
     (activityState.isMusic || activityState.activity === "music") &&
     now - lastMusicNoteAt > 1800
   ) {
@@ -442,13 +454,13 @@ function animate(now: number) {
   }
 
   // Dust / sparkles while cleaning up after recycle bin delete
-  if (!sleeping && activityState.isCleaning && now - lastDustAt > 950) {
+  if (!isAsleep && activityState.isCleaning && now - lastDustAt > 950) {
     lastDustAt = now;
     spawnParticle(Math.random() < 0.5 ? "✨" : "💨", "#fbbf24");
   }
 
   // Chill neon sparkles while vibecoding in an AI harness
-  if (!sleeping && activityState.activity === "vibecoding" && now - lastVibeSparkAt > 2600) {
+  if (!isAsleep && activityState.activity === "vibecoding" && now - lastVibeSparkAt > 2600) {
     lastVibeSparkAt = now;
     const sym = Math.random() < 0.5 ? "✨" : "⚡";
     spawnParticle(sym, "#c084fc");
@@ -468,7 +480,7 @@ function animate(now: number) {
   const animFrame = Math.floor(now / animPeriodMs) % 2;
 
   // Breathing / jumping / shaking / musical groove motion
-  let bobY = Math.sin(now / 700) * 2.2;
+  let bobY = Math.sin(now / (isAsleep ? 1100 : 700)) * (isAsleep ? 1.5 : 2.2);
   let shakeX = 0;
 
   if (now < jumpUntil) {
@@ -478,26 +490,26 @@ function animate(now: number) {
   } else if (breakPhase === "escalated") {
     bobY -= Math.abs(Math.sin(now / 180)) * 6;
     shakeX = Math.sin(now / 55) * 2.2;
-  } else if (!sleeping && activityState.isCleaning) {
+  } else if (!isAsleep && activityState.isCleaning) {
     shakeX = Math.sin(now / 160) * 3.2;
     bobY = Math.sin(now / 260) * 2.4;
-  } else if (!sleeping && (activityState.isMusic || activityState.activity === "music")) {
+  } else if (!isAsleep && (activityState.isMusic || activityState.activity === "music")) {
     bobY = -Math.abs(Math.sin(now / 240)) * 4.5;
     shakeX = Math.sin(now / 480) * 1.8;
-  } else if (!sleeping && activityState.activity === "vibecoding") {
+  } else if (!isAsleep && activityState.activity === "vibecoding") {
     bobY = Math.sin(now / 380) * 3.0;
     shakeX = Math.sin(now / 760) * 1.1;
-  } else if (!sleeping && activityState.isTyping) {
+  } else if (!isAsleep && activityState.isTyping) {
     bobY = Math.sin(now / 140) * 1.4;
   } else if (idleMood === "glitch") {
     shakeX = Math.sin(now / 35) * 2.0;
   }
 
-  // Pick effective mood: break/temp mood > sleep > activity default > random idle mood
+  // Pick effective mood: break/temp mood > sleep/DND > activity default > random idle mood
   let effectiveMood: CompanionMood;
   if (breakPhase !== "working" || moodRevertAt > 0) {
     effectiveMood = mood;
-  } else if (sleeping) {
+  } else if (isAsleep) {
     effectiveMood = "sleepy";
   } else if (activityState.isCleaning) {
     effectiveMood = "focus";
@@ -520,7 +532,7 @@ function animate(now: number) {
   // Subtle gaze override for reading or thinking when cursor isn't driving
   let renderGazeX = currentGazeX;
   let renderGazeY = currentGazeY;
-  if (!sleeping && activityState.activity === "reading" && !settings.followCursor) {
+  if (!isAsleep && activityState.activity === "reading" && !settings.followCursor) {
     renderGazeX = Math.sin(now / 900) * 0.7;
     renderGazeY = 0.4;
   } else if (effectiveMood === "thinking") {
@@ -539,11 +551,11 @@ function animate(now: number) {
       gazeY: renderGazeY,
       bobY,
       shakeX,
-      activity: sleeping ? "idle" : activityState.activity,
-      isTyping: !sleeping && activityState.isTyping,
-      isMusic: !sleeping && activityState.isMusic,
-      isWatching: !sleeping && activityState.isWatching,
-      isCleaning: !sleeping && activityState.isCleaning,
+      activity: isAsleep ? "idle" : activityState.activity,
+      isTyping: !isAsleep && activityState.isTyping,
+      isMusic: !isAsleep && activityState.isMusic,
+      isWatching: !isAsleep && activityState.isWatching,
+      isCleaning: !isAsleep && activityState.isCleaning,
       animFrame,
     },
     canvas.width,
@@ -660,7 +672,7 @@ async function init() {
     winW: number;
     winH: number;
   }>("cursor-moved", (event) => {
-    if (!settings.followCursor || sleeping) return;
+    if (!settings.followCursor || sleeping || settings.dnd) return;
     const { x, y, winX, winY, winW, winH } = event.payload;
     const centerX = winX + winW / 2;
     const centerY = winY + winH * 0.62;
