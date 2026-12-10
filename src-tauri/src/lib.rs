@@ -62,7 +62,7 @@ struct IdlePayload {
     fullscreen: bool,
 }
 
-const BASE_WIN_W: f64 = 248.0;
+const BASE_WIN_W: f64 = 360.0;
 const BASE_WIN_H: f64 = 330.0;
 
 fn apply_main_window_scale(app: &AppHandle, scale: f64) {
@@ -371,9 +371,9 @@ fn spawn_system_monitor(
                         let rel_x = (cx - pos.x) as f64 / (size.width.max(1) as f64);
                         let rel_y = (cy - pos.y) as f64 / (size.height.max(1) as f64);
 
-                        // Tight hitbox strictly around the character body (bottom 46% of window)
+                        // Tight hitbox strictly around the centered character body (bottom 46%, center 44% width)
                         let in_pet =
-                            (0.18..=0.82).contains(&rel_x) && (0.55..=0.96).contains(&rel_y);
+                            (0.28..=0.72).contains(&rel_x) && (0.55..=0.96).contains(&rel_y);
                         // Bubble lives in upper area [0.02..0.98] x [0.01..0.55] (or lower when flipped)
                         let in_bubble = has_bubble
                             && (0.02..=0.98).contains(&rel_x)

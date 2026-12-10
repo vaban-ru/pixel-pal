@@ -23,12 +23,53 @@ const BUILTIN_COLORS: Record<string, string> = {
   snow: "#f8fafc",
 };
 
+interface SpriteBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
 interface ResolvedSprite {
   keys: Record<string, string>;
   anchor: [number, number];
   frames: Record<string, string[]>;
   width: number;
   height: number;
+  bounds: SpriteBounds;
+}
+
+const boundsCache = new WeakMap<string[], SpriteBounds>();
+
+function computeFrameBounds(rows: string[] | undefined, w: number, h: number): SpriteBounds {
+  if (!rows || rows.length === 0) {
+    return { minX: 0, maxX: Math.max(0, w - 1), minY: 0, maxY: Math.max(0, h - 1) };
+  }
+  const cached = boundsCache.get(rows);
+  if (cached) return cached;
+
+  let minX = w;
+  let maxX = -1;
+  let minY = h;
+  let maxY = -1;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    for (let c = 0; c < row.length; c++) {
+      const ch = row[c];
+      if (ch !== "." && ch !== " ") {
+        if (c < minX) minX = c;
+        if (c > maxX) maxX = c;
+        if (r < minY) minY = r;
+        if (r > maxY) maxY = r;
+      }
+    }
+  }
+  const res: SpriteBounds =
+    maxX >= minX && maxY >= minY
+      ? { minX, maxX, minY, maxY }
+      : { minX: 0, maxX: Math.max(0, w - 1), minY: 0, maxY: Math.max(0, h - 1) };
+  boundsCache.set(rows, res);
+  return res;
 }
 
 export function resolvePalette(skin: SkinJson): Record<string, string> {
@@ -69,16 +110,18 @@ export function resolveSprite(skin: SkinJson, name?: string): ResolvedSprite | n
     for (const [fk, rows] of Object.entries(base.frames)) {
       frames[fk] = rows.map((r) => r.split("").reverse().join(""));
     }
+    const firstMirrored = Object.values(frames)[0];
     return {
       keys: base.keys,
       anchor: [base.width - 1 - base.anchor[0], base.anchor[1]],
       frames,
       width: base.width,
       height: base.height,
+      bounds: computeFrameBounds(firstMirrored, base.width, base.height),
     };
   }
   const frames = sp.frames ?? {};
-  const firstFrame = Object.values(frames)[0];
+  const firstFrame = sp.frames?.base ?? Object.values(frames)[0];
   const height = firstFrame ? firstFrame.length : 0;
   const width = firstFrame && firstFrame[0] ? firstFrame[0].length : 0;
   return {
@@ -87,6 +130,7 @@ export function resolveSprite(skin: SkinJson, name?: string): ResolvedSprite | n
     frames,
     width,
     height,
+    bounds: computeFrameBounds(firstFrame, width, height),
   };
 }
 
@@ -233,6 +277,7 @@ export function resolveActivitySprite(skin: SkinJson, name: string): ResolvedSpr
     frames,
     width,
     height,
+    bounds: computeFrameBounds(firstFrame, width, height),
   };
 }
 
@@ -273,6 +318,7 @@ export interface RenderState {
   vfxTime?: number; // continuous time in seconds for pixel-art VFX
   showShadow?: boolean; // draw crisp pixel ground shadow (default true)
   showPillow?: boolean; // draw cozy pixel pillow under character (nap / sleep)
+  preferSide?: "left" | "right"; // edge-aware side preference so props stay onscreen in corners
   activity?: ActivityKind;
   isTyping?: boolean;
   isMusic?: boolean;
@@ -465,11 +511,20 @@ export function renderSkinToCanvas(
 
   const palette = resolvePalette(skin);
   const faceBase = resolveSprite(skin, skin.faceBase ?? "faceBase");
-  const baseBodyTop = faceBase ? STAGE_CY - faceBase.anchor[1] : STAGE_CY - 36;
-  const bodyTop = faceBase ? CY - faceBase.anchor[1] : CY - 36;
-  const bodyHalfW = faceBase ? Math.round(faceBase.width / 2) : 56;
-  const baseBodyBottom = faceBase ? STAGE_CY + (faceBase.height - faceBase.anchor[1]) : STAGE_CY + 46;
-  const bodyBottom = faceBase ? CY + (faceBase.height - faceBase.anchor[1]) : CY + 46;
+  // Use REAL opaque pixel bounds of faceBase so narrow/tall skins (like Clippy or custom skins) align props tightly!
+  const relLeft = faceBase ? faceBase.bounds.minX - faceBase.anchor[0] : -48;
+  const relRight = faceBase ? faceBase.bounds.maxX - faceBase.anchor[0] : 48;
+  const relTop = faceBase ? faceBase.bounds.minY - faceBase.anchor[1] : -36;
+  const relBottom = faceBase ? faceBase.bounds.maxY - faceBase.anchor[1] : 46;
+
+  const baseBodyTop = STAGE_CY + relTop;
+  const bodyTop = CY + relTop;
+  const bodyLeft = CX + relLeft;
+  const bodyRight = CX + relRight;
+  const bodyHalfW = Math.max(20, Math.round((relRight - relLeft) / 2));
+  const baseBodyBottom = STAGE_CY + relBottom;
+  const bodyBottom = CY + relBottom;
+  const sideSign = state.preferSide === "left" ? -1 : 1; // flip side props inward when near right screen edge!
 
   const vfxTime = state.vfxTime ?? 0;
   const glitchLevel =
@@ -950,28 +1005,28 @@ export function renderSkinToCanvas(
     else lift = Math.max(0, 1 - (sceneP - 0.72) / 0.28);
 
     const sipPulse = sceneP >= 0.36 && sceneP <= 0.66 ? (Math.floor(vfxTime * 5) % 2) * -2 : 0;
-    const startX = CX - Math.min(bodyHalfW + 8, 64);
-    const endX = CX - 8;
+    const coffeeSign = state.preferSide === "right" ? 1 : -1;
+    const startX = coffeeSign < 0 ? bodyLeft - 10 : bodyRight + 10;
+    const endX = CX + coffeeSign * 8;
     const mugX = Math.round(startX + (endX - startX) * lift);
     const mugY = Math.round(bodyBottom - 10 + (mouthY + 6 - (bodyBottom - 10)) * lift + sipPulse);
     const steamFrame = Math.floor(vfxTime * 3.5) % 2 === 0 ? "a" : "b";
     drawSprite(resolveActivitySprite(skin, "propCoffee"), steamFrame, mugX, mugY);
-    drawSprite(resolveActivitySprite(skin, "propSmallPaw"), "a", mugX + 8, mugY + 2);
+    drawSprite(resolveActivitySprite(skin, "propSmallPaw"), "a", mugX - coffeeSign * 8, mugY + 2);
   } else if (scene === "wave_hello") {
     const waveFrames = ["a", "b", "c", "b"] as const;
     const wf = waveFrames[Math.floor(vfxTime * 8) % 4];
-    const pawX = CX + Math.min(bodyHalfW + 8, 66);
+    const pawX = sideSign > 0 ? bodyRight + 10 : bodyLeft - 10;
     const pawY = CY + 8;
     drawSprite(resolveActivitySprite(skin, "propWavePaw"), wf, pawX, pawY);
-    // Crisp tiny motion marks around the waving paw
     if (wf === "a" || wf === "c") {
       const mx = wf === "a" ? pawX - 11 : pawX + 9;
       drawPixelBlock(mx, pawY - 16, 2, "#7dd3fc", 0.9);
       drawPixelBlock(mx + (wf === "a" ? -2 : 2), pawY - 12, 2, "#bae6fd", 0.75);
     }
   } else if (scene === "juggling") {
-    // 3-ball cascade parabolic juggling above the pet + catching paws!
-    const pawOffX = Math.min(bodyHalfW - 4, 48);
+    // 3-ball cascade parabolic juggling sized tightly to the skin's actual width!
+    const pawOffX = Math.max(24, Math.min(bodyHalfW + 6, 48));
     const pawBaseY = bodyBottom - 6;
     const cycleRate = 1.55;
     const ballDefs = [
@@ -1040,7 +1095,7 @@ export function renderSkinToCanvas(
 
   if (state.mood === "angry") {
     const pulse = Math.sin(vfxTime * 14) > 0 ? 1 : 0;
-    const vx = CX + Math.min(bodyHalfW - 6, 42);
+    const vx = sideSign > 0 ? bodyRight - 4 : bodyLeft + 4;
     const vy = bodyTop + 6;
     const col = "#ef4444";
     const hi = "#fca5a5";
@@ -1057,7 +1112,8 @@ export function renderSkinToCanvas(
     for (let i = 0; i < 2; i++) {
       const side = i === 0 ? -1 : 1;
       const tPuff = (vfxTime * 1.45 + i * 0.5) % 1;
-      const px0 = CX + side * (bodyHalfW - 10 + Math.round(tPuff * 12));
+      const edgeX = side < 0 ? bodyLeft + 4 : bodyRight - 4;
+      const px0 = edgeX + side * Math.round(tPuff * 12);
       const py0 = bodyTop + 4 - Math.round(tPuff * 20);
       const a = Math.sin(tPuff * Math.PI) * 0.85;
       drawPixelBlock(px0 - 2, py0, 4, "#f8fafc", a);
@@ -1071,7 +1127,7 @@ export function renderSkinToCanvas(
     (state.mood === "focus" && state.isTyping)
   ) {
     const tDrop = (vfxTime * 0.85) % 1;
-    const dropX = CX + Math.min(bodyHalfW - 6, 44);
+    const dropX = sideSign > 0 ? bodyRight - 2 : bodyLeft + 2;
     const dropY = bodyTop + 12 + Math.round(tDrop * 16);
     const a = tDrop < 0.8 ? 0.92 : (1 - tDrop) * 4.5;
     drawPx(dropX, dropY - 2, "#0284c7", a);
@@ -1082,9 +1138,10 @@ export function renderSkinToCanvas(
   }
 
   if (state.mood === "dizzy") {
+    const orbitRx = Math.max(24, Math.min(bodyHalfW - 4, 36));
     for (let i = 0; i < 3; i++) {
       const ang = vfxTime * 4.2 + (i * Math.PI * 2) / 3;
-      const sx0 = Math.round(CX + Math.cos(ang) * 34);
+      const sx0 = Math.round(CX + Math.cos(ang) * orbitRx);
       const sy0 = Math.round(bodyTop - 4 + Math.sin(ang) * 7);
       const depthAlpha = 0.55 + (Math.sin(ang) + 1) * 0.22;
       drawTinyStar(sx0, sy0, i === 1 ? "#38bdf8" : "#fbbf24", depthAlpha);
@@ -1094,7 +1151,7 @@ export function renderSkinToCanvas(
   if (state.mood === "sleepy") {
     const breath = (Math.sin(vfxTime * 2.1) + 1) * 0.5;
     const r = Math.round(4 + breath * 4);
-    const bx = mouthX + 8;
+    const bx = mouthX + sideSign * 8;
     const by = mouthY + 2;
     for (let dy = -r; dy <= r; dy++) {
       for (let dx = -r; dx <= r; dx++) {
@@ -1109,7 +1166,11 @@ export function renderSkinToCanvas(
 
     for (let i = 0; i < 2; i++) {
       const tz = (vfxTime * 0.42 + i * 0.5) % 1;
-      const zx = Math.round(CX + 26 + Math.sin(tz * Math.PI * 2) * 5 + tz * 10);
+      const zx = Math.round(
+        (sideSign > 0 ? bodyRight - 8 : bodyLeft - 2) +
+          Math.sin(tz * Math.PI * 2) * 5 +
+          sideSign * tz * 10
+      );
       const zy = Math.round(bodyTop + 2 - tz * 28);
       const za = Math.sin(tz * Math.PI) * 0.9;
       drawPixelZ(zx, zy, "#93c5fd", za);
@@ -1118,12 +1179,30 @@ export function renderSkinToCanvas(
 
   if (state.mood === "thinking") {
     const t0 = vfxTime * 2.2;
-    const baseTx = CX + Math.min(bodyHalfW - 4, 38);
+    const baseTx = sideSign > 0 ? bodyRight - 4 : bodyLeft + 2;
     const baseTy = bodyTop + 4;
     drawPixelBlock(baseTx, baseTy + Math.round(Math.sin(t0) * 1.5), 3, "#e2e8f0", 0.85);
-    drawPixelBlock(baseTx + 7, baseTy - 7 + Math.round(Math.sin(t0 - 0.9) * 1.8), 4, "#f1f5f9", 0.9);
-    drawPixelBlock(baseTx + 15, baseTy - 16 + Math.round(Math.sin(t0 - 1.8) * 2.0), 6, "#ffffff", 0.92);
-    drawPixelBlock(baseTx + 16, baseTy - 15 + Math.round(Math.sin(t0 - 1.8) * 2.0), 2, "#bae6fd", 0.9);
+    drawPixelBlock(
+      baseTx + sideSign * 7,
+      baseTy - 7 + Math.round(Math.sin(t0 - 0.9) * 1.8),
+      4,
+      "#f1f5f9",
+      0.9
+    );
+    drawPixelBlock(
+      baseTx + sideSign * 15,
+      baseTy - 16 + Math.round(Math.sin(t0 - 1.8) * 2.0),
+      6,
+      "#ffffff",
+      0.92
+    );
+    drawPixelBlock(
+      baseTx + sideSign * 15 + 1,
+      baseTy - 15 + Math.round(Math.sin(t0 - 1.8) * 2.0),
+      2,
+      "#bae6fd",
+      0.9
+    );
   }
 
   const petLvl = state.pettingLevel ?? 0;
@@ -1149,7 +1228,7 @@ export function renderSkinToCanvas(
     drawTinyStar(CX + bodyHalfW - 4, bodyTop - 2, "#7dd3fc", 0.35 + s2 * 0.65);
   }
 
-  // 6. Reactive foreground & side activity props (when no conflicting idle mini-scene is running)
+  // 6. Reactive foreground & side activity props (tightly anchored to REAL opaque body edges + edge-aware!)
   const hasMiniSceneProp =
     scene === "coffee_break" ||
     scene === "juggling" ||
@@ -1158,28 +1237,31 @@ export function renderSkinToCanvas(
     scene === "wave_hello";
 
   if (!hasMiniSceneProp) {
+    const rightPropX = sideSign > 0 ? bodyRight + 11 : bodyLeft - 11;
+    const leftPropX = state.preferSide === "right" ? bodyRight + 11 : bodyLeft - 11;
+
     if (act === "cleaning" || state.isCleaning) {
-      drawSprite(resolveActivitySprite(skin, "propBroom"), frameKey, CX + bodyHalfW + 8, bodyBottom - 16);
+      drawSprite(resolveActivitySprite(skin, "propBroom"), frameKey, rightPropX, bodyBottom - 16);
     } else if (act === "gaming") {
       drawSprite(resolveActivitySprite(skin, "propGamepad"), frameKey, CX, bodyBottom - 2);
     } else if (act === "watching" || state.isWatching) {
-      drawSprite(resolveActivitySprite(skin, "propPopcorn"), frameKey, CX + bodyHalfW + 10, bodyBottom - 12);
+      drawSprite(resolveActivitySprite(skin, "propPopcorn"), frameKey, rightPropX, bodyBottom - 12);
       if (state.isTyping) {
         drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
       }
     } else if (act === "coding" || act === "vibecoding") {
-      drawSprite(resolveActivitySprite(skin, "propCoffee"), frameKey, CX - bodyHalfW - 12, bodyBottom - 10);
+      drawSprite(resolveActivitySprite(skin, "propCoffee"), frameKey, leftPropX, bodyBottom - 10);
       if (state.isTyping) {
         drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
       }
     } else if (act === "typing" || state.isTyping) {
       drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
     } else if (act === "chatting") {
-      drawSprite(resolveActivitySprite(skin, "propChat"), frameKey, CX + bodyHalfW + 8, CY - 24);
+      drawSprite(resolveActivitySprite(skin, "propChat"), frameKey, rightPropX, bodyTop + 14);
     } else if (act === "reading") {
       drawSprite(resolveActivitySprite(skin, "propBook"), frameKey, CX, bodyBottom - 1);
     } else if (state.isWatchingTask) {
-      drawSprite(resolveActivitySprite(skin, "propMagnifier"), frameKey, CX + bodyHalfW + 8, bodyBottom - 18);
+      drawSprite(resolveActivitySprite(skin, "propMagnifier"), frameKey, rightPropX, bodyBottom - 18);
     }
   }
 

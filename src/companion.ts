@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
+import { currentMonitor, getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import {
   renderSkinToCanvas,
   validateSkinJson,
@@ -312,6 +312,62 @@ function spawnParticle(symbol: string, color: string) {
   setTimeout(() => el.remove(), 1350);
 }
 
+let preferPropSide: "left" | "right" | undefined = undefined;
+
+async function updateOverlayPlacement() {
+  try {
+    const win = getCurrentWindow();
+    const [pos, size, mon] = await Promise.all([
+      win.outerPosition(),
+      win.outerSize(),
+      currentMonitor(),
+    ]);
+    const dpr = window.devicePixelRatio || 1;
+    const monLeft = mon ? mon.position.x : 0;
+    const monTop = mon ? mon.position.y : 0;
+    const monRight = mon ? mon.position.x + mon.size.width : window.screen.availWidth * dpr;
+
+    // Flip bubble below pet only when top of window goes off top edge of monitor
+    const isNearTop = pos.y < monTop - Math.round(12 * dpr);
+    bubbleEl.classList.toggle("below", isNearTop);
+    miniPlayerEl.classList.toggle("below", isNearTop);
+
+    // Shift bubble & mini-player horizontally inside the 360px transparent window so they NEVER clip off screen edges!
+    const winW = size.width;
+    const bubblePhysW = winW * 0.62;
+    const marginPhys = Math.round(10 * dpr);
+    const maxShiftPhys = Math.max(0, (winW - bubblePhysW) / 2 - Math.round(6 * dpr));
+    const centeredLeft = pos.x + (winW - bubblePhysW) / 2;
+    const centeredRight = centeredLeft + bubblePhysW;
+
+    let shiftPhys = 0;
+    if (centeredRight > monRight - marginPhys) {
+      shiftPhys = monRight - marginPhys - centeredRight;
+    } else if (centeredLeft < monLeft + marginPhys) {
+      shiftPhys = monLeft + marginPhys - centeredLeft;
+    }
+    shiftPhys = Math.max(-maxShiftPhys, Math.min(maxShiftPhys, shiftPhys));
+    const shiftCss = Math.round(shiftPhys / dpr);
+
+    bubbleEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
+    bubbleEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
+    miniPlayerEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
+
+    // Flip side props inward when companion sits near left or right edge of monitor
+    const petCenterX = pos.x + winW / 2;
+    const edgeZone = Math.round(115 * dpr);
+    if (monRight - petCenterX < edgeZone) {
+      preferPropSide = "left";
+    } else if (petCenterX - monLeft < edgeZone) {
+      preferPropSide = "right";
+    } else {
+      preferPropSide = undefined;
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function syncOverlayHitbox() {
   const hasOverlay = bubbleKind !== "none" || miniPlayerVisible;
   void invoke("set_bubble_visible", { visible: hasOverlay }).catch(() => {});
@@ -333,12 +389,7 @@ function updateMiniPlayer() {
     mpTrackEl.textContent = label || "Media";
     mpToggleBtn.textContent = activityState.mediaPlaying ? "⏸" : "▶";
     miniPlayerEl.classList.remove("hidden");
-    void getCurrentWindow()
-      .outerPosition()
-      .then((pos) => {
-        miniPlayerEl.classList.toggle("below", pos.y < -20);
-      })
-      .catch(() => {});
+    void updateOverlayPlacement();
   } else {
     miniPlayerEl.classList.add("hidden");
   }
@@ -399,12 +450,7 @@ function showBubble(opts: {
   updateMiniPlayer();
   syncOverlayHitbox();
   bubbleEl.classList.remove("hidden", "escalated");
-  void getCurrentWindow()
-    .outerPosition()
-    .then((pos) => {
-      bubbleEl.classList.toggle("below", pos.y < -20);
-    })
-    .catch(() => {});
+  void updateOverlayPlacement();
   if (opts.escalated) {
     bubbleEl.classList.add("escalated");
   }
@@ -603,6 +649,7 @@ function applySettings(next: AppSettings) {
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
   const fontSize = Math.max(10, Math.min(22, settings.bubbleFontSize || 13));
   bubbleEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
+  void updateOverlayPlacement();
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
   if (!settings.followCursor || settings.dnd) {
@@ -1100,6 +1147,7 @@ function animate(now: number) {
       vfxTime: timeSec,
       showShadow: !dragStarted,
       showPillow: isAsleep,
+      preferSide: preferPropSide,
       activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
       isTyping: !isAsleep && activityState.isTyping,
       isMusic: !isAsleep && activityState.isMusic,
@@ -1226,7 +1274,7 @@ window.addEventListener("mouseup", () => {
     dragStarted = false;
     pointerDown = false;
     void invoke("set_dragging", { dragging: false }).catch(() => {});
-    bubbleEl.classList.toggle("below", lastTargetY < -20);
+    void updateOverlayPlacement();
     void invoke("save_window_position", { x: lastTargetX, y: lastTargetY }).catch(() => {});
     // If dragged far across the screen without getting dizzy, occasionally comment on relocating!
     if (!dragDizzyTriggered && movedDist > 180) {
@@ -1431,6 +1479,7 @@ async function init() {
     allSkins = await loadAllSkins();
     const initial = await invoke<AppSettings>("get_settings");
     applySettings(initial);
+    void updateOverlayPlacement();
     const loadedAch = await invoke<AchievementsData>("get_achievements");
     achievements = {
       stats: { ...DEFAULT_ACHIEVEMENTS.stats, ...loadedAch.stats },

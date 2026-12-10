@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-pal"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "quick-xml 0.37.5",
  "rfd",

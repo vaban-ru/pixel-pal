@@ -28,12 +28,14 @@ body {
 
 .bubble {
   --bubble-font-size: 13px;
+  --bubble-shift-x: 0px;
+  --tail-shift-x: 0px;
   position: absolute;
   bottom: 46%;
   left: 50%;
-  transform: translateX(-50%);
-  width: calc(100% - 16px);
-  max-width: calc(100% - 16px);
+  transform: translateX(calc(-50% + var(--bubble-shift-x)));
+  width: 62%;
+  max-width: 62%;
   background: rgba(18, 22, 31, 0.94);
   color: #f1f5f9;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -48,11 +50,11 @@ body {
   content: "";
   position: absolute;
   bottom: -6px;
-  left: 50%;
+  left: clamp(14%, calc(50% - var(--tail-shift-x)), 86%);
   transform: translateX(-50%) rotate(45deg);
   width: 11px;
   height: 11px;
-  background: rgba(18, 22, 31, 0.93);
+  background: rgba(18, 22, 31, 0.94);
   border-right: 1px solid rgba(255, 255, 255, 0.14);
   border-bottom: 1px solid rgba(255, 255, 255, 0.14);
 }
@@ -74,7 +76,7 @@ body {
 .bubble.hidden {
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-50%) translateY(6px) scale(0.96);
+  transform: translateX(calc(-50% + var(--bubble-shift-x))) translateY(6px) scale(0.96);
 }
 
 .bubble.escalated {
@@ -222,11 +224,12 @@ body {
 
 /* Floating SMTC Mini-Player on hover */
 .mini-player {
+  --bubble-shift-x: 0px;
   position: absolute;
   bottom: 46%;
   left: 50%;
-  transform: translateX(-50%);
-  width: calc(100% - 18px);
+  transform: translateX(calc(-50% + var(--bubble-shift-x)));
+  width: 60%;
   background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(125, 211, 252, 0.25);
   border-radius: 12px;
@@ -247,7 +250,7 @@ body {
 .mini-player.hidden {
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-50%) translateY(5px) scale(0.96);
+  transform: translateX(calc(-50% + var(--bubble-shift-x))) translateY(5px) scale(0.96);
 }
 
 .mp-track {
