@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { renderSkinToCanvas, SKIN_PROMPT, validateSkinJson } from "./skinEngine";
+import {
+  renderSkinToCanvas,
+  SKIN_PROMPT,
+  validateSkinJson,
+  type BodyFrameHint,
+  type IdleSceneKind,
+} from "./skinEngine";
 import { loadAllSkins } from "./skins";
 import { getStrings } from "./i18n";
 import { ACHIEVEMENTS, DEFAULT_ACHIEVEMENTS } from "./achievements";
@@ -460,23 +466,98 @@ function evaluateDraftJson() {
   }
 }
 
+function computePreviewBlinkStage(now: number): 0 | 1 | 2 {
+  const cycle = now % 3400;
+  if (cycle < 40) return 1;
+  if (cycle < 130) return 2;
+  if (cycle < 175) return 1;
+  return 0;
+}
+
 function animatePreview(now: number) {
+  const timeSec = now / 1000;
+  const blinkStage = computePreviewBlinkStage(now);
+
   const skinToShow = draftSkin ?? skins.find((s) => s.id === settings?.activeSkinId)?.skin;
   if (skinToShow) {
-    const gx = Math.sin(now / 1300) * 0.65;
-    const gy = Math.cos(now / 1700) * 0.35;
-    const bobY = Math.sin(now / 700) * 2;
+    let gx = Math.sin(timeSec * 1.15) * 0.7;
+    let gy = Math.cos(timeSec * 0.85) * 0.35;
+    let bobY = Math.round(Math.sin(timeSec * (previewMood === "sleepy" ? 1.8 : 2.8)) * 2);
+    let shakeX = 0;
+    let bodyFrame: BodyFrameHint = Math.floor(now / 520) % 2 === 0 ? "base" : "idle2";
+    let pupilSize: "S" | "M" | "L" = "M";
+    let blushAlpha = 0;
+    let glitchIntensity = 0;
+    let idleScene: IdleSceneKind = "none";
+    let butterflyPos: [number, number] | null = null;
+    let showPillow = false;
+
+    if (previewMood === "happy") {
+      bobY = -Math.round(Math.abs(Math.sin(timeSec * 4.8)) * 3);
+      bodyFrame = Math.floor(now / 340) % 2 === 0 ? "happy" : "base";
+      pupilSize = "L";
+      blushAlpha = 0.45;
+      idleScene = "wave_hello";
+    } else if (previewMood === "heart") {
+      bobY = -Math.round(Math.abs(Math.sin(timeSec * 4.2)) * 2);
+      bodyFrame = Math.floor(now / 380) % 2 === 0 ? "happy" : "idle2";
+      pupilSize = "L";
+      blushAlpha = 0.85;
+    } else if (previewMood === "excited") {
+      bobY = -Math.round(Math.abs(Math.sin(timeSec * 6.0)) * 5);
+      bodyFrame = Math.floor(now / 260) % 2 === 0 ? "bounce" : "happy";
+      pupilSize = "L";
+      idleScene = "juggling";
+      gx = Math.sin(timeSec * 4.5) * 0.65;
+      gy = -0.7;
+    } else if (previewMood === "angry") {
+      shakeX = Math.round(Math.sin(timeSec * 32) * 2);
+      bobY = -Math.round(Math.abs(Math.sin(timeSec * 5.5)) * 3);
+      bodyFrame = Math.floor(now / 200) % 2 === 0 ? "angry" : "bounce";
+      pupilSize = "S";
+    } else if (previewMood === "sleepy") {
+      bobY = Math.round(Math.sin(timeSec * 1.8) * 1);
+      bodyFrame = "sleep";
+      showPillow = true;
+    } else if (previewMood === "surprised") {
+      pupilSize = "L";
+      idleScene = "butterfly_chase";
+      const sp = (timeSec * 0.18) % 1;
+      const bx = Math.round(28 + 124 * sp + Math.sin(sp * Math.PI * 3) * 12);
+      const by = Math.round(24 + Math.sin(sp * Math.PI * 2.5) * 12);
+      butterflyPos = [bx, by];
+      gx = Math.max(-1, Math.min(1, (bx - 90) / 48));
+      gy = Math.max(-1, Math.min(1, (by - 78) / 48));
+      bodyFrame = Math.floor(now / 320) % 2 === 0 ? "base" : "idle2";
+    } else if (previewMood === "glitch") {
+      glitchIntensity = 0.85;
+      shakeX = Math.round((Math.random() - 0.5) * 4);
+      pupilSize = "S";
+    } else if (previewMood === "dizzy") {
+      shakeX = Math.round(Math.sin(timeSec * 4.5) * 2);
+    }
+
     renderSkinToCanvas(
       previewCtx,
       skinToShow,
       {
         mood: previewMood,
-        blinking: false,
+        blinking: previewMood !== "sleepy" && blinkStage === 2,
+        blinkStage: previewMood === "sleepy" ? 0 : blinkStage,
         talkPhase: 0,
         gazeX: gx,
         gazeY: gy,
         bobY,
-        shakeX: 0,
+        shakeX,
+        pupilSize,
+        bodyFrame,
+        idleScene,
+        sceneProgress: (timeSec * 0.2) % 1,
+        butterflyPos,
+        showPillow,
+        blushAlpha,
+        glitchIntensity,
+        vfxTime: timeSec,
       },
       previewCanvas.width,
       previewCanvas.height

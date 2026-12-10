@@ -97,7 +97,7 @@ fn update_settings(
     updated.scale = updated.scale.clamp(0.5, 2.5);
     updated.opacity = updated.opacity.clamp(0.25, 1.0);
     updated.break_interval_min = updated.break_interval_min.clamp(1, 240);
-    updated.idle_reset_min = updated.idle_reset_min.clamp(1, 60);
+    updated.idle_reset_min = updated.idle_reset_min.clamp(1, 30);
     updated.escalate_after_min = updated.escalate_after_min.clamp(1, 60);
     updated.bubble_font_size = updated.bubble_font_size.clamp(10, 22);
 

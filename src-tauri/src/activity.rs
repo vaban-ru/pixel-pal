@@ -60,6 +60,7 @@ const TYPING_VKS: &[i32] = &[
 pub struct ActivityTracker {
     prev_keys: Vec<bool>,
     last_keypress: Option<Instant>,
+    typing_started_at: Option<Instant>,
     last_recycle_items: Option<i64>,
     cleaning_until: Option<Instant>,
     cached_media: MediaInfo,
@@ -73,6 +74,7 @@ impl ActivityTracker {
         Self {
             prev_keys: vec![false; TYPING_VKS.len()],
             last_keypress: None,
+            typing_started_at: None,
             last_recycle_items: initial_items,
             cleaning_until: None,
             cached_media: MediaInfo::default(),
@@ -94,7 +96,15 @@ impl ActivityTracker {
             }
         }
         if pressed_now {
-            self.last_keypress = Some(Instant::now());
+            let now = Instant::now();
+            let continuing = self
+                .last_keypress
+                .map(|prev| now.duration_since(prev) <= Duration::from_millis(1800))
+                .unwrap_or(false);
+            if !continuing || self.typing_started_at.is_none() {
+                self.typing_started_at = Some(now);
+            }
+            self.last_keypress = Some(now);
         }
     }
 
@@ -125,10 +135,19 @@ impl ActivityTracker {
             self.cached_media = query_playing_media();
         }
 
-        let is_typing = self
+        let recently_pressed = self
             .last_keypress
             .map(|t| now.duration_since(t) <= Duration::from_millis(1800))
             .unwrap_or(false);
+        if !recently_pressed {
+            self.typing_started_at = None;
+        }
+        // Only trigger typing animation after 2+ seconds of sustained typing!
+        let is_typing = recently_pressed
+            && self
+                .typing_started_at
+                .map(|start| now.duration_since(start) >= Duration::from_secs(2))
+                .unwrap_or(false);
 
         let is_cleaning = self
             .cleaning_until

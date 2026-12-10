@@ -40,6 +40,21 @@ export function resolvePalette(skin: SkinJson): Record<string, string> {
     for (const [k, v] of Object.entries(skin.colors)) {
       palette[k] = v;
     }
+    // Derive natural paw/hand colors from skin's own body palette so universal props match ANY skin
+    const bodyCol =
+      skin.colors.body ??
+      skin.colors.terra ??
+      skin.colors.steel ??
+      skin.colors.metal ??
+      skin.accent;
+    if (bodyCol) palette.main = bodyCol;
+    const hiCol =
+      skin.colors.hi ??
+      skin.colors.terraHi ??
+      skin.colors.steelHi ??
+      skin.colors.highlight ??
+      skin.colors.light;
+    if (hiCol) palette.light = hiCol;
   }
   return palette;
 }
@@ -221,16 +236,43 @@ export function resolveActivitySprite(skin: SkinJson, name: string): ResolvedSpr
   };
 }
 
+export type BodyFrameHint = "base" | "idle2" | "bounce" | "happy" | "sleep" | "angry";
+
+export type IdleSceneKind =
+  | "none"
+  | "coffee_break"
+  | "butterfly_chase"
+  | "juggling"
+  | "stroll"
+  | "wave_hello"
+  | "reading_chill"
+  | "gaming_handheld"
+  | "nap_pillow";
+
 export interface RenderState {
   mood: CompanionMood;
   blinking: boolean;
+  blinkStage?: 0 | 1 | 2; // 0 = open, 1 = half eyelid transition, 2 = shut
   talkPhase: number; // 0 = closed, 1 = talkA, 2 = talkB
   gazeX: number; // -1..1
   gazeY: number; // -1..1
-  bobY: number; // pixel offset for breathing/jumping
-  shakeX: number; // pixel offset for angry/excited
-  stretchX?: number; // horizontal scale around feet (1 = normal)
-  stretchY?: number; // vertical scale around feet (1 = normal)
+  bobY: number; // virtual pixel vertical offset (negative = up; snapped to integer)
+  shakeX: number; // virtual pixel horizontal offset (snapped to integer)
+  walkX?: number; // virtual pixel stroll horizontal position (-22..22)
+  faceShiftX?: number; // subtle whole-pixel 2.5D eye/mouth shift (-2..2)
+  faceShiftY?: number; // subtle whole-pixel 2.5D eye/mouth shift (-1..1)
+  pupilSize?: "S" | "M" | "L"; // dynamic pupil dilation
+  bodyFrame?: BodyFrameHint; // optional animated faceBase frame hint
+  idleScene?: IdleSceneKind; // active crisp pixel-art mini-scene
+  sceneProgress?: number; // 0..1 progress of active mini-scene
+  butterflyPos?: [number, number] | null; // virtual stage [x, y] of pixel butterfly
+  strollDir?: -1 | 0 | 1; // direction for dust puffs while walking
+  blushAlpha?: number; // 0..1 rosy cheeks intensity
+  glitchIntensity?: number; // 0..1 RGB tear & chromatic glitch strength
+  pettingLevel?: number; // 0..1 petting happiness hearts
+  vfxTime?: number; // continuous time in seconds for pixel-art VFX
+  showShadow?: boolean; // draw crisp pixel ground shadow (default true)
+  showPillow?: boolean; // draw cozy pixel pillow under character (nap / sleep)
   activity?: ActivityKind;
   isTyping?: boolean;
   isMusic?: boolean;
@@ -246,14 +288,20 @@ export interface RenderState {
 function pickEyeFrames(
   skin: SkinJson,
   mood: CompanionMood,
-  blinking: boolean
+  blinking: boolean,
+  blinkStage?: 0 | 1 | 2
 ): [string, string] {
   const frames = skin.eyes?.frames ?? {};
   const has = (k: string) => Boolean(frames[k]);
   const pick = (...candidates: string[]) => candidates.find(has) ?? "open";
 
-  if (blinking) {
+  const effectiveBlink = blinkStage !== undefined ? blinkStage : blinking ? 2 : 0;
+  if (effectiveBlink === 2) {
     const f = pick("shut", "half", "open");
+    return [f, f];
+  }
+  if (effectiveBlink === 1) {
+    const f = pick("half", "drowsy", "lid30", "shut", "open");
     return [f, f];
   }
   switch (mood) {
@@ -324,6 +372,20 @@ function pickEyeFrames(
   }
 }
 
+function pickBodyFrame(
+  faceBase: ResolvedSprite | null,
+  hint?: BodyFrameHint
+): string {
+  if (!faceBase) return "base";
+  const has = (k: string) => Boolean(faceBase.frames[k]);
+  if (hint && has(hint)) return hint;
+  if (hint === "angry" && has("bounce")) return "bounce";
+  if (hint === "happy" && has("bounce")) return "bounce";
+  if (hint === "bounce" && has("idle2")) return "idle2";
+  if (hint === "sleep" && has("idle2")) return "idle2";
+  return has("base") ? "base" : Object.keys(faceBase.frames)[0] ?? "base";
+}
+
 function pickMouthFrame(
   mouthSprite: ResolvedSprite | null,
   mood: CompanionMood,
@@ -383,67 +445,196 @@ export function renderSkinToCanvas(
   ctx.clearRect(0, 0, canvasW, canvasH);
   ctx.imageSmoothingEnabled = false;
 
-  // Virtual pixel grid centered inside a 180x158 stage (room for headphones + desk props)
+  // Strictly crisp pixel-art grid: 180x158 virtual pixels, ZERO scale/rotate/skew distortions!
   const STAGE_W = 180;
   const STAGE_H = 158;
-  const CX = Math.floor(STAGE_W / 2);
-  const CY = Math.floor(STAGE_H / 2) + 2;
+  const STAGE_CX = Math.floor(STAGE_W / 2);
+  const STAGE_CY = Math.floor(STAGE_H / 2) + 4;
 
   const pxScale = Math.max(1, Math.min(canvasW / STAGE_W, canvasH / STAGE_H));
-  const offsetX = Math.floor((canvasW - STAGE_W * pxScale) / 2) + Math.round(state.shakeX);
-  const offsetY = Math.floor((canvasH - STAGE_H * pxScale) / 2) + Math.round(state.bobY);
+  const baseOffsetX = Math.floor((canvasW - STAGE_W * pxScale) / 2);
+  const baseOffsetY = Math.floor((canvasH - STAGE_H * pxScale) / 2);
 
-  const sxFactor = state.stretchX ?? 1;
-  const syFactor = state.stretchY ?? 1;
-  const hasStretch = Math.abs(sxFactor - 1) > 0.002 || Math.abs(syFactor - 1) > 0.002;
-  if (hasStretch) {
-    // Anchor squash & stretch to bottom-center of the character so feet stay grounded
-    const pivotX = offsetX + CX * pxScale;
-    const pivotY = offsetY + (CY + 44) * pxScale;
-    ctx.save();
-    ctx.translate(pivotX, pivotY);
-    ctx.scale(sxFactor, syFactor);
-    ctx.translate(-pivotX, -pivotY);
-  }
+  // Snap ALL body motion to whole virtual pixels so every pixel stays razor-sharp!
+  const walkX = Math.round(state.walkX ?? 0);
+  const vShakeX = Math.round(state.shakeX);
+  const vBobY = Math.round(state.bobY);
+
+  const CX = STAGE_CX + walkX + vShakeX;
+  const CY = STAGE_CY + vBobY;
 
   const palette = resolvePalette(skin);
+  const faceBase = resolveSprite(skin, skin.faceBase ?? "faceBase");
+  const baseBodyTop = faceBase ? STAGE_CY - faceBase.anchor[1] : STAGE_CY - 36;
+  const bodyTop = faceBase ? CY - faceBase.anchor[1] : CY - 36;
+  const bodyHalfW = faceBase ? Math.round(faceBase.width / 2) : 56;
+  const baseBodyBottom = faceBase ? STAGE_CY + (faceBase.height - faceBase.anchor[1]) : STAGE_CY + 46;
+  const bodyBottom = faceBase ? CY + (faceBase.height - faceBase.anchor[1]) : CY + 46;
+
+  const vfxTime = state.vfxTime ?? 0;
+  const glitchLevel =
+    state.glitchIntensity !== undefined
+      ? state.glitchIntensity
+      : state.mood === "glitch"
+        ? 0.85
+        : 0;
+
+  // Crisp seamless single virtual pixel helper (exact adjacent integer boundaries -> ZERO grid lines or overlap!)
+  const pxX = (vx: number) => baseOffsetX + Math.floor(Math.round(vx) * pxScale);
+  const pxY = (vy: number) => baseOffsetY + Math.floor(Math.round(vy) * pxScale);
+
+  const drawPx = (vx: number, vy: number, color: string, alpha = 1) => {
+    const prevAlpha = ctx.globalAlpha;
+    if (alpha !== 1) ctx.globalAlpha = alpha;
+    ctx.fillStyle = color;
+    const x0 = pxX(vx);
+    const y0 = pxY(vy);
+    const x1 = pxX(vx + 1);
+    const y1 = pxY(vy + 1);
+    ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+    if (alpha !== 1) ctx.globalAlpha = prevAlpha;
+  };
+
+  const drawPixelBlock = (vx: number, vy: number, size: number, color: string, alpha = 1) => {
+    const prevAlpha = ctx.globalAlpha;
+    if (alpha !== 1) ctx.globalAlpha = alpha;
+    ctx.fillStyle = color;
+    const x0 = pxX(vx);
+    const y0 = pxY(vy);
+    const x1 = pxX(vx + size);
+    const y1 = pxY(vy + size);
+    ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+    if (alpha !== 1) ctx.globalAlpha = prevAlpha;
+  };
 
   const drawSprite = (
     sp: ResolvedSprite | null,
     frameName: string,
     px: number,
-    py: number
+    py: number,
+    opts?: { tint?: string; alpha?: number; glitchSlice?: boolean }
   ) => {
     if (!sp) return;
     const rows = sp.frames[frameName] ?? Object.values(sp.frames)[0];
     if (!rows) return;
     const [ax, ay] = sp.anchor;
+    const rpx = Math.round(px);
+    const rpy = Math.round(py);
+    const prevAlpha = ctx.globalAlpha;
+    if (opts?.alpha !== undefined) ctx.globalAlpha = opts.alpha;
+    const glitchTick = Math.floor(vfxTime * 18);
+
+    // Run-length horizontal span drawing: merges adjacent same-color pixels into one rect (faster & 100% seamless!)
     for (let r = 0; r < rows.length; r++) {
+      let sliceShift = 0;
+      if (opts?.glitchSlice && glitchLevel > 0.05) {
+        const band = Math.floor(r / 6);
+        const hash = Math.sin(band * 12.9898 + glitchTick * 78.233) * 43758.5453;
+        const frac = hash - Math.floor(hash);
+        if (frac > 0.72) {
+          sliceShift = Math.round((frac - 0.86) * 24 * glitchLevel);
+        }
+      }
       const row = rows[r];
-      for (let c = 0; c < row.length; c++) {
+      const vy = rpy + r - ay;
+      const sy0 = pxY(vy);
+      const sy1 = pxY(vy + 1);
+      const sh = Math.max(1, sy1 - sy0);
+
+      let c = 0;
+      while (c < row.length) {
         const ch = row[c];
-        if (ch === "." || ch === " ") continue;
+        if (ch === "." || ch === " ") {
+          c++;
+          continue;
+        }
+        let end = c + 1;
+        while (end < row.length && row[end] === ch) end++;
         const colorKey = sp.keys[ch];
-        const hex = colorKey ? palette[colorKey] : undefined;
-        if (!hex) continue;
-        ctx.fillStyle = hex;
-        const sx = offsetX + Math.floor((px + c - ax) * pxScale);
-        const sy = offsetY + Math.floor((py + r - ay) * pxScale);
-        const sw = Math.ceil(pxScale);
-        ctx.fillRect(sx, sy, sw, sw);
+        const hex = opts?.tint ?? (colorKey ? palette[colorKey] : undefined);
+        if (hex) {
+          ctx.fillStyle = hex;
+          const vx0 = rpx + c - ax + sliceShift;
+          const vx1 = rpx + end - ax + sliceShift;
+          const sx0 = pxX(vx0);
+          const sx1 = pxX(vx1);
+          ctx.fillRect(sx0, sy0, Math.max(1, sx1 - sx0), sh);
+        }
+        c = end;
       }
     }
+    if (opts?.alpha !== undefined) ctx.globalAlpha = prevAlpha;
   };
 
-  // Layout offsets
-  const eyeOffX = skin.layout?.eyeOffset?.[0] ?? 33;
-  const eyeOffY = skin.layout?.eyeOffset?.[1] ?? -7;
-  const mouthOffX = skin.layout?.mouthOffset?.[0] ?? 0;
-  const mouthOffY = skin.layout?.mouthOffset?.[1] ?? 21;
+  // 0. Seamless crisp pixel ground shadow (horizontal scanline spans -> ZERO grid/overlap stripes!)
+  const scene = state.idleScene ?? "none";
+  const sceneP = Math.max(0, Math.min(1, state.sceneProgress ?? 0));
+  const drawPillowUnder = Boolean(state.showPillow) || scene === "nap_pillow";
 
-  // 1. Face / Body base
-  const faceBase = resolveSprite(skin, skin.faceBase ?? "faceBase");
-  drawSprite(faceBase, "base", CX, CY);
+  if (state.showShadow !== false && !drawPillowUnder) {
+    const liftPx = Math.max(0, -vBobY);
+    const shadowScale = Math.max(0.6, 1 - liftPx * 0.025);
+    const shadowAlpha = Math.max(0.08, 0.22 - liftPx * 0.008);
+    const shadowRx = Math.max(18, Math.round(bodyHalfW * 0.68 * shadowScale));
+    const shadowRy = Math.max(2, Math.round(3.5 * shadowScale));
+    const shadowY = Math.min(STAGE_H - 5, baseBodyBottom + 2);
+    const shadowX = STAGE_CX + walkX;
+
+    ctx.fillStyle = `rgba(8, 12, 22, ${shadowAlpha.toFixed(3)})`;
+    for (let dy = -shadowRy; dy <= shadowRy; dy += 2) {
+      const span = Math.round(shadowRx * Math.sqrt(Math.max(0, 1 - (dy * dy) / ((shadowRy + 0.8) * (shadowRy + 0.8)))));
+      if (span <= 0) continue;
+      const sx0 = pxX(shadowX - span);
+      const sx1 = pxX(shadowX + span);
+      const sy0 = pxY(shadowY + dy);
+      const sy1 = pxY(shadowY + dy + 2);
+      ctx.fillRect(sx0, sy0, Math.max(1, sx1 - sx0), Math.max(1, sy1 - sy0));
+    }
+  }
+
+  // 0.5. Background mini-scene props (behind character): Cozy pillow & stroll dust puffs
+  if (drawPillowUnder) {
+    drawSprite(
+      resolveActivitySprite(skin, "propPillow"),
+      "on",
+      STAGE_CX + walkX,
+      Math.min(STAGE_H - 12, baseBodyBottom - 2)
+    );
+  }
+
+  if (scene === "stroll" && state.strollDir) {
+    const dustPhase = Math.floor(vfxTime * 7) % 2 === 0 ? "a" : "b";
+    const dustX = CX - state.strollDir * (Math.min(bodyHalfW, 42) + 4);
+    const dustY = baseBodyBottom - 3;
+    drawSprite(resolveActivitySprite(skin, "propDustPuff"), dustPhase, dustX, dustY);
+  }
+
+  // Layout offsets (keep eyes/eyelids strictly locked to skin layout so eyelid overlays never show seams!)
+  const baseEyeOffX = skin.layout?.eyeOffset?.[0] ?? 33;
+  const baseEyeOffY = skin.layout?.eyeOffset?.[1] ?? -7;
+  const baseMouthOffX = skin.layout?.mouthOffset?.[0] ?? 0;
+  const baseMouthOffY = skin.layout?.mouthOffset?.[1] ?? 21;
+
+  const eyeLX = CX - baseEyeOffX;
+  const eyeRX = CX + baseEyeOffX;
+  const eyeY = CY + baseEyeOffY;
+
+  // 1. Face / Body base (multi-frame sprite animation + optional crisp RGB glitch ghosts)
+  const bodyFrame = pickBodyFrame(faceBase, state.bodyFrame);
+  if (glitchLevel > 0.12 && faceBase) {
+    const rgbOff = Math.max(2, Math.round(3 * glitchLevel));
+    drawSprite(faceBase, bodyFrame, CX - rgbOff, CY, {
+      tint: "#22d3ee",
+      alpha: 0.28 * glitchLevel,
+      glitchSlice: true,
+    });
+    drawSprite(faceBase, bodyFrame, CX + rgbOff, CY, {
+      tint: "#f43f5e",
+      alpha: 0.28 * glitchLevel,
+      glitchSlice: true,
+    });
+  }
+  drawSprite(faceBase, bodyFrame, CX, CY, { glitchSlice: glitchLevel > 0.15 });
 
   // 2. Eyes + Pupils + Front overlays
   const eyeCfg = skin.eyes;
@@ -454,24 +645,32 @@ export function renderSkinToCanvas(
   const pupilL = resolveSprite(skin, eyeCfg?.sprites?.pupilL ?? "pupil");
   const pupilR = resolveSprite(skin, eyeCfg?.sprites?.pupilR ?? "pupil");
 
-  const [eyeFrameL, eyeFrameR] = pickEyeFrames(skin, state.mood, state.blinking);
+  const [eyeFrameL, eyeFrameR] = pickEyeFrames(
+    skin,
+    state.mood,
+    state.blinking,
+    state.blinkStage
+  );
   const frameSpecL = eyeCfg?.frames?.[eyeFrameL];
   const frameSpecR = eyeCfg?.frames?.[eyeFrameR];
-  const pupilSize = eyeCfg?.pupilDefault ?? "M";
 
-  const eyeLX = CX - eyeOffX;
-  const eyeRX = CX + eyeOffX;
-  const eyeY = CY + eyeOffY;
+  const requestedPupil = state.pupilSize ?? eyeCfg?.pupilDefault ?? "M";
+  const pupilSize =
+    pupilL && pupilL.frames[requestedPupil]
+      ? requestedPupil
+      : eyeCfg?.pupilDefault ?? "M";
 
   drawSprite(eyeL, eyeFrameL, eyeLX, eyeY);
   drawSprite(eyeR, eyeFrameR, eyeRX, eyeY);
 
+  const effectiveBlink =
+    state.blinkStage !== undefined ? state.blinkStage : state.blinking ? 2 : 0;
   const showPupilL = frameSpecL
     ? frameSpecL.pupil === "auto"
-    : !state.blinking && state.mood !== "sleepy" && state.mood !== "yawn";
+    : effectiveBlink !== 2 && state.mood !== "sleepy" && state.mood !== "yawn";
   const showPupilR = frameSpecR
     ? frameSpecR.pupil === "auto"
-    : !state.blinking && state.mood !== "sleepy" && state.mood !== "yawn";
+    : effectiveBlink !== 2 && state.mood !== "sleepy" && state.mood !== "yawn";
 
   if ((showPupilL || showPupilR) && pupilL && eyeL) {
     const gx = Math.max(-1, Math.min(1, state.gazeX));
@@ -524,22 +723,31 @@ export function renderSkinToCanvas(
   drawSprite(frontL, eyeFrameL, eyeLX, eyeY);
   drawSprite(frontR, eyeFrameR, eyeRX, eyeY);
 
+  // 2.5. Universal rosy pixel blush cheeks (only when explicitly blushing / heart / petted, never overlapping eyes)
+  const blushAlpha = Math.max(0, Math.min(1, state.blushAlpha ?? (state.mood === "heart" ? 0.8 : 0)));
+  if (blushAlpha > 0.08 && eyeL && eyeR) {
+    const blushY = eyeY + Math.round(eyeL.height * 0.5) + 3;
+    const blushLX = eyeLX - Math.round(eyeL.width * 0.15);
+    const blushRX = eyeRX + Math.round(eyeR.width * 0.15);
+    const drawCheek = (cx0: number, cy0: number) => {
+      const a = blushAlpha * 0.65;
+      ctx.fillStyle = `rgba(255, 107, 157, ${a.toFixed(3)})`;
+      const sx0 = pxX(cx0 - 4);
+      const sx1 = pxX(cx0 + 4);
+      const sy0 = pxY(cy0);
+      const sy1 = pxY(cy0 + 4);
+      ctx.fillRect(sx0, sy0, Math.max(1, sx1 - sx0), Math.max(1, sy1 - sy0));
+    };
+    drawCheek(blushLX, blushY);
+    drawCheek(blushRX, blushY);
+  }
+
   // 3. Mouth
   const mouth = resolveSprite(skin, skin.mouth ?? "mouth");
   const mouthFrame = pickMouthFrame(mouth, state.mood, state.talkPhase);
-  drawSprite(mouth, mouthFrame, CX + mouthOffX, CY + mouthOffY);
-
-  // Helper to draw a single virtual pixel cleanly on the pixel grid
-  const drawPx = (vx: number, vy: number, color: string, alpha = 1) => {
-    const prevAlpha = ctx.globalAlpha;
-    if (alpha !== 1) ctx.globalAlpha = alpha;
-    ctx.fillStyle = color;
-    const sx = offsetX + Math.floor(vx * pxScale);
-    const sy = offsetY + Math.floor(vy * pxScale);
-    const sw = Math.ceil(pxScale);
-    ctx.fillRect(sx, sy, sw, sw);
-    if (alpha !== 1) ctx.globalAlpha = prevAlpha;
-  };
+  const mouthX = CX + baseMouthOffX;
+  const mouthY = CY + baseMouthOffY;
+  drawSprite(mouth, mouthFrame, mouthX, mouthY);
 
   // Helper to draw pixel-art glasses dynamically aligned to the skin's actual eye bounding boxes
   const drawAlignedGlasses = (mode: "coding" | "3d" | "vibe" | "deal") => {
@@ -569,7 +777,6 @@ export function renderSkinToCanvas(
       tint?: string,
       tintAlpha = 0.42
     ) => {
-      // Optional translucent colored lens (3D cinema glasses / vibe shades)
       if (tint) {
         for (let y = y0 + 2; y <= y1 - 2; y++) {
           for (let x = x0 + 2; x <= x1 - 2; x++) {
@@ -577,7 +784,6 @@ export function renderSkinToCanvas(
           }
         }
       }
-      // Crisp 2px pixel-art frame with rounded 1px corners
       for (let x = x0 + 1; x <= x1 - 1; x++) {
         drawPx(x, y0, frameOuter);
         drawPx(x, y0 + 1, frameInner);
@@ -590,7 +796,6 @@ export function renderSkinToCanvas(
         drawPx(x1, y, frameOuter);
         drawPx(x1 - 1, y, frameInner);
       }
-      // Top-left rim highlight + subtle lens glint
       drawPx(x0 + 2, y0 + 1, frameHi);
       drawPx(x0 + 3, y0 + 1, frameHi);
       const glintColor = mode === "vibe" ? "#e879f9" : "#38bdf8";
@@ -599,7 +804,6 @@ export function renderSkinToCanvas(
       drawPx(x0 + 3, y0 + 4, glintColor, 0.85);
       drawPx(x0 + 4, y0 + 4, glintColor, 0.85);
       if (mode === "vibe") {
-        // Extra diagonal cool-shades reflection stripe
         drawPx(x0 + 7, y0 + 3, "#38bdf8", 0.75);
         drawPx(x0 + 6, y0 + 4, "#38bdf8", 0.75);
         drawPx(x0 + 5, y0 + 5, "#38bdf8", 0.75);
@@ -613,7 +817,6 @@ export function renderSkinToCanvas(
             drawPx(x, y, "#0b0f19");
           }
         }
-        // Classic 8-bit diagonal white shine stripes
         for (let i = 0; i < 6; i++) {
           drawPx(x0 + 4 + i, y0 + 2 + i, "#ffffff");
           drawPx(x0 + 5 + i, y0 + 2 + i, "#ffffff");
@@ -633,7 +836,6 @@ export function renderSkinToCanvas(
       drawLensFrame(rx0, ry0, rx1, ry1);
     }
 
-    // Nose bridge centered vertically between the two lenses
     const bridgeY = Math.round((ly0 + ly1) / 2) - 2;
     for (let x = lx1 + 1; x <= rx0 - 1; x++) {
       drawPx(x, bridgeY - 1, frameOuter);
@@ -641,7 +843,6 @@ export function renderSkinToCanvas(
       drawPx(x, bridgeY + 1, frameOuter);
     }
 
-    // Short side temples extending to head edge
     const templeY = ly0 + 5;
     for (let i = 1; i <= 4; i++) {
       drawPx(lx0 - i, templeY, frameOuter);
@@ -651,7 +852,7 @@ export function renderSkinToCanvas(
     }
   };
 
-  // 4. Reactive eyewear (dynamically aligned to the skin's actual eye boxes!)
+  // 4. Reactive eyewear
   const act = state.activity ?? "idle";
   const frameKey = (state.animFrame ?? 0) % 2 === 0 ? "a" : "b";
 
@@ -667,11 +868,7 @@ export function renderSkinToCanvas(
     }
   }
 
-  // 5. Headphones (reactive to music / gaming / preview) & custom / unlockable accessories
-  const bodyTop = faceBase ? CY - faceBase.anchor[1] : CY - 36;
-  const bodyHalfW = faceBase ? Math.round(faceBase.width / 2) : 56;
-  const bodyBottom = faceBase ? CY + (faceBase.height - faceBase.anchor[1]) : CY + 46;
-
+  // 5. Headphones & accessories (crisp integer offsets)
   if (skin.accessory && skin.sprites[skin.accessory]) {
     drawSprite(resolveSprite(skin, skin.accessory), "on", CX, CY);
   }
@@ -691,34 +888,299 @@ export function renderSkinToCanvas(
   } else if (state.equippedAccessory === "night_cap") {
     drawSprite(resolveActivitySprite(skin, "accNightCap"), "on", CX + 2, bodyTop + 4);
   } else if (state.equippedAccessory === "halo") {
-    drawSprite(resolveActivitySprite(skin, "accHalo"), "on", CX, bodyTop - 5);
+    const haloFloat = Math.round(Math.sin(vfxTime * 3.2) * 2);
+    drawSprite(resolveActivitySprite(skin, "accHalo"), "on", CX, bodyTop - 5 + haloFloat);
   } else if (state.equippedAccessory === "top_hat") {
     drawSprite(resolveActivitySprite(skin, "accTopHat"), "on", CX, bodyTop + 3);
   }
 
-  // 6. Reactive foreground & side activity props (positioned cleanly on desk around body)
-  if (act === "cleaning" || state.isCleaning) {
-    drawSprite(resolveActivitySprite(skin, "propBroom"), frameKey, CX + bodyHalfW + 8, bodyBottom - 16);
-  } else if (act === "gaming") {
-    drawSprite(resolveActivitySprite(skin, "propGamepad"), frameKey, CX, bodyBottom - 2);
-  } else if (act === "watching" || state.isWatching) {
-    drawSprite(resolveActivitySprite(skin, "propPopcorn"), frameKey, CX + bodyHalfW + 10, bodyBottom - 12);
-    if (state.isTyping) {
-      drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+  // 5.5. Crisp Pixel-Art Mini-Scene Props (foreground — works on ALL built-in & custom skins!)
+  const drawTinyHeart = (cx0: number, cy0: number, color: string, alpha = 1) => {
+    const pts = [
+      [-2, -1], [-1, -1], [1, -1], [2, -1],
+      [-3, 0], [-2, 0], [-1, 0], [0, 0], [1, 0], [2, 0], [3, 0],
+      [-2, 1], [-1, 1], [0, 1], [1, 1], [2, 1],
+      [-1, 2], [0, 2], [1, 2],
+      [0, 3],
+    ];
+    for (const [dx, dy] of pts) {
+      drawPx(cx0 + dx, cy0 + dy, color, alpha);
     }
-  } else if (act === "coding" || act === "vibecoding") {
-    drawSprite(resolveActivitySprite(skin, "propCoffee"), frameKey, CX - bodyHalfW - 12, bodyBottom - 10);
-    if (state.isTyping) {
-      drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+    drawPx(cx0 - 2, cy0, "#ffffff", alpha * 0.85);
+  };
+
+  const drawTinyStar = (cx0: number, cy0: number, color: string, alpha = 1) => {
+    drawPixelBlock(cx0 - 1, cy0 - 1, 3, color, alpha);
+    drawPx(cx0, cy0 - 3, color, alpha);
+    drawPx(cx0, cy0 - 2, color, alpha);
+    drawPx(cx0, cy0 + 2, color, alpha);
+    drawPx(cx0, cy0 + 3, color, alpha);
+    drawPx(cx0 - 3, cy0, color, alpha);
+    drawPx(cx0 - 2, cy0, color, alpha);
+    drawPx(cx0 + 2, cy0, color, alpha);
+    drawPx(cx0 + 3, cy0, color, alpha);
+    drawPx(cx0, cy0, "#ffffff", alpha);
+  };
+
+  const drawPixelBall = (cx0: number, cy0: number, color: string, hiColor: string) => {
+    const rows = [
+      "..kkkk..",
+      ".khhcck.",
+      "khccccck",
+      "kcccccck",
+      "kcccccck",
+      ".kcccck.",
+      "..kkkk..",
+    ];
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < rows[r].length; c++) {
+        const ch = rows[r][c];
+        if (ch === ".") continue;
+        const col = ch === "k" ? "#111827" : ch === "h" ? hiColor : color;
+        drawPx(cx0 + c - 4, cy0 + r - 3, col);
+      }
     }
-  } else if (act === "typing" || state.isTyping) {
-    drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
-  } else if (act === "chatting") {
-    drawSprite(resolveActivitySprite(skin, "propChat"), frameKey, CX + bodyHalfW + 8, CY - 24);
-  } else if (act === "reading") {
-    drawSprite(resolveActivitySprite(skin, "propBook"), frameKey, CX, bodyBottom - 1);
-  } else if (state.isWatchingTask) {
-    drawSprite(resolveActivitySprite(skin, "propMagnifier"), frameKey, CX + bodyHalfW + 8, bodyBottom - 18);
+  };
+
+  if (scene === "coffee_break") {
+    // Mug smoothly lifts from desk -> mouth (sipping!) -> lowers back down
+    let lift = 0;
+    if (sceneP < 0.2) lift = sceneP / 0.2;
+    else if (sceneP < 0.72) lift = 1;
+    else lift = Math.max(0, 1 - (sceneP - 0.72) / 0.28);
+
+    const sipPulse = sceneP >= 0.36 && sceneP <= 0.66 ? (Math.floor(vfxTime * 5) % 2) * -2 : 0;
+    const startX = CX - Math.min(bodyHalfW + 8, 64);
+    const endX = CX - 8;
+    const mugX = Math.round(startX + (endX - startX) * lift);
+    const mugY = Math.round(bodyBottom - 10 + (mouthY + 6 - (bodyBottom - 10)) * lift + sipPulse);
+    const steamFrame = Math.floor(vfxTime * 3.5) % 2 === 0 ? "a" : "b";
+    drawSprite(resolveActivitySprite(skin, "propCoffee"), steamFrame, mugX, mugY);
+    drawSprite(resolveActivitySprite(skin, "propSmallPaw"), "a", mugX + 8, mugY + 2);
+  } else if (scene === "wave_hello") {
+    const waveFrames = ["a", "b", "c", "b"] as const;
+    const wf = waveFrames[Math.floor(vfxTime * 8) % 4];
+    const pawX = CX + Math.min(bodyHalfW + 8, 66);
+    const pawY = CY + 8;
+    drawSprite(resolveActivitySprite(skin, "propWavePaw"), wf, pawX, pawY);
+    // Crisp tiny motion marks around the waving paw
+    if (wf === "a" || wf === "c") {
+      const mx = wf === "a" ? pawX - 11 : pawX + 9;
+      drawPixelBlock(mx, pawY - 16, 2, "#7dd3fc", 0.9);
+      drawPixelBlock(mx + (wf === "a" ? -2 : 2), pawY - 12, 2, "#bae6fd", 0.75);
+    }
+  } else if (scene === "juggling") {
+    // 3-ball cascade parabolic juggling above the pet + catching paws!
+    const pawOffX = Math.min(bodyHalfW - 4, 48);
+    const pawBaseY = bodyBottom - 6;
+    const cycleRate = 1.55;
+    const ballDefs = [
+      { color: "#f43f5e", hi: "#fda4af", phase: 0 },
+      { color: "#fbbf24", hi: "#fef08a", phase: 1 / 3 },
+      { color: "#38bdf8", hi: "#bae6fd", phase: 2 / 3 },
+    ];
+    let pawLBounce = 0;
+    let pawRBounce = 0;
+
+    for (const b of ballDefs) {
+      const u = (vfxTime * cycleRate + b.phase) % 1; // 0..1 across full L->R->L
+      const goingRight = u < 0.5;
+      const t = goingRight ? u * 2 : (u - 0.5) * 2; // 0..1 single throw arc
+      const x0 = goingRight ? CX - pawOffX : CX + pawOffX;
+      const x1 = goingRight ? CX + pawOffX : CX - pawOffX;
+      const bx = Math.round(x0 + (x1 - x0) * t);
+      const peakH = Math.max(36, bodyBottom - baseBodyTop + 14);
+      const arc = 4 * t * (1 - t); // exact parabola peaking at 1.0 when t=0.5
+      const by = Math.max(8, Math.round(pawBaseY - 6 - arc * peakH));
+      drawPixelBall(bx, by, b.color, b.hi);
+
+      if (t < 0.14 || t > 0.86) {
+        if ((goingRight && t < 0.14) || (!goingRight && t > 0.86)) pawLBounce = -3;
+        else pawRBounce = -3;
+      }
+    }
+    const pawSp = resolveActivitySprite(skin, "propSmallPaw");
+    drawSprite(pawSp, "a", CX - pawOffX, pawBaseY + pawLBounce);
+    drawSprite(pawSp, "a", CX + pawOffX, pawBaseY + pawRBounce);
+  } else if (scene === "butterfly_chase" && state.butterflyPos) {
+    const [bx, by] = state.butterflyPos;
+    const flapFrame = Math.floor(vfxTime * 9) % 2 === 0 ? "a" : "b";
+    // Tiny pixel fairy dust trail behind butterfly
+    drawPixelBlock(bx - 6, by + 4, 2, "#fde047", 0.55);
+    drawPixelBlock(bx - 12, by + 6, 2, "#7dd3fc", 0.35);
+    drawSprite(resolveActivitySprite(skin, "propButterfly"), flapFrame, bx, by);
+  } else if (scene === "reading_chill") {
+    const pageFrame = Math.floor(vfxTime * 1.4) % 2 === 0 ? "a" : "b";
+    drawSprite(resolveActivitySprite(skin, "propBook"), pageFrame, CX, bodyBottom - 1);
+    const pawSp = resolveActivitySprite(skin, "propSmallPaw");
+    drawSprite(pawSp, "a", CX - 18, bodyBottom + 1);
+    drawSprite(pawSp, "a", CX + 18, bodyBottom + 1);
+  } else if (scene === "gaming_handheld") {
+    const hhFrame = Math.floor(vfxTime * 6.5) % 2 === 0 ? "a" : "b";
+    drawSprite(resolveActivitySprite(skin, "propHandheld"), hhFrame, CX, bodyBottom - 3);
+  }
+
+  // 5.8. Crisp Pixel-Art Mood VFX (always aligned to skin geometry)
+  const drawPixelZ = (cx0: number, cy0: number, color: string, alpha: number) => {
+    const rows = [
+      "11111",
+      "...1.",
+      "..1..",
+      ".1...",
+      "11111",
+    ];
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < rows[r].length; c++) {
+        if (rows[r][c] === "1") {
+          drawPixelBlock(cx0 + c * 2, cy0 + r * 2, 2, color, alpha);
+        }
+      }
+    }
+  };
+
+  if (state.mood === "angry") {
+    const pulse = Math.sin(vfxTime * 14) > 0 ? 1 : 0;
+    const vx = CX + Math.min(bodyHalfW - 6, 42);
+    const vy = bodyTop + 6;
+    const col = "#ef4444";
+    const hi = "#fca5a5";
+    drawPixelBlock(vx - 4 - pulse, vy - 2, 2, col);
+    drawPixelBlock(vx - 2, vy - 4 - pulse, 2, col);
+    drawPixelBlock(vx - 2, vy - 2, 2, hi);
+    drawPixelBlock(vx + 2 + pulse, vy - 2, 2, col);
+    drawPixelBlock(vx + 2, vy - 4 - pulse, 2, col);
+    drawPixelBlock(vx - 4 - pulse, vy + 2, 2, col);
+    drawPixelBlock(vx - 2, vy + 4 + pulse, 2, col);
+    drawPixelBlock(vx + 2 + pulse, vy + 2, 2, col);
+    drawPixelBlock(vx + 2, vy + 4 + pulse, 2, col);
+
+    for (let i = 0; i < 2; i++) {
+      const side = i === 0 ? -1 : 1;
+      const tPuff = (vfxTime * 1.45 + i * 0.5) % 1;
+      const px0 = CX + side * (bodyHalfW - 10 + Math.round(tPuff * 12));
+      const py0 = bodyTop + 4 - Math.round(tPuff * 20);
+      const a = Math.sin(tPuff * Math.PI) * 0.85;
+      drawPixelBlock(px0 - 2, py0, 4, "#f8fafc", a);
+      drawPixelBlock(px0 + 2, py0 - 2, 3, "#e2e8f0", a * 0.85);
+    }
+  }
+
+  if (
+    state.mood === "suspicious" ||
+    state.isCleaning ||
+    (state.mood === "focus" && state.isTyping)
+  ) {
+    const tDrop = (vfxTime * 0.85) % 1;
+    const dropX = CX + Math.min(bodyHalfW - 6, 44);
+    const dropY = bodyTop + 12 + Math.round(tDrop * 16);
+    const a = tDrop < 0.8 ? 0.92 : (1 - tDrop) * 4.5;
+    drawPx(dropX, dropY - 2, "#0284c7", a);
+    drawPixelBlock(dropX - 1, dropY, 3, "#38bdf8", a);
+    drawPixelBlock(dropX - 2, dropY + 2, 5, "#38bdf8", a);
+    drawPixelBlock(dropX - 1, dropY + 4, 3, "#0ea5e9", a);
+    drawPx(dropX - 1, dropY + 2, "#e0f2fe", a);
+  }
+
+  if (state.mood === "dizzy") {
+    for (let i = 0; i < 3; i++) {
+      const ang = vfxTime * 4.2 + (i * Math.PI * 2) / 3;
+      const sx0 = Math.round(CX + Math.cos(ang) * 34);
+      const sy0 = Math.round(bodyTop - 4 + Math.sin(ang) * 7);
+      const depthAlpha = 0.55 + (Math.sin(ang) + 1) * 0.22;
+      drawTinyStar(sx0, sy0, i === 1 ? "#38bdf8" : "#fbbf24", depthAlpha);
+    }
+  }
+
+  if (state.mood === "sleepy") {
+    const breath = (Math.sin(vfxTime * 2.1) + 1) * 0.5;
+    const r = Math.round(4 + breath * 4);
+    const bx = mouthX + 8;
+    const by = mouthY + 2;
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= r * r) {
+          const edge = d2 >= (r - 1.5) * (r - 1.5);
+          drawPx(bx + dx, by + dy, edge ? "#7dd3fc" : "#e0f2fe", edge ? 0.85 : 0.34);
+        }
+      }
+    }
+    drawPixelBlock(bx - Math.floor(r * 0.45), by - Math.floor(r * 0.45), 2, "#ffffff", 0.9);
+
+    for (let i = 0; i < 2; i++) {
+      const tz = (vfxTime * 0.42 + i * 0.5) % 1;
+      const zx = Math.round(CX + 26 + Math.sin(tz * Math.PI * 2) * 5 + tz * 10);
+      const zy = Math.round(bodyTop + 2 - tz * 28);
+      const za = Math.sin(tz * Math.PI) * 0.9;
+      drawPixelZ(zx, zy, "#93c5fd", za);
+    }
+  }
+
+  if (state.mood === "thinking") {
+    const t0 = vfxTime * 2.2;
+    const baseTx = CX + Math.min(bodyHalfW - 4, 38);
+    const baseTy = bodyTop + 4;
+    drawPixelBlock(baseTx, baseTy + Math.round(Math.sin(t0) * 1.5), 3, "#e2e8f0", 0.85);
+    drawPixelBlock(baseTx + 7, baseTy - 7 + Math.round(Math.sin(t0 - 0.9) * 1.8), 4, "#f1f5f9", 0.9);
+    drawPixelBlock(baseTx + 15, baseTy - 16 + Math.round(Math.sin(t0 - 1.8) * 2.0), 6, "#ffffff", 0.92);
+    drawPixelBlock(baseTx + 16, baseTy - 15 + Math.round(Math.sin(t0 - 1.8) * 2.0), 2, "#bae6fd", 0.9);
+  }
+
+  const petLvl = state.pettingLevel ?? 0;
+  if (state.mood === "heart" || petLvl > 0.25) {
+    for (let i = 0; i < 3; i++) {
+      const th = (vfxTime * 0.95 + i * 0.33) % 1;
+      const hx = Math.round(CX + (i - 1) * 32 + Math.sin(th * Math.PI * 2 + i) * 5);
+      const hy = Math.round(bodyTop + 4 - th * 24);
+      const ha = Math.sin(th * Math.PI) * Math.max(0.75, petLvl);
+      if (i === 1) {
+        drawTinyStar(hx, hy, "#fde047", ha);
+      } else {
+        drawTinyHeart(hx, hy, "#ff5c93", ha);
+      }
+    }
+  }
+
+  if (state.mood === "excited" || state.mood === "wink") {
+    const ts = vfxTime * 3.4;
+    const s1 = (Math.sin(ts) + 1) * 0.5;
+    const s2 = (Math.sin(ts + 2.1) + 1) * 0.5;
+    drawTinyStar(CX - bodyHalfW + 4, bodyTop + 2, "#fde047", 0.35 + s1 * 0.65);
+    drawTinyStar(CX + bodyHalfW - 4, bodyTop - 2, "#7dd3fc", 0.35 + s2 * 0.65);
+  }
+
+  // 6. Reactive foreground & side activity props (when no conflicting idle mini-scene is running)
+  const hasMiniSceneProp =
+    scene === "coffee_break" ||
+    scene === "juggling" ||
+    scene === "reading_chill" ||
+    scene === "gaming_handheld" ||
+    scene === "wave_hello";
+
+  if (!hasMiniSceneProp) {
+    if (act === "cleaning" || state.isCleaning) {
+      drawSprite(resolveActivitySprite(skin, "propBroom"), frameKey, CX + bodyHalfW + 8, bodyBottom - 16);
+    } else if (act === "gaming") {
+      drawSprite(resolveActivitySprite(skin, "propGamepad"), frameKey, CX, bodyBottom - 2);
+    } else if (act === "watching" || state.isWatching) {
+      drawSprite(resolveActivitySprite(skin, "propPopcorn"), frameKey, CX + bodyHalfW + 10, bodyBottom - 12);
+      if (state.isTyping) {
+        drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+      }
+    } else if (act === "coding" || act === "vibecoding") {
+      drawSprite(resolveActivitySprite(skin, "propCoffee"), frameKey, CX - bodyHalfW - 12, bodyBottom - 10);
+      if (state.isTyping) {
+        drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+      }
+    } else if (act === "typing" || state.isTyping) {
+      drawSprite(resolveActivitySprite(skin, "propKeyboard"), frameKey, CX, bodyBottom + 1);
+    } else if (act === "chatting") {
+      drawSprite(resolveActivitySprite(skin, "propChat"), frameKey, CX + bodyHalfW + 8, CY - 24);
+    } else if (act === "reading") {
+      drawSprite(resolveActivitySprite(skin, "propBook"), frameKey, CX, bodyBottom - 1);
+    } else if (state.isWatchingTask) {
+      drawSprite(resolveActivitySprite(skin, "propMagnifier"), frameKey, CX + bodyHalfW + 8, bodyBottom - 18);
+    }
   }
 
   // 7. 5-bar pixel equalizer when audio is playing
@@ -729,7 +1191,7 @@ export function renderSkinToCanvas(
       const barGap = 2;
       const totalW = 5 * barW + 4 * barGap;
       const startX = CX - Math.floor(totalW / 2);
-      const baseY = Math.min(STAGE_H - 4, bodyBottom + 8);
+      const baseY = Math.min(STAGE_H - 4, baseBodyBottom + 8);
       const eqColors = ["#38bdf8", "#60a5fa", "#818cf8", "#c084fc", "#f472b6"];
       for (let i = 0; i < 5; i++) {
         const h = Math.max(2, Math.min(14, Math.round(state.audioBands[i] * 14)));
@@ -741,10 +1203,6 @@ export function renderSkinToCanvas(
         }
       }
     }
-  }
-
-  if (hasStretch) {
-    ctx.restore();
   }
 }
 
@@ -768,6 +1226,8 @@ Read my message and any attached images, then return ONE valid JSON file that dr
 ### Technical specification ("companion-skin/1")
 - Virtual stage: 180x158 px, head centered at (0, 0). Transparent pixel is "." (dot).
 - "faceBase" (max 128x100 px): main body/head with "anchor" at the point between the eyes, ~7 px below eye level. Leave space on the face for the eye sprites (they draw on top).
+  - Required frame: "base".
+  - Optional animation frames (HIGHLY RECOMMENDED if your character has limbs, ears, tentacles, tail, antenna, hair, or glowing LEDs — all same dimensions as "base"): "idle2" (subtle breathing/limb/tail shift), "bounce" (mid-hop/energetic pose), "happy" (arms/ears/tail raised joyfully), "sleep" (relaxed/tucked sleeping pose). If omitted, Pixel Pal automatically animates "base" with crisp pixel-art mini-scenes (coffee, juggling, butterfly chase, waving, strolling, pillow nap).
 - Eyes: "eyeL" (anchor at eye center) and "eyeR": { "mirror": "eyeL" }.
   - Default eye offsets are (-33, -7) and (+33, -7); customize via "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] } so the eyes sit cleanly inside the face with margin around them.
   - Required eye frames: "open", "half", "shut". Recommended extra frames: "wide", "happy", "angry", "sad", "heart", "star", "glitch".

@@ -1,7 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
-import { renderSkinToCanvas, validateSkinJson } from "./skinEngine";
+import {
+  renderSkinToCanvas,
+  validateSkinJson,
+  type BodyFrameHint,
+  type IdleSceneKind,
+} from "./skinEngine";
 import { loadAllSkins, BUILTIN_SKINS } from "./skins";
 import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
 import { getStrings } from "./i18n";
@@ -74,24 +79,60 @@ let settings: AppSettings = {
 let allSkins: SkinRecord[] = [...BUILTIN_SKINS];
 let activeSkin: SkinJson = BUILTIN_SKINS[0].skin;
 
-// Animation & behavioral state
+// Animation & behavioral state (strictly crisp pixel-art: ZERO stretch/skew/rotate!)
 let targetGazeX = 0;
 let targetGazeY = 0;
 let currentGazeX = 0;
 let currentGazeY = 0;
+let prevTargetGazeX = 0;
 
-let blinking = false;
+// 3-stage natural blink state machine (open -> half -> shut -> half -> open)
+let blinkStage: 0 | 1 | 2 = 0;
+let blinkStartedAt = 0;
 let nextBlinkAt = performance.now() + 2600;
-let blinkEndsAt = 0;
+const BLINK_HALF_IN_MS = 38;
+const BLINK_SHUT_MS = 95;
+const BLINK_HALF_OUT_MS = 45;
+const BLINK_TOTAL_MS = BLINK_HALF_IN_MS + BLINK_SHUT_MS + BLINK_HALF_OUT_MS;
+
+function triggerBlinkNow(now: number) {
+  if (blinkStage === 0) {
+    blinkStartedAt = now;
+    blinkStage = 1;
+  }
+}
+
+let lastFrameAt = performance.now();
+
+// Crisp gravity-based pixel hop (pure whole-pixel vertical arc, NO rubbery stretch!)
+let hopY = 0; // <= 0 in virtual pixels
+let hopVel = 0;
+let hopQueuedCount = 0;
+
+function triggerHop(power = 115, extraHops = 0) {
+  hopVel = -power;
+  hopQueuedCount = Math.max(hopQueuedCount, extraHops);
+}
+
+// Smooth horizontal stroll position (virtual pixels, snapped on render)
+let currentWalkX = 0;
+let blushSmooth = 0;
 
 let mood: CompanionMood = "neutral";
 let moodRevertAt = 0;
-let idleMood: CompanionMood = "neutral";
-let nextIdleMoodAt = performance.now() + 6500;
-let idleMoodEndsAt = 0;
+
+// Crisp pixel-art Idle Mini-Scenes (mutually exclusive — never overlap with other moods/activities!)
+let idleScene: IdleSceneKind = "none";
+let idleSceneStartedAt = 0;
+let idleSceneDuration = 0;
+let idleSceneMidFired = false;
+let nextIdleSceneAt = performance.now() + 4500;
+let lastIdleScene: IdleSceneKind = "none";
+
 let talkUntil = 0;
 let jumpUntil = 0;
 let shakeUntil = 0;
+let prevJumpUntil = 0;
 
 // Live Windows user activity state
 let activityState: ActivityState = {
@@ -110,15 +151,83 @@ let activityState: ActivityState = {
 let lastMusicNoteAt = 0;
 let lastDustAt = 0;
 let lastVibeSparkAt = 0;
-let lastVibeCommentAt = 0;
-let lastPokeIdx = -1;
+
+// Smart phrase picker & action-chain / combo detector state
+const lastPhraseIdxMap = new Map<string, number>();
+const reactionCooldownMap = new Map<string, number>();
+let lastSpontaneousSayAt = 0;
+
+function pickPhrase(key: string, list: readonly string[]): string {
+  if (list.length === 0) return "";
+  if (list.length === 1) return list[0];
+  const prev = lastPhraseIdxMap.get(key) ?? -1;
+  let idx = Math.floor(Math.random() * list.length);
+  if (idx === prev) idx = (idx + 1) % list.length;
+  lastPhraseIdxMap.set(key, idx);
+  return list[idx];
+}
+
+function sayReaction(opts: {
+  key: string;
+  text: string;
+  badge?: string;
+  cooldownMs?: number;
+  autoHideMs?: number;
+  direct?: boolean; // direct user interaction bypasses global spontaneous cooldown
+  mood?: CompanionMood;
+  moodMs?: number;
+}): boolean {
+  if (settings.dnd || sleeping || breakPhase !== "working") return false;
+  if (!opts.direct && bubbleKind !== "none") return false;
+  const now = performance.now();
+  const catCd = opts.cooldownMs ?? 120_000;
+  const prevCat = reactionCooldownMap.get(opts.key) ?? 0;
+  if (now - prevCat < catCd) return false;
+  if (!opts.direct && now - lastSpontaneousSayAt < 26_000) return false;
+
+  reactionCooldownMap.set(opts.key, now);
+  if (!opts.direct) lastSpontaneousSayAt = now;
+  if (opts.mood) {
+    setTemporaryMood(opts.mood, opts.moodMs ?? 2400);
+  }
+  showBubble({
+    kind: "chat",
+    badge: opts.badge,
+    text: opts.text,
+    autoHideMs: opts.autoHideMs ?? 3600,
+  });
+  return true;
+}
+
+// Activity-chain tracking variables
+let lastCodingAt = 0;
+let codingStreakSec = 0;
+let lastFunAt = 0;
+let funStreakSec = 0;
+let lastNotifAt = 0;
+let typingStreakSec = 0;
+let currentActStreakSec = 0;
+let trackedStreakAct = "idle";
+let lastTrackedMediaTitle = "";
+const recentAppSwitches: number[] = [];
+let lastTrackedAppName = "";
+
+// Rapid poke streak
+let recentPokeTimes: number[] = [];
+
+// Drag shake-to-dizzy detector
+let dragLastShakeX = 0;
+let dragLastShakeY = 0;
+let dragLastDirX = 0;
+let dragLastDirY = 0;
+let dragShakeHits: number[] = [];
+let dragDizzyTriggered = false;
 
 // Real-time WASAPI audio beat state
 let audioBands: number[] = [0, 0, 0, 0, 0];
 let audioLevel = 0;
 let audioBass = 0;
 let beatImpulse = 0;
-let smoothStretch = 0;
 let lastAudioAt = 0;
 let lastSpikeAt = 0;
 
@@ -145,7 +254,6 @@ let breakPhase: "working" | "reminding" | "escalated" = "working";
 let reminderStartedAt = 0;
 let wasAwayForBreak = false;
 let sleeping = false;
-let lastZzzAt = 0;
 
 // Bubble state
 let bubbleHideTimer: number | null = null;
@@ -182,24 +290,15 @@ function applyCompanionLanguage() {
   btnBreakSnooze.textContent = s.btnBreakSnooze;
 }
 
-const IDLE_EMOTION_POOL: Array<{
-  mood: CompanionMood;
-  particle?: [string, string];
-  hop?: boolean;
-}> = [
-  { mood: "happy" },
-  { mood: "excited", particle: ["★", "#fbbf24"], hop: true },
-  { mood: "wink", particle: ["✨", "#7dd3fc"] },
-  { mood: "smug" },
-  { mood: "thinking", particle: ["...", "#94a3b8"] },
-  { mood: "bored" },
-  { mood: "sad" },
-  { mood: "suspicious", particle: ["?", "#facc15"] },
-  { mood: "surprised", particle: ["!", "#38bdf8"] },
-  { mood: "glitch", particle: ["⚡", "#a78bfa"] },
-  { mood: "dizzy", particle: ["~", "#38bdf8"] },
-  { mood: "yawn" },
-  { mood: "focus" },
+const IDLE_SCENE_POOL: Array<{ kind: IdleSceneKind; durationMs: number }> = [
+  { kind: "coffee_break", durationMs: 6400 },
+  { kind: "butterfly_chase", durationMs: 6800 },
+  { kind: "juggling", durationMs: 6400 },
+  { kind: "stroll", durationMs: 5600 },
+  { kind: "wave_hello", durationMs: 4600 },
+  { kind: "reading_chill", durationMs: 6400 },
+  { kind: "gaming_handheld", durationMs: 6200 },
+  { kind: "nap_pillow", durationMs: 6600 },
 ];
 
 function spawnParticle(symbol: string, color: string) {
@@ -380,7 +479,9 @@ function triggerBreakReminder(escalated: boolean) {
   showBubble({
     kind: "break",
     badge: escalated ? s.breakBadgeEscalated : s.breakBadgeSoft,
-    text: escalated ? s.breakTextEscalated : s.breakTextSoft(settings.breakIntervalMin),
+    text: escalated
+      ? pickPhrase("breakEscalated", s.breakEscalatedPhrases)
+      : s.breakTextSoft(settings.breakIntervalMin),
     actions: true,
     escalated,
   });
@@ -406,8 +507,8 @@ function resetBreakTimer(withPraise = false) {
     showBubble({
       kind: "chat",
       badge: s.returnBadge,
-      text: s.returnText,
-      autoHideMs: 3200,
+      text: pickPhrase("return", s.returnPhrases),
+      autoHideMs: 3400,
     });
   } else {
     mood = "neutral";
@@ -424,8 +525,8 @@ function snoozeBreak() {
   setTemporaryMood("neutral", 0);
   showBubble({
     kind: "chat",
-    text: t().snoozeText,
-    autoHideMs: 2200,
+    text: pickPhrase("snooze", t().snoozePhrases),
+    autoHideMs: 2400,
   });
 }
 
@@ -475,6 +576,7 @@ function handleWindowsNotification(notif: WinNotification) {
   }
 
   jumpUntil = performance.now() + 550;
+  lastNotifAt = performance.now();
   setTemporaryMood("surprised", 2400);
   spawnParticle("!", "#38bdf8");
 
@@ -528,99 +630,158 @@ function syncCanvasSize() {
   }
 }
 
-// Animation loop
+// Animation loop (strictly crisp pixel-art, non-overlapping state machine!)
 function animate(now: number) {
   syncCanvasSize();
 
-  // Smooth gaze interpolation
-  currentGazeX += (targetGazeX - currentGazeX) * 0.16;
-  currentGazeY += (targetGazeY - currentGazeY) * 0.16;
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000));
+  lastFrameAt = now;
+  const timeSec = now / 1000;
+
+  // Convert legacy jumpUntil impulses into crisp gravity hops
+  if (jumpUntil > prevJumpUntil && jumpUntil > now) {
+    const dur = jumpUntil - now;
+    triggerHop(dur > 750 ? 125 : 102, dur > 750 ? 1 : 0);
+  }
+  prevJumpUntil = jumpUntil;
+
+  // Smooth gaze interpolation (frame-rate independent)
+  const gazeLerp = 1 - Math.exp(-10 * dt);
+  currentGazeX += (targetGazeX - currentGazeX) * gazeLerp;
+  currentGazeY += (targetGazeY - currentGazeY) * gazeLerp;
 
   const isAsleep = sleeping || settings.dnd;
+  const effectiveCleaning = activityState.isCleaning || now < dropCleanUntil;
+  const isMusicActive = activityState.isMusic || activityState.activity === "music";
+  const hasLiveActivity =
+    effectiveCleaning ||
+    activityState.isTyping ||
+    isMusicActive ||
+    activityState.isWatching ||
+    activityState.activity !== "idle" ||
+    (settings.watcherEnabled && watcherStatus.active);
 
-  // Natural blinking
+  // 3-stage natural blinking (open -> half -> shut -> half -> open)
   if (!isAsleep && breakPhase !== "escalated") {
-    if (!blinking && now >= nextBlinkAt) {
-      blinking = true;
-      blinkEndsAt = now + 130;
-    } else if (blinking && now >= blinkEndsAt) {
-      blinking = false;
-      const doubleBlink = Math.random() < 0.2;
-      nextBlinkAt = now + (doubleBlink ? 220 : 2400 + Math.random() * 3800);
+    if (blinkStartedAt > 0) {
+      const elapsed = now - blinkStartedAt;
+      if (elapsed < BLINK_HALF_IN_MS) {
+        blinkStage = 1;
+      } else if (elapsed < BLINK_HALF_IN_MS + BLINK_SHUT_MS) {
+        blinkStage = 2;
+      } else if (elapsed < BLINK_TOTAL_MS) {
+        blinkStage = 1;
+      } else {
+        blinkStage = 0;
+        blinkStartedAt = 0;
+        const doubleBlink = Math.random() < 0.2;
+        nextBlinkAt = now + (doubleBlink ? 210 : 2500 + Math.random() * 3800);
+      }
+    } else if (now >= nextBlinkAt) {
+      blinkStartedAt = now;
+      blinkStage = 1;
     }
   } else {
-    blinking = false;
+    blinkStage = 0;
+    blinkStartedAt = 0;
   }
 
-  // Revert temporary mood
+  // Revert temporary mood cleanly
   if (moodRevertAt > 0 && now >= moodRevertAt && breakPhase === "working") {
     mood = isAsleep ? "sleepy" : "neutral";
     moodRevertAt = 0;
   }
 
-  // Random idle emotions while hanging out
-  if (!isAsleep && breakPhase === "working" && moodRevertAt === 0) {
-    if (idleMood !== "neutral" && now >= idleMoodEndsAt) {
-      idleMood = "neutral";
-      nextIdleMoodAt = now + 6500 + Math.random() * 8500;
-    } else if (idleMood === "neutral" && now >= nextIdleMoodAt) {
-      const candidates = IDLE_EMOTION_POOL.filter((e) => e.mood !== idleMood);
+  // Strictly non-overlapping Idle Mini-Scenes: run ONLY when truly idle (never clash with live activities or breaks!)
+  const canRunIdleScene =
+    !isAsleep &&
+    breakPhase === "working" &&
+    moodRevertAt === 0 &&
+    !dragStarted &&
+    !hasLiveActivity;
+
+  if (canRunIdleScene) {
+    if (idleScene !== "none" && now >= idleSceneStartedAt + idleSceneDuration) {
+      idleScene = "none";
+      idleSceneMidFired = false;
+      nextIdleSceneAt = now + 6500 + Math.random() * 6500;
+    } else if (idleScene === "none" && now >= nextIdleSceneAt) {
+      const candidates = IDLE_SCENE_POOL.filter((s) => s.kind !== lastIdleScene);
       const pick = candidates[Math.floor(Math.random() * candidates.length)];
-      idleMood = pick.mood;
-      idleMoodEndsAt = now + 3400 + Math.random() * 3400;
-      if (pick.particle) {
-        spawnParticle(pick.particle[0], pick.particle[1]);
-      }
-      if (pick.hop) {
-        jumpUntil = now + 420;
+      idleScene = pick.kind;
+      lastIdleScene = pick.kind;
+      idleSceneStartedAt = now;
+      idleSceneDuration = pick.durationMs;
+      idleSceneMidFired = false;
+      // Occasional witty remark (~30% chance, respecting global anti-spam cooldown)
+      if (Math.random() < 0.32) {
+        const s = t();
+        const sceneLines: Partial<Record<IdleSceneKind, readonly string[]>> = {
+          coffee_break: s.sceneCoffee,
+          butterfly_chase: s.sceneButterfly,
+          juggling: s.sceneJuggling,
+          wave_hello: s.sceneWave,
+          nap_pillow: s.sceneNap,
+        };
+        const pool = sceneLines[pick.kind];
+        if (pool) {
+          sayReaction({
+            key: `scene_${pick.kind}`,
+            text: pickPhrase(`scene_${pick.kind}`, pool),
+            cooldownMs: 180_000,
+            autoHideMs: 2800,
+          });
+        }
       }
     }
-  } else {
-    idleMood = "neutral";
+  } else if (idleScene !== "none") {
+    idleScene = "none";
+    idleSceneMidFired = false;
   }
 
-  // Sleeping Zzz particles (idle sleep or Do Not Disturb)
-  if (isAsleep && now - lastZzzAt > 1900) {
-    lastZzzAt = now;
-    spawnParticle("Z", "#94a3b8");
-  }
-
-  // Music notes while listening to music
+  // Ambient DOM particles ONLY for states that don't already draw identical canvas VFX
   if (
     !isAsleep &&
-    (activityState.isMusic || activityState.activity === "music") &&
-    now - lastMusicNoteAt > 1800
+    isMusicActive &&
+    now - lastMusicNoteAt > 1900
   ) {
     lastMusicNoteAt = now;
-    const note = Math.random() < 0.5 ? "♪" : "♫";
-    spawnParticle(note, "#7dd3fc");
+    spawnParticle(Math.random() < 0.5 ? "♪" : "♫", "#7dd3fc");
   }
-
-  // Dust / sparkles while cleaning up after recycle bin delete
-  if (!isAsleep && activityState.isCleaning && now - lastDustAt > 950) {
+  if (!isAsleep && activityState.isCleaning && now - lastDustAt > 1000) {
     lastDustAt = now;
     spawnParticle(Math.random() < 0.5 ? "✨" : "💨", "#fbbf24");
   }
-
-  // Chill neon sparkles while vibecoding in an AI harness
   if (!isAsleep && activityState.activity === "vibecoding" && now - lastVibeSparkAt > 2600) {
     lastVibeSparkAt = now;
-    const sym = Math.random() < 0.5 ? "✨" : "⚡";
-    spawnParticle(sym, "#c084fc");
+    spawnParticle(Math.random() < 0.5 ? "✨" : "⚡", "#c084fc");
   }
 
   // Talking animation
   const talkPhase = now < talkUntil ? (Math.floor(now / 120) % 2) + 1 : 0;
 
   // Decay real-time audio beat impulse & bands when silent
-  beatImpulse *= 0.85;
+  const audioDecay = Math.exp(-9 * dt);
+  beatImpulse *= audioDecay;
   if (now - lastAudioAt > 450) {
-    audioLevel *= 0.85;
-    audioBass *= 0.85;
-    for (let i = 0; i < 5; i++) audioBands[i] *= 0.82;
+    audioLevel *= audioDecay;
+    audioBass *= audioDecay;
+    for (let i = 0; i < 5; i++) audioBands[i] *= audioDecay;
   }
 
-  const effectiveCleaning = activityState.isCleaning || now < dropCleanUntil;
+  // Step crisp pixel gravity hop
+  if (hopY < 0 || hopVel < 0) {
+    hopVel += 520 * dt;
+    hopY += hopVel * dt;
+    if (hopY >= 0) {
+      hopY = 0;
+      hopVel = 0;
+      if (hopQueuedCount > 0) {
+        hopQueuedCount -= 1;
+        hopVel = -92;
+      }
+    }
+  }
 
   // Determine 2-frame prop animation speed based on current activity
   let animPeriodMs = 450;
@@ -633,65 +794,206 @@ function animate(now: number) {
   else if (watcherStatus.active) animPeriodMs = 520;
   const animFrame = Math.floor(now / animPeriodMs) % 2;
 
-  // Breathing / jumping / shaking / real-time audio beat groove & squash-and-stretch
-  let bobY = Math.sin(now / (isAsleep ? 1100 : 700)) * (isAsleep ? 1.5 : 2.2);
+  // Evaluate active Idle Mini-Scene (pure whole-pixel movement + expressive storyline!)
+  const sceneP =
+    idleScene !== "none"
+      ? Math.max(0, Math.min(1, (now - idleSceneStartedAt) / idleSceneDuration))
+      : 0;
+
+  let sceneMood: CompanionMood | null = null;
+  let sceneGazeOverride: [number, number] | null = null;
+  let targetWalkX = 0;
+  let strollDir: -1 | 0 | 1 = 0;
+  let butterflyPos: [number, number] | null = null;
+  let sceneBodyFrame: BodyFrameHint | null = null;
+  let sceneBlush = 0;
+
+  if (idleScene !== "none") {
+    switch (idleScene) {
+      case "coffee_break": {
+        if (sceneP < 0.25) {
+          sceneMood = "neutral";
+          sceneGazeOverride = [-0.65, 0.35];
+          sceneBodyFrame = "base";
+        } else if (sceneP < 0.72) {
+          sceneMood = "happy";
+          sceneBlush = 0.55;
+          sceneBodyFrame = Math.floor(now / 420) % 2 === 0 ? "base" : "idle2";
+        } else {
+          sceneMood = "happy";
+          sceneBlush = 0.35;
+          sceneBodyFrame = "happy";
+          if (!idleSceneMidFired) {
+            idleSceneMidFired = true;
+            triggerHop(75, 0);
+          }
+        }
+        break;
+      }
+      case "butterfly_chase": {
+        // Butterfly glides smoothly across upper stage (180x158)
+        const bx = Math.round(24 + 132 * sceneP + Math.sin(sceneP * Math.PI * 3) * 14);
+        const by = Math.round(24 + Math.sin(sceneP * Math.PI * 2.5) * 14);
+        butterflyPos = [bx, by];
+        // Pet tracks butterfly with eyes & walks slightly underneath it!
+        targetWalkX = Math.max(-16, Math.min(16, Math.round((bx - 90) * 0.25)));
+        const gx = Math.max(-1, Math.min(1, (bx - (90 + currentWalkX)) / 48));
+        const gy = Math.max(-1, Math.min(1, (by - 78) / 48));
+        sceneGazeOverride = [gx, gy];
+        if (sceneP > 0.45 && sceneP < 0.62) {
+          sceneMood = "excited";
+          sceneBodyFrame = "bounce";
+          if (!idleSceneMidFired) {
+            idleSceneMidFired = true;
+            triggerHop(115, 0);
+          }
+        } else if (sceneP >= 0.78) {
+          sceneMood = "happy";
+          sceneBodyFrame = "happy";
+        } else {
+          sceneMood = "surprised";
+          sceneBodyFrame = Math.floor(now / 300) % 2 === 0 ? "base" : "idle2";
+        }
+        break;
+      }
+      case "juggling": {
+        sceneMood = sceneP > 0.85 ? "happy" : "focus";
+        sceneGazeOverride = [Math.sin(timeSec * 4.8) * 0.65, -0.75];
+        sceneBodyFrame = Math.floor(now / 260) % 2 === 0 ? "base" : "idle2";
+        if (sceneP > 0.85) {
+          sceneBodyFrame = "happy";
+          sceneBlush = 0.4;
+        }
+        break;
+      }
+      case "stroll": {
+        // Walk left -> pause & look -> walk right -> tiny hop -> walk back to center
+        if (sceneP < 0.24) {
+          const u = sceneP / 0.24;
+          targetWalkX = -18 * u;
+          strollDir = -1;
+          sceneGazeOverride = [-0.8, 0.1];
+          sceneBodyFrame = Math.floor(now / 180) % 2 === 0 ? "base" : "idle2";
+        } else if (sceneP < 0.36) {
+          targetWalkX = -18;
+          sceneMood = "thinking";
+          sceneGazeOverride = [-0.6, -0.4];
+        } else if (sceneP < 0.7) {
+          const u = (sceneP - 0.36) / 0.34;
+          targetWalkX = -18 + 36 * u;
+          strollDir = 1;
+          sceneGazeOverride = [0.8, 0.1];
+          sceneBodyFrame = Math.floor(now / 180) % 2 === 0 ? "base" : "idle2";
+        } else if (sceneP < 0.8) {
+          targetWalkX = 18;
+          sceneMood = "happy";
+          sceneBodyFrame = "happy";
+          if (!idleSceneMidFired) {
+            idleSceneMidFired = true;
+            triggerHop(88, 0);
+          }
+        } else {
+          const u = (sceneP - 0.8) / 0.2;
+          targetWalkX = 18 * (1 - u);
+          strollDir = -1;
+          sceneGazeOverride = [-0.5, 0.1];
+          sceneBodyFrame = Math.floor(now / 180) % 2 === 0 ? "base" : "idle2";
+        }
+        break;
+      }
+      case "wave_hello": {
+        sceneMood = sceneP > 0.55 && sceneP < 0.8 ? "wink" : "happy";
+        sceneBlush = 0.5;
+        sceneBodyFrame = Math.floor(now / 320) % 2 === 0 ? "happy" : "base";
+        if (!idleSceneMidFired && sceneP > 0.18) {
+          idleSceneMidFired = true;
+          triggerHop(78, 0);
+        }
+        break;
+      }
+      case "reading_chill": {
+        sceneMood = sceneP > 0.58 && sceneP < 0.72 ? "surprised" : "neutral";
+        const lineSweep = ((timeSec * 0.9) % 1) * 1.3 - 0.65;
+        sceneGazeOverride = [lineSweep, 0.55];
+        sceneBodyFrame = "base";
+        break;
+      }
+      case "gaming_handheld": {
+        if (sceneP < 0.8) {
+          sceneMood = "focus";
+          sceneGazeOverride = [Math.sin(timeSec * 3.5) * 0.25, 0.6];
+          sceneBodyFrame = Math.floor(now / 200) % 2 === 0 ? "base" : "idle2";
+        } else {
+          sceneMood = "excited";
+          sceneBodyFrame = "happy";
+          if (!idleSceneMidFired) {
+            idleSceneMidFired = true;
+            triggerHop(98, 1);
+          }
+        }
+        break;
+      }
+      case "nap_pillow": {
+        if (sceneP < 0.82) {
+          sceneMood = "sleepy";
+          sceneBodyFrame = "sleep";
+        } else {
+          sceneMood = "yawn";
+          sceneBodyFrame = "base";
+        }
+        break;
+      }
+    }
+  }
+
+  // Smoothly return walkX to targetWalkX
+  currentWalkX += (targetWalkX - currentWalkX) * (1 - Math.exp(-8 * dt));
+
+  // Strictly whole-pixel vertical bob & horizontal shake (NO stretch, NO rotate, NO skew!)
+  let bobY = Math.round(Math.sin(timeSec * (isAsleep ? 1.8 : 2.6)) * (isAsleep ? 1 : 2)) + Math.round(hopY);
   let shakeX = 0;
-  let targetStretch = 0;
 
-  const isMusicActive = activityState.isMusic || activityState.activity === "music";
-
-  if (now < jumpUntil) {
-    bobY -= Math.abs(Math.sin(now / 110)) * 12;
-    targetStretch = 0.14;
+  if (dragStarted) {
+    bobY = -3;
+  } else if (mood === "dizzy" && moodRevertAt > now) {
+    // Crisp gentle whole-pixel dizzy sway (no rubbery stretch!)
+    shakeX = Math.round(Math.sin(timeSec * 5.2) * 2);
+    bobY = Math.round(Math.cos(timeSec * 4.2) * 1) + Math.round(hopY);
   } else if (now < shakeUntil) {
-    shakeX = Math.sin(now / 42) * 3.0;
+    shakeX = Math.round(Math.sin(now / 38) * 3);
   } else if (breakPhase === "escalated") {
-    bobY -= Math.abs(Math.sin(now / 180)) * 6;
-    shakeX = Math.sin(now / 55) * 2.2;
+    bobY = -Math.round(Math.abs(Math.sin(timeSec * 6)) * 6) + Math.round(hopY);
+    shakeX = Math.round(Math.sin(timeSec * 32) * 2);
   } else if (!isAsleep && effectiveCleaning) {
-    shakeX = Math.sin(now / 160) * 3.2;
-    bobY = Math.sin(now / 260) * 2.4;
+    shakeX = Math.round(Math.sin(timeSec * 6) * 3);
+    bobY = -Math.round(Math.abs(Math.sin(timeSec * 6)) * 2) + Math.round(hopY);
   } else if (
     !isAsleep &&
     settings.audioReactive &&
     (audioLevel > 0.025 || beatImpulse > 0.05) &&
     (isMusicActive || beatImpulse > 0.08)
   ) {
-    // Stretch vertically on bass/beat, squash slightly in between beats!
     const energy = Math.min(1, beatImpulse * 0.95 + audioBass * 0.6 + audioLevel * 0.35);
-    bobY = -energy * 5.5;
-    shakeX = Math.sin(now / 360) * (1.2 + audioLevel * 1.6);
-    targetStretch = energy * 0.24 - 0.05;
+    bobY = -Math.round(energy * 6) + Math.round(hopY);
+    shakeX = Math.round(Math.sin(timeSec * 3.2) * 2);
   } else if (!isAsleep && isMusicActive) {
-    // Fallback rhythmic squash-and-stretch even when audio loopback is silent/muted
-    const wave = Math.sin(now / 190);
-    bobY = -Math.max(0, wave) * 4.5;
-    shakeX = Math.sin(now / 380) * 1.8;
-    targetStretch = wave * 0.13;
-  } else if (!isAsleep && activityState.activity === "vibecoding") {
-    bobY = Math.sin(now / 380) * 3.0;
-    shakeX = Math.sin(now / 760) * 1.1;
+    bobY = -Math.round(Math.max(0, Math.sin(timeSec * 5.2)) * 4) + Math.round(hopY);
+    shakeX = Math.round(Math.sin(timeSec * 2.6) * 2);
   } else if (!isAsleep && activityState.isTyping) {
-    bobY = Math.sin(now / 140) * 1.4;
-  } else if (idleMood === "glitch") {
-    shakeX = Math.sin(now / 35) * 2.0;
+    bobY = -Math.round(Math.abs(Math.sin(timeSec * 14)) * 2) + Math.round(hopY);
+  } else if (strollDir !== 0) {
+    // Crisp walking trot step
+    bobY = -(Math.floor(now / 140) % 2) * 2 + Math.round(hopY);
   }
 
-  // Smooth springy interpolation for squash & stretch (volume-preserving: Y up -> X slightly narrower)
-  smoothStretch += (targetStretch - smoothStretch) * 0.34;
-  const stretchY = 1 + smoothStretch;
-  const stretchX = 1 - smoothStretch * 0.45;
-
-  // Pick effective mood: break/temp mood > sleep/DND > activity default > random idle mood
+  // Strictly non-overlapping effective mood priority
   let effectiveMood: CompanionMood;
   if (breakPhase !== "working" || moodRevertAt > 0) {
     effectiveMood = mood;
   } else if (isAsleep) {
     effectiveMood = "sleepy";
-  } else if (activityState.isCleaning) {
+  } else if (effectiveCleaning) {
     effectiveMood = "focus";
-  } else if (idleMood !== "neutral") {
-    effectiveMood = idleMood;
   } else if (activityState.activity === "gaming") {
     effectiveMood = "excited";
   } else if (activityState.activity === "vibecoding") {
@@ -700,21 +1002,69 @@ function animate(now: number) {
     effectiveMood = "focus";
   } else if (activityState.activity === "watching") {
     effectiveMood = "happy";
-  } else if (activityState.isMusic || activityState.activity === "music") {
+  } else if (isMusicActive) {
     effectiveMood = "happy";
+  } else if (sceneMood !== null) {
+    effectiveMood = sceneMood;
   } else {
-    effectiveMood = mood;
+    effectiveMood = "neutral";
   }
 
-  // Subtle gaze override for reading or thinking when cursor isn't driving
+  // Blush only when heart or scene explicitly requests blush
+  const targetBlush = effectiveMood === "heart" ? 0.85 : sceneBlush;
+  blushSmooth += (targetBlush - blushSmooth) * (1 - Math.exp(-8 * dt));
+
+  // Dynamic pupil dilation (S / M / L)
+  let pupilSize: "S" | "M" | "L" = "M";
+  if (
+    effectiveMood === "surprised" ||
+    effectiveMood === "angry" ||
+    effectiveMood === "glitch" ||
+    effectiveMood === "suspicious" ||
+    now < shakeUntil
+  ) {
+    pupilSize = "S";
+  } else if (
+    effectiveMood === "happy" ||
+    effectiveMood === "heart" ||
+    effectiveMood === "excited" ||
+    effectiveMood === "wink" ||
+    idleScene === "butterfly_chase"
+  ) {
+    pupilSize = "L";
+  }
+
+  // Clean multi-frame body animation selection
+  let bodyFrame: BodyFrameHint = "base";
+  if (isAsleep || effectiveMood === "sleepy") {
+    bodyFrame = "sleep";
+  } else if (effectiveMood === "angry" || breakPhase === "escalated") {
+    bodyFrame = Math.floor(now / 220) % 2 === 0 ? "angry" : "bounce";
+  } else if (hopY < -3 || dragStarted) {
+    bodyFrame = "bounce";
+  } else if (sceneBodyFrame !== null) {
+    bodyFrame = sceneBodyFrame;
+  } else if (effectiveMood === "heart") {
+    bodyFrame = Math.floor(now / 420) % 2 === 0 ? "happy" : "idle2";
+  } else if (isMusicActive) {
+    bodyFrame = Math.floor(now / 320) % 2 === 0 ? "happy" : "bounce";
+  } else {
+    const rate = effectiveCleaning || activityState.isTyping ? 220 : 680;
+    bodyFrame = Math.floor(now / rate) % 2 === 0 ? "base" : "idle2";
+  }
+
+  // Gaze override
   let renderGazeX = currentGazeX;
   let renderGazeY = currentGazeY;
-  if (!isAsleep && activityState.activity === "reading" && !settings.followCursor) {
+  if (sceneGazeOverride) {
+    renderGazeX = sceneGazeOverride[0];
+    renderGazeY = sceneGazeOverride[1];
+  } else if (!isAsleep && activityState.activity === "reading" && !settings.followCursor) {
     renderGazeX = Math.sin(now / 900) * 0.7;
     renderGazeY = 0.4;
   } else if (effectiveMood === "thinking") {
-    renderGazeX = 0.6;
-    renderGazeY = -0.6;
+    renderGazeX = 0.65;
+    renderGazeY = -0.55;
   }
 
   renderSkinToCanvas(
@@ -722,14 +1072,26 @@ function animate(now: number) {
     previewDroppedSkin ? previewDroppedSkin.skin : activeSkin,
     {
       mood: effectiveMood,
-      blinking,
+      blinking: blinkStage === 2,
+      blinkStage,
       talkPhase,
       gazeX: renderGazeX,
       gazeY: renderGazeY,
       bobY,
       shakeX,
-      stretchX,
-      stretchY,
+      walkX: Math.round(currentWalkX),
+      pupilSize,
+      bodyFrame,
+      idleScene,
+      sceneProgress: sceneP,
+      butterflyPos,
+      strollDir,
+      blushAlpha: blushSmooth,
+      glitchIntensity: effectiveMood === "glitch" ? 0.85 : 0,
+      pettingLevel: 0,
+      vfxTime: timeSec,
+      showShadow: !dragStarted,
+      showPillow: isAsleep,
       activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
       isTyping: !isAsleep && activityState.isTyping,
       isMusic: !isAsleep && activityState.isMusic,
@@ -747,7 +1109,7 @@ function animate(now: number) {
   requestAnimationFrame(animate);
 }
 
-// Custom smooth mouse drag (allows dragging all the way to y < 0 top edge without OS clamping!)
+// Custom smooth mouse drag + shake-to-dizzy detection!
 let pointerDown = false;
 let downScreenX = 0;
 let downScreenY = 0;
@@ -765,6 +1127,12 @@ petWrap.addEventListener("mousedown", async (e) => {
   dragStarted = false;
   downScreenX = e.screenX;
   downScreenY = e.screenY;
+  dragLastShakeX = e.screenX;
+  dragLastShakeY = e.screenY;
+  dragLastDirX = 0;
+  dragLastDirY = 0;
+  dragShakeHits = [];
+  dragDizzyTriggered = false;
   try {
     const pos = await getCurrentWindow().outerPosition();
     startWinX = pos.x;
@@ -785,6 +1153,50 @@ window.addEventListener("mousemove", (e) => {
     dragStarted = true;
     void invoke("set_dragging", { dragging: true }).catch(() => {});
   }
+
+  // Detect vigorous shaking while dragging -> makes companion dizzy!
+  const now = performance.now();
+  const sdx = e.screenX - dragLastShakeX;
+  const sdy = e.screenY - dragLastShakeY;
+  let reversed = false;
+  if (Math.abs(sdx) >= 22) {
+    const dirX = Math.sign(sdx);
+    if (dragLastDirX !== 0 && dirX !== dragLastDirX) {
+      reversed = true;
+    }
+    dragLastDirX = dirX;
+    dragLastShakeX = e.screenX;
+  }
+  if (Math.abs(sdy) >= 22) {
+    const dirY = Math.sign(sdy);
+    if (dragLastDirY !== 0 && dirY !== dragLastDirY) {
+      reversed = true;
+    }
+    dragLastDirY = dirY;
+    dragLastShakeY = e.screenY;
+  }
+  if (reversed) {
+    dragShakeHits.push(now);
+    dragShakeHits = dragShakeHits.filter((ts) => now - ts <= 1400);
+    if (dragShakeHits.length >= 4 && !dragDizzyTriggered) {
+      dragDizzyTriggered = true;
+      idleScene = "none";
+      setTemporaryMood("dizzy", 5400);
+      if (settings.soundEnabled && !settings.dnd) {
+        playPetChirp();
+      }
+      const s = t();
+      sayReaction({
+        key: "drag_dizzy",
+        badge: s.dizzyBadge,
+        text: pickPhrase("dizzy", s.dizzyPhrases),
+        cooldownMs: 3000,
+        autoHideMs: 4200,
+        direct: true,
+      });
+    }
+  }
+
   const dpr = window.devicePixelRatio || 1;
   lastTargetX = Math.round(startWinX + dx * dpr);
   lastTargetY = Math.round(startWinY + dy * dpr);
@@ -802,29 +1214,50 @@ window.addEventListener("mousemove", (e) => {
 
 window.addEventListener("mouseup", () => {
   if (dragStarted) {
+    const movedDist = Math.hypot(lastTargetX - startWinX, lastTargetY - startWinY);
     dragStarted = false;
     pointerDown = false;
     void invoke("set_dragging", { dragging: false }).catch(() => {});
     bubbleEl.classList.toggle("below", lastTargetY < -20);
     void invoke("save_window_position", { x: lastTargetX, y: lastTargetY }).catch(() => {});
+    // If dragged far across the screen without getting dizzy, occasionally comment on relocating!
+    if (!dragDizzyTriggered && movedDist > 180) {
+      const s = t();
+      sayReaction({
+        key: "drag_move",
+        badge: s.dragBadge,
+        text: pickPhrase("drag", s.dragPhrases),
+        cooldownMs: 45_000,
+        autoHideMs: 3000,
+        direct: true,
+        mood: "surprised",
+        moodMs: 1400,
+      });
+    }
     return;
   }
   if (pointerDown) {
-    // Sarcastic / grumpy poke reaction
-    const pokeMood = POKE_MOODS[Math.floor(Math.random() * POKE_MOODS.length)];
-    setTemporaryMood(pokeMood, 2400);
-    shakeUntil = performance.now() + 380;
+    // Crisp sarcastic / grumpy poke reaction with spam escalation
+    const now = performance.now();
+    idleScene = "none";
+    recentPokeTimes.push(now);
+    recentPokeTimes = recentPokeTimes.filter((ts) => now - ts <= 6500);
+    const isSpamPoke = recentPokeTimes.length >= 3;
+    const pokeMood = isSpamPoke ? "angry" : POKE_MOODS[Math.floor(Math.random() * POKE_MOODS.length)];
+    setTemporaryMood(pokeMood, isSpamPoke ? 3200 : 2400);
+    shakeUntil = now + (isSpamPoke ? 520 : 340);
+    triggerBlinkNow(now);
     const [sym, col] = POKE_PARTICLES[Math.floor(Math.random() * POKE_PARTICLES.length)];
     spawnParticle(sym, col);
     if (settings.soundEnabled && !settings.dnd) {
       playPetChirp();
     }
     if (breakPhase === "working") {
-      const phrases = t().pokePhrases;
-      let idx = Math.floor(Math.random() * phrases.length);
-      if (idx === lastPokeIdx) idx = (idx + 1) % phrases.length;
-      lastPokeIdx = idx;
-      showBubble({ kind: "chat", text: phrases[idx], autoHideMs: 2800 });
+      const s = t();
+      const phrase = isSpamPoke
+        ? pickPhrase("pokeSpam", s.pokeSpamPhrases)
+        : pickPhrase("poke", s.pokePhrases);
+      showBubble({ kind: "chat", text: phrase, autoHideMs: 3000 });
     }
   }
   pointerDown = false;
@@ -1016,8 +1449,15 @@ async function init() {
     const dx = x - centerX;
     const dy = y - centerY;
     const normDist = 360;
-    targetGazeX = Math.max(-1, Math.min(1, dx / normDist));
-    targetGazeY = Math.max(-1, Math.min(1, dy / normDist));
+    const nextGazeX = Math.max(-1, Math.min(1, dx / normDist));
+    const nextGazeY = Math.max(-1, Math.min(1, dy / normDist));
+    // Trigger natural blink occasionally when gaze darts sharply across sides
+    if (Math.abs(nextGazeX - prevTargetGazeX) > 0.95 && Math.random() < 0.35) {
+      triggerBlinkNow(performance.now());
+    }
+    prevTargetGazeX = nextGazeX;
+    targetGazeX = nextGazeX;
+    targetGazeY = nextGazeY;
   });
 
   // 1-second idle & break timer tick
@@ -1057,13 +1497,24 @@ async function init() {
 
     if (settings.dnd) return;
 
-    // Count active time at PC & accumulate achievement stats
+    // Count active time at PC, accumulate achievement stats, and check duration-based action chains
     if (idleSec < 60) {
       activeWorkSec += 1;
       achievements.stats.totalActiveSec += 1;
+      const nowMs = performance.now();
+      const s = t();
       const hr = new Date().getHours();
       if (hr >= 0 && hr < 5) {
         achievements.stats.nightWorkSec += 1;
+        if (activeWorkSec > 180) {
+          sayReaction({
+            key: "night_owl",
+            badge: s.nightBadge,
+            text: pickPhrase("nightOwl", s.nightOwlPhrases),
+            cooldownMs: 25 * 60_000,
+            autoHideMs: 4200,
+          });
+        }
       }
       if (activityState.isMusic || activityState.activity === "music") {
         achievements.stats.musicSec += 1;
@@ -1071,6 +1522,76 @@ async function init() {
       if (activityState.activity === "vibecoding") {
         achievements.stats.vibeSec += 1;
       }
+
+      // Track coding / fun streaks for cross-activity transition combos
+      const curAct = activityState.activity;
+      if (curAct === "coding" || curAct === "vibecoding") {
+        lastCodingAt = nowMs;
+        codingStreakSec += 1;
+      } else if (nowMs - lastCodingAt > 120_000) {
+        codingStreakSec = 0;
+      }
+      if (curAct === "watching" || curAct === "gaming") {
+        lastFunAt = nowMs;
+        funStreakSec += 1;
+      } else if (nowMs - lastFunAt > 120_000) {
+        funStreakSec = 0;
+      }
+
+      // Sustained typing burst reaction (16+ seconds of continuous typing)
+      if (activityState.isTyping) {
+        typingStreakSec += 1;
+        if (typingStreakSec >= 16) {
+          typingStreakSec = 0;
+          sayReaction({
+            key: "typing_burst",
+            badge: s.typingBadge,
+            text: pickPhrase("typingBurst", s.typingBurstPhrases),
+            cooldownMs: 5 * 60_000,
+            autoHideMs: 3600,
+          });
+        }
+      } else {
+        typingStreakSec = 0;
+      }
+
+      // Long single-activity marathon combos
+      const normalizedAct = curAct === "vibecoding" ? "coding" : curAct;
+      if (normalizedAct === trackedStreakAct) {
+        currentActStreakSec += 1;
+        if (normalizedAct === "watching" && currentActStreakSec >= 18 * 60) {
+          currentActStreakSec = 0;
+          sayReaction({
+            key: "long_watch",
+            badge: s.watchingBadge,
+            text: pickPhrase("longWatch", s.comboLongWatch),
+            cooldownMs: 20 * 60_000,
+            autoHideMs: 4200,
+          });
+        } else if (normalizedAct === "coding" && currentActStreakSec >= 30 * 60) {
+          currentActStreakSec = 0;
+          sayReaction({
+            key: "long_code",
+            badge: s.codingBadge,
+            text: pickPhrase("longCode", s.comboLongCode),
+            cooldownMs: 25 * 60_000,
+            autoHideMs: 4200,
+          });
+        } else if (normalizedAct === "gaming" && currentActStreakSec >= 20 * 60) {
+          currentActStreakSec = 0;
+          sayReaction({
+            key: "long_game",
+            badge: s.gamingBadge,
+            text: pickPhrase("longGame", s.comboLongGame),
+            cooldownMs: 20 * 60_000,
+            autoHideMs: 4200,
+          });
+        }
+      } else {
+        trackedStreakAct = normalizedAct;
+        currentActStreakSec = 0;
+      }
+
       statsDirtySec += 1;
       checkAndSaveAchievements(statsDirtySec >= 30);
     }
@@ -1089,26 +1610,284 @@ async function init() {
   await listen<ActivityState>("activity-changed", (event) => {
     const prevCleaning = activityState.isCleaning;
     const prevAct = activityState.activity;
+    const prevMusic = activityState.isMusic;
+    const prevApp = activityState.appName;
     activityState = event.payload;
     updateMiniPlayer();
     const s = t();
+    const now = performance.now();
+
     if (activityState.isCleaning && !prevCleaning) {
       achievements.stats.cleanCount += 1;
       checkAndSaveAchievements(true);
     }
-    if (activityState.isCleaning && !prevCleaning && breakPhase === "working" && !settings.dnd) {
-      const phrase = s.cleaningPhrases[Math.floor(Math.random() * s.cleaningPhrases.length)];
-      showBubble({ kind: "chat", badge: s.cleaningBadge, text: phrase, autoHideMs: 3200 });
-    } else if (
-      activityState.activity === "vibecoding" &&
-      prevAct !== "vibecoding" &&
-      breakPhase === "working" &&
-      !settings.dnd &&
-      performance.now() - lastVibeCommentAt > 90000
-    ) {
-      lastVibeCommentAt = performance.now();
-      const phrase = s.vibecodingPhrases[Math.floor(Math.random() * s.vibecodingPhrases.length)];
-      showBubble({ kind: "chat", badge: s.vibecodingBadge, text: phrase, autoHideMs: 3400 });
+
+    const appLower = activityState.appName.toLowerCase();
+    const titleLower = activityState.windowTitle.toLowerCase();
+    const act = activityState.activity;
+
+    // Track rapid Alt-Tab / app switching bursts
+    if (activityState.appName && activityState.appName !== prevApp && activityState.appName !== lastTrackedAppName) {
+      lastTrackedAppName = activityState.appName;
+      recentAppSwitches.push(now);
+      while (recentAppSwitches.length > 0 && now - recentAppSwitches[0] > 25_000) {
+        recentAppSwitches.shift();
+      }
+      if (recentAppSwitches.length >= 6) {
+        recentAppSwitches.length = 0;
+        if (
+          sayReaction({
+            key: "combo_window_spam",
+            badge: s.comboBadge,
+            text: pickPhrase("comboWindowSpam", s.comboWindowSpam),
+            cooldownMs: 4 * 60_000,
+            autoHideMs: 3800,
+            mood: "dizzy",
+            moodMs: 2200,
+          })
+        ) {
+          return;
+        }
+      }
+    }
+
+    if (breakPhase !== "working" || settings.dnd || sleeping) return;
+
+    const recentlyCoded = lastCodingAt > 0 && now - lastCodingAt <= 95_000;
+    const recentlyCodedLong = recentlyCoded && codingStreakSec >= 30;
+    const recentlyHadFun = lastFunAt > 0 && now - lastFunAt <= 95_000 && funStreakSec >= 40;
+
+    // 1. Cleaning / Recycle Bin (special combo if user just deleted files right after coding!)
+    if (activityState.isCleaning && !prevCleaning) {
+      if (recentlyCoded) {
+        sayReaction({
+          key: "combo_code_trash",
+          badge: s.cleaningBadge,
+          text: pickPhrase("comboCodeToTrash", s.comboCodeToTrash),
+          cooldownMs: 90_000,
+          autoHideMs: 3600,
+          direct: true,
+        });
+      } else {
+        sayReaction({
+          key: "cleaning",
+          badge: s.cleaningBadge,
+          text: pickPhrase("cleaning", s.cleaningPhrases),
+          cooldownMs: 30_000,
+          autoHideMs: 3400,
+          direct: true,
+        });
+      }
+      return;
+    }
+
+    // 2. Notification -> immediately jumped to chat!
+    if (act === "chatting" && prevAct !== "chatting" && lastNotifAt > 0 && now - lastNotifAt <= 14_000) {
+      lastNotifAt = 0;
+      if (
+        sayReaction({
+          key: "combo_notif_chat",
+          badge: s.comboBadge,
+          text: pickPhrase("comboNotifToChat", s.comboNotifToChat),
+          cooldownMs: 3 * 60_000,
+          autoHideMs: 3600,
+          mood: "smug",
+          moodMs: 2200,
+        })
+      ) {
+        return;
+      }
+    }
+
+    // 3. Coding -> Docs / GitHub / StackOverflow lookup combo
+    const isDocsTitle =
+      titleLower.includes("stackoverflow") ||
+      titleLower.includes("stack overflow") ||
+      titleLower.includes("github") ||
+      titleLower.includes("mdn ") ||
+      titleLower.includes("docs.") ||
+      titleLower.includes("crates.io") ||
+      titleLower.includes("npmjs");
+    if (recentlyCoded && isDocsTitle && act !== "coding" && act !== "vibecoding") {
+      if (
+        sayReaction({
+          key: "combo_code_docs",
+          badge: s.comboBadge,
+          text: pickPhrase("comboCodeToDocs", s.comboCodeToDocs),
+          cooldownMs: 5 * 60_000,
+          autoHideMs: 3800,
+          mood: "thinking",
+          moodMs: 2400,
+        })
+      ) {
+        return;
+      }
+    }
+
+    // 4. Cross-activity transition combos (Code <-> Watch / Game / Chat)
+    if (act === "watching" && prevAct !== "watching") {
+      if (recentlyCodedLong) {
+        codingStreakSec = 0;
+        sayReaction({
+          key: "combo_code_watch",
+          badge: s.comboBadge,
+          text: pickPhrase("comboCodeToWatch", s.comboCodeToWatch),
+          cooldownMs: 4 * 60_000,
+          autoHideMs: 3800,
+          mood: "smug",
+          moodMs: 2400,
+        });
+      } else {
+        sayReaction({
+          key: "enter_watching",
+          badge: s.watchingBadge,
+          text: pickPhrase("watching", s.watchingPhrases),
+          cooldownMs: 6 * 60_000,
+          autoHideMs: 3400,
+        });
+      }
+      return;
+    }
+
+    if (act === "gaming" && prevAct !== "gaming") {
+      if (recentlyCodedLong) {
+        codingStreakSec = 0;
+        sayReaction({
+          key: "combo_code_game",
+          badge: s.comboBadge,
+          text: pickPhrase("comboCodeToGame", s.comboCodeToGame),
+          cooldownMs: 4 * 60_000,
+          autoHideMs: 3800,
+          mood: "excited",
+          moodMs: 2400,
+        });
+      } else {
+        sayReaction({
+          key: "enter_gaming",
+          badge: s.gamingBadge,
+          text: pickPhrase("gaming", s.gamingPhrases),
+          cooldownMs: 6 * 60_000,
+          autoHideMs: 3400,
+        });
+      }
+      return;
+    }
+
+    if ((act === "coding" || act === "vibecoding") && prevAct !== "coding" && prevAct !== "vibecoding") {
+      if (recentlyHadFun) {
+        funStreakSec = 0;
+        sayReaction({
+          key: "combo_fun_code",
+          badge: s.comboBadge,
+          text: pickPhrase("comboFunToCode", s.comboFunToCode),
+          cooldownMs: 4 * 60_000,
+          autoHideMs: 3800,
+          mood: "happy",
+          moodMs: 2400,
+        });
+      } else if (act === "vibecoding") {
+        sayReaction({
+          key: "enter_vibe",
+          badge: s.vibecodingBadge,
+          text: pickPhrase("vibecoding", s.vibecodingPhrases),
+          cooldownMs: 3 * 60_000,
+          autoHideMs: 3600,
+        });
+      } else {
+        sayReaction({
+          key: "enter_coding",
+          badge: s.codingBadge,
+          text: pickPhrase("coding", s.codingPhrases),
+          cooldownMs: 6 * 60_000,
+          autoHideMs: 3400,
+        });
+      }
+      return;
+    }
+
+    if (act === "chatting" && prevAct !== "chatting") {
+      if (recentlyCodedLong) {
+        sayReaction({
+          key: "combo_code_chat",
+          badge: s.comboBadge,
+          text: pickPhrase("comboCodeToChat", s.comboCodeToChat),
+          cooldownMs: 5 * 60_000,
+          autoHideMs: 3600,
+        });
+      } else {
+        sayReaction({
+          key: "enter_chatting",
+          badge: s.chattingBadge,
+          text: pickPhrase("chatting", s.chattingPhrases),
+          cooldownMs: 7 * 60_000,
+          autoHideMs: 3200,
+        });
+      }
+      return;
+    }
+
+    // 5. Music started / track changed combos (Code + Music, Game + Music, or fresh track!)
+    const trackTitle = activityState.mediaTitle.trim();
+    const musicJustStarted = activityState.isMusic && !prevMusic;
+    const trackChanged =
+      activityState.isMusic &&
+      trackTitle.length >= 2 &&
+      trackTitle !== lastTrackedMediaTitle;
+    if (trackTitle) lastTrackedMediaTitle = trackTitle;
+
+    if (musicJustStarted || trackChanged) {
+      if (act === "coding" || act === "vibecoding") {
+        sayReaction({
+          key: "combo_code_music",
+          badge: s.musicBadge,
+          text: pickPhrase("comboCodeWithMusic", s.comboCodeWithMusic),
+          cooldownMs: 6 * 60_000,
+          autoHideMs: 3600,
+        });
+      } else if (act === "gaming") {
+        sayReaction({
+          key: "combo_game_music",
+          badge: s.musicBadge,
+          text: pickPhrase("comboGameWithMusic", s.comboGameWithMusic),
+          cooldownMs: 6 * 60_000,
+          autoHideMs: 3400,
+        });
+      } else {
+        const text =
+          trackTitle.length >= 2 && trackTitle.length <= 36 && Math.random() < 0.55
+            ? s.musicTrackPhrase(trackTitle)
+            : pickPhrase("music", s.musicPhrases);
+        sayReaction({
+          key: "enter_music",
+          badge: s.musicBadge,
+          text,
+          cooldownMs: 5 * 60_000,
+          autoHideMs: 3400,
+        });
+      }
+      return;
+    }
+
+    // 6. Creative apps (Figma, Photoshop, Blender, Premiere, Aseprite, etc.)
+    const isCreative =
+      appLower.includes("figma") ||
+      appLower.includes("photoshop") ||
+      appLower.includes("blender") ||
+      appLower.includes("premiere") ||
+      appLower.includes("afterfx") ||
+      appLower.includes("illustrator") ||
+      appLower.includes("aseprite") ||
+      appLower.includes("krita") ||
+      appLower.includes("resolve") ||
+      titleLower.includes("figma");
+    if (isCreative && activityState.appName !== prevApp) {
+      sayReaction({
+        key: "creative_app",
+        badge: s.creativeBadge,
+        text: pickPhrase("creative", s.creativePhrases),
+        cooldownMs: 7 * 60_000,
+        autoHideMs: 3400,
+      });
     }
   });
 
@@ -1133,6 +1912,13 @@ async function init() {
       setTemporaryMood("surprised", 1700);
       jumpUntil = performance.now() + 360;
       spawnParticle("!", "#facc15");
+      const s = t();
+      sayReaction({
+        key: "audio_spike",
+        text: pickPhrase("audioSpike", s.audioSpikePhrases),
+        cooldownMs: 90_000,
+        autoHideMs: 2400,
+      });
     }
   });
 
@@ -1288,6 +2074,31 @@ async function init() {
     resetBreakTimer(false);
     showBubble({ kind: "chat", text: t().timerResetBubble, autoHideMs: 2200 });
   });
+
+  // Friendly time-of-day greeting 2.4s after startup
+  window.setTimeout(() => {
+    if (settings.dnd || sleeping || breakPhase !== "working" || bubbleKind !== "none") return;
+    const s = t();
+    const hr = new Date().getHours();
+    const pool =
+      hr >= 5 && hr < 12
+        ? s.greetingMorning
+        : hr >= 12 && hr < 18
+          ? s.greetingDay
+          : hr >= 18 && hr < 23
+            ? s.greetingEvening
+            : s.greetingNight;
+    sayReaction({
+      key: "startup_greeting",
+      badge: s.helloBadge,
+      text: pickPhrase("greeting", pool),
+      cooldownMs: 3600_000,
+      autoHideMs: 3600,
+      direct: true,
+      mood: "happy",
+      moodMs: 2200,
+    });
+  }, 2400);
 
   // Silent auto-update check 7s after startup, then every 6 hours
   window.setTimeout(() => void runAutoUpdateCheck(), 7000);
