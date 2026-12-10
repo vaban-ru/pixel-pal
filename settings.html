@@ -3,12 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Pixel Pal — Панель управления</title>
+    <title>Pixel Pal — Control Panel</title>
     <link rel="stylesheet" href="/src/settings.css" />
   </head>
   <body>
     <div class="layout">
-      <aside class="sidebar" aria-label="Основная навигация">
+      <aside class="sidebar" aria-label="Main navigation">
         <div class="sidebar__brand">
           <div class="sidebar__logo" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -19,7 +19,7 @@
           </div>
           <div class="sidebar__brand-text">
             <div class="sidebar__name">Pixel Pal</div>
-            <div class="sidebar__env">Панель управления</div>
+            <div class="sidebar__env" data-i18n="brandSub">Панель управления</div>
           </div>
         </div>
 
@@ -32,7 +32,7 @@
               <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
               <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
             </svg>
-            <span class="sidebar__item-text">Скины и промпт</span>
+            <span class="sidebar__item-text" data-i18n="navSkins">Скины и промпт</span>
           </button>
 
           <button class="nav-item sidebar__item" data-tab="breaks" type="button">
@@ -40,7 +40,7 @@
               <circle cx="12" cy="12" r="10" />
               <polyline points="12 6 12 12 16 14" />
             </svg>
-            <span class="sidebar__item-text">Перерывы</span>
+            <span class="sidebar__item-text" data-i18n="navBreaks">Перерывы</span>
           </button>
 
           <button class="nav-item sidebar__item" data-tab="notifications" type="button">
@@ -48,7 +48,7 @@
               <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
               <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
             </svg>
-            <span class="sidebar__item-text">Уведомления</span>
+            <span class="sidebar__item-text" data-i18n="navNotifications">Уведомления</span>
           </button>
 
           <button class="nav-item sidebar__item" data-tab="system" type="button">
@@ -57,12 +57,21 @@
               <line x1="8" x2="16" y1="21" y2="21" />
               <line x1="12" x2="12" y1="17" y2="21" />
             </svg>
-            <span class="sidebar__item-text">Экран и система</span>
+            <span class="sidebar__item-text" data-i18n="navSystem">Экран и система</span>
           </button>
         </nav>
 
         <div class="sidebar__footer">
-          <button id="btn-theme-toggle" class="sidebar__theme" type="button" title="Переключить тему">
+          <button id="btn-lang-toggle" class="sidebar__theme" type="button" title="Switch language">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10" />
+              <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+              <path d="M2 12h20" />
+            </svg>
+            <span id="lang-label" data-i18n="langButton">Язык: Русский</span>
+          </button>
+
+          <button id="btn-theme-toggle" class="sidebar__theme" type="button" title="Switch theme">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="4" />
               <path d="M12 2v2" />
@@ -78,7 +87,7 @@
           </button>
 
           <label class="switch-row switch-row--compact">
-            <span class="switch-row__label">Не беспокоить</span>
+            <span class="switch-row__label" data-i18n="dndLabel">Не беспокоить</span>
             <span class="switch">
               <input type="checkbox" id="sidebar-dnd" class="switch__input" />
               <span class="switch__track" aria-hidden="true"></span>
@@ -91,8 +100,8 @@
         <!-- TAB: SKINS -->
         <section id="tab-skins" class="tab-panel active">
           <header class="page-header">
-            <h1 class="page-header__title">Скины</h1>
-            <p class="page-header__subtitle">
+            <h1 class="page-header__title" data-i18n="skinsTitle">Скины</h1>
+            <p class="page-header__subtitle" data-i18n="skinsSubtitle">
               Выбери персонажа или создай нового через любую нейросеть по готовому промпту.
             </p>
           </header>
@@ -102,17 +111,17 @@
           <section class="base-card studio-card">
             <header class="base-card__header">
               <div class="base-card__heading">
-                <h3 class="base-card__title">Создать или загрузить скин</h3>
-                <p class="base-card__subtitle">
+                <h3 class="base-card__title" data-i18n="studioTitle">Создать или загрузить скин</h3>
+                <p class="base-card__subtitle" data-i18n="studioSubtitle">
                   Скопируй промпт → отправь в нейросеть с описанием или картинкой → вставь JSON ниже.
                 </p>
               </div>
               <div class="base-card__actions">
-                <button id="btn-copy-prompt" class="base-button base-button--primary" type="button">
+                <button id="btn-copy-prompt" class="base-button base-button--primary" type="button" data-i18n="btnCopyPrompt">
                   Скопировать промпт
                 </button>
                 <label class="base-button base-button--secondary file-btn">
-                  Загрузить .json
+                  <span data-i18n="btnUploadJson">Загрузить .json</span>
                   <input type="file" id="skin-file-input" accept=".json,application/json" hidden />
                 </label>
               </div>
@@ -124,6 +133,7 @@
                   <textarea
                     id="skin-json-input"
                     class="base-textarea"
+                    data-i18n-placeholder="skinJsonPlaceholder"
                     placeholder='Вставь сюда JSON скина (поддерживаются companion-skin/1 и chip-skin/1)...'
                     spellcheck="false"
                   ></textarea>
@@ -133,14 +143,14 @@
                 <div class="studio-preview">
                   <canvas id="preview-canvas" width="200" height="184"></canvas>
                   <div class="preview-moods">
-                    <button class="mood-btn active" data-mood="neutral" title="Обычный" type="button">😐</button>
-                    <button class="mood-btn" data-mood="happy" title="Радость" type="button">😊</button>
-                    <button class="mood-btn" data-mood="excited" title="Восторг" type="button">🤩</button>
-                    <button class="mood-btn" data-mood="surprised" title="Удивление" type="button">😮</button>
-                    <button class="mood-btn" data-mood="angry" title="Злость" type="button">😠</button>
-                    <button class="mood-btn" data-mood="sleepy" title="Сон" type="button">😴</button>
+                    <button class="mood-btn active" data-mood="neutral" title="Neutral" type="button">😐</button>
+                    <button class="mood-btn" data-mood="happy" title="Happy" type="button">😊</button>
+                    <button class="mood-btn" data-mood="excited" title="Excited" type="button">🤩</button>
+                    <button class="mood-btn" data-mood="surprised" title="Surprised" type="button">😮</button>
+                    <button class="mood-btn" data-mood="angry" title="Angry" type="button">😠</button>
+                    <button class="mood-btn" data-mood="sleepy" title="Sleepy" type="button">😴</button>
                   </div>
-                  <button id="btn-save-skin" class="base-button base-button--primary full" type="button" disabled>
+                  <button id="btn-save-skin" class="base-button base-button--primary full" type="button" disabled data-i18n="btnSaveSkin">
                     Сохранить и применить
                   </button>
                 </div>
@@ -152,8 +162,8 @@
         <!-- TAB: BREAKS -->
         <section id="tab-breaks" class="tab-panel">
           <header class="page-header">
-            <h1 class="page-header__title">Напоминания о перерывах</h1>
-            <p class="page-header__subtitle">
+            <h1 class="page-header__title" data-i18n="breaksTitle">Напоминания о перерывах</h1>
+            <p class="page-header__subtitle" data-i18n="breaksSubtitle">
               Таймер учитывает реальную активность за ПК. Если ты отошёл от клавиатуры и мыши, он сбросится сам.
             </p>
           </header>
@@ -161,12 +171,12 @@
           <section class="base-card">
             <header class="base-card__header">
               <div class="base-card__heading">
-                <h3 class="base-card__title">Параметры таймера</h3>
+                <h3 class="base-card__title" data-i18n="breaksCardTitle">Параметры таймера</h3>
               </div>
             </header>
             <div class="base-card__body">
               <div class="field">
-                <label class="field__label" for="break-interval">Напоминать встать через (минут)</label>
+                <label class="field__label" for="break-interval" data-i18n="breakIntervalLabel">Напоминать встать через (минут)</label>
                 <div class="range-wrap">
                   <input type="range" id="break-interval" min="5" max="120" step="5" />
                   <span id="break-interval-val" class="range-val">45 мин</span>
@@ -174,7 +184,7 @@
               </div>
 
               <div class="field">
-                <label class="field__label" for="idle-reset">Считать, что я отошёл, при простое (минут)</label>
+                <label class="field__label" for="idle-reset" data-i18n="idleResetLabel">Считать, что я отошёл, при простое (минут)</label>
                 <div class="range-wrap">
                   <input type="range" id="idle-reset" min="1" max="15" step="1" />
                   <span id="idle-reset-val" class="range-val">4 мин</span>
@@ -182,7 +192,7 @@
               </div>
 
               <div class="field">
-                <label class="field__label" for="escalate-after">Переходить в настойчивый режим при игноре (минут)</label>
+                <label class="field__label" for="escalate-after" data-i18n="escalateAfterLabel">Переходить в настойчивый режим при игноре (минут)</label>
                 <div class="range-wrap">
                   <input type="range" id="escalate-after" min="1" max="20" step="1" />
                   <span id="escalate-after-val" class="range-val">5 мин</span>
@@ -191,8 +201,8 @@
 
               <label class="switch-row">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Звуковые сигналы</span>
-                  <span class="switch-row__desc">Сигнал при напоминании, уведомлениях и клике</span>
+                  <span class="switch-row__title" data-i18n="soundTitle">Звуковые сигналы</span>
+                  <span class="switch-row__desc" data-i18n="soundDesc">Сигнал при напоминании, уведомлениях и клике</span>
                 </span>
                 <span class="switch">
                   <input type="checkbox" id="sound-enabled" class="switch__input" />
@@ -205,18 +215,18 @@
           <section class="base-card">
             <header class="base-card__header">
               <div class="base-card__heading">
-                <h3 class="base-card__title">Проверка</h3>
+                <h3 class="base-card__title" data-i18n="testCardTitle">Проверка</h3>
               </div>
             </header>
             <div class="base-card__body">
               <div class="btn-row">
-                <button id="btn-test-break" class="base-button base-button--secondary" type="button">
+                <button id="btn-test-break" class="base-button base-button--secondary" type="button" data-i18n="btnTestBreak">
                   Мягкое напоминание
                 </button>
-                <button id="btn-test-escalate" class="base-button base-button--danger-soft" type="button">
+                <button id="btn-test-escalate" class="base-button base-button--danger-soft" type="button" data-i18n="btnTestEscalate">
                   Настойчивый режим
                 </button>
-                <button id="btn-reset-timer" class="base-button base-button--secondary" type="button">
+                <button id="btn-reset-timer" class="base-button base-button--secondary" type="button" data-i18n="btnResetTimer">
                   Сбросить таймер
                 </button>
               </div>
@@ -227,8 +237,8 @@
         <!-- TAB: NOTIFICATIONS -->
         <section id="tab-notifications" class="tab-panel">
           <header class="page-header">
-            <h1 class="page-header__title">Уведомления Windows</h1>
-            <p class="page-header__subtitle">
+            <h1 class="page-header__title" data-i18n="notifTitle">Уведомления Windows</h1>
+            <p class="page-header__subtitle" data-i18n="notifSubtitle">
               Компаньон отслеживает системные уведомления (Telegram, почта, браузер, система) и кратко показывает их в облачке.
             </p>
           </header>
@@ -236,14 +246,14 @@
           <section class="base-card">
             <header class="base-card__header">
               <div class="base-card__heading">
-                <h3 class="base-card__title">Обработка уведомлений</h3>
+                <h3 class="base-card__title" data-i18n="notifCardTitle">Обработка уведомлений</h3>
               </div>
             </header>
             <div class="base-card__body">
               <label class="switch-row switch-row--first">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Реагировать на уведомления Windows</span>
-                  <span class="switch-row__desc">Эмоция + облачко с названием приложения и текстом</span>
+                  <span class="switch-row__title" data-i18n="notifEnabledTitle">Реагировать на уведомления Windows</span>
+                  <span class="switch-row__desc" data-i18n="notifEnabledDesc">Эмоция + облачко с названием приложения и текстом</span>
                 </span>
                 <span class="switch">
                   <input type="checkbox" id="notif-enabled" class="switch__input" />
@@ -252,7 +262,7 @@
               </label>
 
               <div class="field">
-                <label class="field__label" for="notif-duration">Сколько секунд показывать облачко</label>
+                <label class="field__label" for="notif-duration" data-i18n="notifDurationLabel">Сколько секунд показывать облачко</label>
                 <div class="range-wrap">
                   <input type="range" id="notif-duration" min="2" max="15" step="1" />
                   <span id="notif-duration-val" class="range-val">5 сек</span>
@@ -260,7 +270,7 @@
               </div>
 
               <div class="field">
-                <label class="field__label" for="notif-group">Окно анти-спам группировки (секунд)</label>
+                <label class="field__label" for="notif-group" data-i18n="notifGroupLabel">Окно анти-спам группировки (секунд)</label>
                 <div class="range-wrap">
                   <input type="range" id="notif-group" min="1" max="15" step="1" />
                   <span id="notif-group-val" class="range-val">4 сек</span>
@@ -268,17 +278,18 @@
               </div>
 
               <div class="field">
-                <label class="field__label" for="ignored-apps">Игнорируемые приложения (через запятую)</label>
+                <label class="field__label" for="ignored-apps" data-i18n="ignoredAppsLabel">Игнорируемые приложения (через запятую)</label>
                 <input
                   type="text"
                   id="ignored-apps"
                   class="base-input"
+                  data-i18n-placeholder="ignoredAppsPlaceholder"
                   placeholder="Например: Discord, Steam, Outlook"
                 />
               </div>
 
               <div class="btn-row" style="margin-top: 16px">
-                <button id="btn-test-notif" class="base-button base-button--secondary" type="button">
+                <button id="btn-test-notif" class="base-button base-button--secondary" type="button" data-i18n="btnTestNotif">
                   Проверить уведомление
                 </button>
               </div>
@@ -289,21 +300,21 @@
         <!-- TAB: SYSTEM -->
         <section id="tab-system" class="tab-panel">
           <header class="page-header">
-            <h1 class="page-header__title">Экран и система</h1>
-            <p class="page-header__subtitle">
-              Компаньона можно перетаскивать мышкой в любое место и менять размер через <b>Ctrl + колесо мыши</b>.
+            <h1 class="page-header__title" data-i18n="systemTitle">Экран и система</h1>
+            <p class="page-header__subtitle" data-i18n="systemSubtitle">
+              Компаньона можно перетаскивать мышкой в любое место и менять размер через Ctrl + колесо мыши.
             </p>
           </header>
 
           <section class="base-card">
             <header class="base-card__header">
               <div class="base-card__heading">
-                <h3 class="base-card__title">Отображение и поведение</h3>
+                <h3 class="base-card__title" data-i18n="systemCardTitle">Отображение и поведение</h3>
               </div>
             </header>
             <div class="base-card__body">
               <div class="field">
-                <label class="field__label" for="scale-range">Размер компаньона</label>
+                <label class="field__label" for="scale-range" data-i18n="scaleLabel">Размер компаньона</label>
                 <div class="range-wrap">
                   <input type="range" id="scale-range" min="0.5" max="2.5" step="0.1" />
                   <span id="scale-val" class="range-val">100%</span>
@@ -311,7 +322,7 @@
               </div>
 
               <div class="field">
-                <label class="field__label" for="opacity-range">Непрозрачность</label>
+                <label class="field__label" for="opacity-range" data-i18n="opacityLabel">Непрозрачность</label>
                 <div class="range-wrap">
                   <input type="range" id="opacity-range" min="0.3" max="1.0" step="0.05" />
                   <span id="opacity-val" class="range-val">100%</span>
@@ -320,8 +331,8 @@
 
               <label class="switch-row">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Следить зрачками за курсором</span>
-                  <span class="switch-row__desc">Глаза плавно поворачиваются в сторону мыши по всему экрану</span>
+                  <span class="switch-row__title" data-i18n="followCursorTitle">Следить зрачками за курсором</span>
+                  <span class="switch-row__desc" data-i18n="followCursorDesc">Глаза плавно поворачиваются в сторону мыши по всему экрану</span>
                 </span>
                 <span class="switch">
                   <input type="checkbox" id="follow-cursor" class="switch__input" />
@@ -331,8 +342,8 @@
 
               <label class="switch-row">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Автоскрытие в полноэкранных играх и видео</span>
-                  <span class="switch-row__desc">Прячется, пока открыто полноэкранное приложение</span>
+                  <span class="switch-row__title" data-i18n="hideFsTitle">Автоскрытие в полноэкранных играх и видео</span>
+                  <span class="switch-row__desc" data-i18n="hideFsDesc">Прячется, пока открыто полноэкранное приложение</span>
                 </span>
                 <span class="switch">
                   <input type="checkbox" id="hide-fullscreen" class="switch__input" />
@@ -342,8 +353,8 @@
 
               <label class="switch-row">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Запускать вместе с Windows</span>
-                  <span class="switch-row__desc">Добавляет Pixel Pal в автозагрузку текущего пользователя</span>
+                  <span class="switch-row__title" data-i18n="autostartTitle">Запускать вместе с Windows</span>
+                  <span class="switch-row__desc" data-i18n="autostartDesc">Добавляет Pixel Pal в автозагрузку текущего пользователя</span>
                 </span>
                 <span class="switch">
                   <input type="checkbox" id="autostart" class="switch__input" />
@@ -352,8 +363,27 @@
               </label>
 
               <div class="btn-row" style="margin-top: 16px">
-                <button id="btn-reset-pos" class="base-button base-button--secondary" type="button">
+                <button id="btn-reset-pos" class="base-button base-button--secondary" type="button" data-i18n="btnResetPos">
                   Вернуть в центр экрана
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="base-card">
+            <header class="base-card__header">
+              <div class="base-card__heading">
+                <h3 class="base-card__title" data-i18n="updatesCardTitle">Обновления</h3>
+                <p id="update-status" class="base-card__subtitle">v1.1.0</p>
+              </div>
+            </header>
+            <div class="base-card__body">
+              <div class="btn-row">
+                <button id="btn-check-updates" class="base-button base-button--secondary" type="button" data-i18n="btnCheckUpdates">
+                  Проверить обновления
+                </button>
+                <button id="btn-install-update" class="base-button base-button--primary" type="button" style="display: none" data-i18n="btnInstallUpdate">
+                  Скачать и установить
                 </button>
               </div>
             </div>

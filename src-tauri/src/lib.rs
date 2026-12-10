@@ -1,6 +1,7 @@
 mod activity;
 mod notifications;
 mod storage;
+mod updater;
 mod win_monitor;
 
 use serde::Serialize;
@@ -174,6 +175,21 @@ fn trigger_test_notification(app: AppHandle) {
 #[tauri::command]
 fn reset_break_timer(app: AppHandle) {
     let _ = app.emit("break-reset", ());
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn check_for_updates() -> Result<updater::UpdateInfo, String> {
+    updater::check_for_updates()
+}
+
+#[tauri::command]
+fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    updater::install_update(app, download_url)
 }
 
 fn spawn_system_monitor(
@@ -407,6 +423,9 @@ pub fn run() {
             trigger_test_break,
             trigger_test_notification,
             reset_break_timer,
+            get_app_version,
+            check_for_updates,
+            install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

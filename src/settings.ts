@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { renderSkinToCanvas, SKIN_PROMPT, validateSkinJson } from "./skinEngine";
 import { loadAllSkins } from "./skins";
-import type { AppSettings, CompanionMood, SkinJson, SkinRecord } from "./types";
+import { getStrings, SKIN_PROMPT_EN } from "./i18n";
+import type { AppLanguage, AppSettings, CompanionMood, SkinJson, SkinRecord } from "./types";
 
 let settings: AppSettings;
 let skins: SkinRecord[] = [];
@@ -19,10 +20,45 @@ function showToast(msg: string) {
   toastTimer = window.setTimeout(() => toastEl.classList.add("hidden"), 2500);
 }
 
+function getLang(): AppLanguage {
+  return settings?.language === "en" ? "en" : "ru";
+}
+
+function t() {
+  return getStrings(getLang());
+}
+
+function updateThemeLabel() {
+  if (!themeLabelEl) return;
+  const s = t();
+  themeLabelEl.textContent =
+    themeMode === "light" ? s.themeLight : themeMode === "dark" ? s.themeDark : s.themeSystem;
+}
+
+function applyUiLanguage() {
+  const s = t() as Record<string, unknown>;
+  document.documentElement.lang = getLang();
+  document.title = `Pixel Pal — ${String(s.brandSub)}`;
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n;
+    if (key && typeof s[key] === "string") {
+      el.textContent = s[key] as string;
+    }
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-i18n-placeholder]").forEach((el) => {
+    const key = el.dataset.i18nPlaceholder;
+    if (key && typeof s[key] === "string") {
+      el.placeholder = s[key] as string;
+    }
+  });
+  updateThemeLabel();
+}
+
 // Theme switcher (matches Vaban VPN Panel: system -> dark -> light)
 type ThemeMode = "system" | "dark" | "light";
 const THEME_KEY = "dc-theme-mode";
 const btnThemeToggle = document.getElementById("btn-theme-toggle") as HTMLButtonElement | null;
+const btnLangToggle = document.getElementById("btn-lang-toggle") as HTMLButtonElement | null;
 const themeLabelEl = document.getElementById("theme-label") as HTMLSpanElement | null;
 
 function applyTheme(mode: ThemeMode) {
@@ -33,14 +69,7 @@ function applyTheme(mode: ThemeMode) {
     root.setAttribute("data-theme", mode);
   }
   localStorage.setItem(THEME_KEY, mode);
-  if (themeLabelEl) {
-    themeLabelEl.textContent =
-      mode === "light"
-        ? "Тема: светлая"
-        : mode === "dark"
-          ? "Тема: тёмная"
-          : "Тема: как в системе";
-  }
+  updateThemeLabel();
 }
 
 let themeMode: ThemeMode = (localStorage.getItem(THEME_KEY) as ThemeMode) || "system";
@@ -52,6 +81,11 @@ applyTheme(themeMode);
 btnThemeToggle?.addEventListener("click", () => {
   themeMode = themeMode === "system" ? "dark" : themeMode === "dark" ? "light" : "system";
   applyTheme(themeMode);
+});
+
+btnLangToggle?.addEventListener("click", () => {
+  const nextLang: AppLanguage = getLang() === "ru" ? "en" : "ru";
+  void commitSettings({ language: nextLang });
 });
 
 // Tabs
@@ -104,27 +138,30 @@ async function commitSettings(patch: Partial<AppSettings>) {
   syncFormFromSettings();
   try {
     settings = await invoke<AppSettings>("update_settings", { newSettings: settings });
+    syncFormFromSettings();
   } catch (err) {
-    showToast(`Ошибка сохранения: ${String(err)}`);
+    showToast(`${t().toastSaveError}: ${String(err)}`);
   }
 }
 
 function syncFormFromSettings() {
+  applyUiLanguage();
+  const s = t();
   sidebarDnd.checked = settings.dnd;
 
   breakInterval.value = String(settings.breakIntervalMin);
-  breakIntervalVal.textContent = `${settings.breakIntervalMin} мин`;
+  breakIntervalVal.textContent = `${settings.breakIntervalMin} ${s.unitMin}`;
   idleReset.value = String(settings.idleResetMin);
-  idleResetVal.textContent = `${settings.idleResetMin} мин`;
+  idleResetVal.textContent = `${settings.idleResetMin} ${s.unitMin}`;
   escalateAfter.value = String(settings.escalateAfterMin);
-  escalateAfterVal.textContent = `${settings.escalateAfterMin} мин`;
+  escalateAfterVal.textContent = `${settings.escalateAfterMin} ${s.unitMin}`;
   soundEnabled.checked = settings.soundEnabled;
 
   notifEnabled.checked = settings.notificationsEnabled;
   notifDuration.value = String(settings.notificationDurationSec);
-  notifDurationVal.textContent = `${settings.notificationDurationSec} сек`;
+  notifDurationVal.textContent = `${settings.notificationDurationSec} ${s.unitSec}`;
   notifGroup.value = String(settings.notificationGroupSec);
-  notifGroupVal.textContent = `${settings.notificationGroupSec} сек`;
+  notifGroupVal.textContent = `${settings.notificationGroupSec} ${s.unitSec}`;
   ignoredApps.value = settings.ignoredApps.join(", ");
 
   scaleRange.value = String(settings.scale);
@@ -135,9 +172,7 @@ function syncFormFromSettings() {
   hideFullscreen.checked = settings.hideInFullscreen;
   autostart.checked = settings.autostart;
 
-  document.querySelectorAll<HTMLDivElement>(".skin-card").forEach((el) => {
-    el.classList.toggle("active", el.dataset.skinId === settings.activeSkinId);
-  });
+  renderSkinGrid();
 }
 
 function renderSkinGrid() {
@@ -168,12 +203,12 @@ function renderSkinGrid() {
     );
 
     const nameEl = document.createElement("div");
-    nameEl.className = "skin-name";
+    nameEl.className = "skin-card-name";
     nameEl.textContent = rec.name;
 
     const tagEl = document.createElement("div");
-    tagEl.className = "skin-tag";
-    tagEl.textContent = rec.builtin ? "Встроенный" : "Свой скин";
+    tagEl.className = "skin-card-meta";
+    tagEl.textContent = rec.builtin ? t().skinMetaBuiltin : t().skinMetaCustom;
 
     card.appendChild(c);
     card.appendChild(nameEl);
@@ -181,8 +216,8 @@ function renderSkinGrid() {
 
     if (!rec.builtin) {
       const delBtn = document.createElement("button");
-      delBtn.className = "skin-del";
-      delBtn.title = "Удалить скин";
+      delBtn.className = "skin-card-del";
+      delBtn.title = t().skinDeleteTitle;
       delBtn.textContent = "×";
       delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
@@ -192,7 +227,7 @@ function renderSkinGrid() {
         }
         skins = await loadAllSkins();
         renderSkinGrid();
-        showToast(`Скин «${rec.name}» удалён`);
+        showToast(t().toastSkinDeleted);
       });
       card.appendChild(delBtn);
     }
@@ -220,13 +255,12 @@ function evaluateDraftJson() {
   if (res.valid && res.skin) {
     draftSkin = res.skin;
     btnSaveSkin.disabled = false;
-    const warnText = res.warnings.length ? ` (предупреждений: ${res.warnings.length})` : "";
     skinValidationEl.className = "validation-box ok";
-    skinValidationEl.textContent = `✓ Скин «${res.skin.name}» валиден и готов к установке!${warnText}`;
+    skinValidationEl.textContent = `✓ ${res.skin.name}: ${t().validationOk}`;
   } else {
     draftSkin = null;
     btnSaveSkin.disabled = true;
-    skinValidationEl.className = "validation-box error";
+    skinValidationEl.className = "validation-box err";
     skinValidationEl.innerHTML = res.errors.map((e) => `• ${e}`).join("<br>");
   }
 }
@@ -258,18 +292,18 @@ function animatePreview(now: number) {
 
 // Event listeners
 btnCopyPrompt.addEventListener("click", async () => {
+  const promptText = getLang() === "en" ? SKIN_PROMPT_EN : SKIN_PROMPT;
   try {
-    await navigator.clipboard.writeText(SKIN_PROMPT);
-    showToast("Промпт скопирован! Вставь его в любую нейросеть.");
+    await navigator.clipboard.writeText(promptText);
+    showToast(t().toastPromptCopied);
   } catch {
-    // Fallback
     const ta = document.createElement("textarea");
-    ta.value = SKIN_PROMPT;
+    ta.value = promptText;
     document.body.appendChild(ta);
     ta.select();
     document.execCommand("copy");
     ta.remove();
-    showToast("Промпт скопирован!");
+    showToast(t().toastPromptCopied);
   }
 });
 
@@ -304,29 +338,29 @@ btnSaveSkin.addEventListener("click", async () => {
     renderSkinGrid();
     skinJsonInput.value = "";
     evaluateDraftJson();
-    showToast(`Скин «${draftSkin.name}» сохранён и применён!`);
+    showToast(t().toastSkinSaved);
   } catch (err) {
-    showToast(`Ошибка сохранения скина: ${String(err)}`);
+    showToast(`${t().toastSaveError}: ${String(err)}`);
   }
 });
 
 sidebarDnd.addEventListener("change", () => void commitSettings({ dnd: sidebarDnd.checked }));
 breakInterval.addEventListener("input", () => {
-  breakIntervalVal.textContent = `${breakInterval.value} мин`;
+  breakIntervalVal.textContent = `${breakInterval.value} ${t().unitMin}`;
 });
 breakInterval.addEventListener("change", () =>
   void commitSettings({ breakIntervalMin: Number(breakInterval.value) })
 );
 
 idleReset.addEventListener("input", () => {
-  idleResetVal.textContent = `${idleReset.value} мин`;
+  idleResetVal.textContent = `${idleReset.value} ${t().unitMin}`;
 });
 idleReset.addEventListener("change", () =>
   void commitSettings({ idleResetMin: Number(idleReset.value) })
 );
 
 escalateAfter.addEventListener("input", () => {
-  escalateAfterVal.textContent = `${escalateAfter.value} мин`;
+  escalateAfterVal.textContent = `${escalateAfter.value} ${t().unitMin}`;
 });
 escalateAfter.addEventListener("change", () =>
   void commitSettings({ escalateAfterMin: Number(escalateAfter.value) })
@@ -340,13 +374,13 @@ notifEnabled.addEventListener("change", () =>
   void commitSettings({ notificationsEnabled: notifEnabled.checked })
 );
 notifDuration.addEventListener("input", () => {
-  notifDurationVal.textContent = `${notifDuration.value} сек`;
+  notifDurationVal.textContent = `${notifDuration.value} ${t().unitSec}`;
 });
 notifDuration.addEventListener("change", () =>
   void commitSettings({ notificationDurationSec: Number(notifDuration.value) })
 );
 notifGroup.addEventListener("input", () => {
-  notifGroupVal.textContent = `${notifGroup.value} сек`;
+  notifGroupVal.textContent = `${notifGroup.value} ${t().unitSec}`;
 });
 notifGroup.addEventListener("change", () =>
   void commitSettings({ notificationGroupSec: Number(notifGroup.value) })
@@ -391,14 +425,81 @@ document.getElementById("btn-test-escalate")?.addEventListener("click", () => {
 });
 document.getElementById("btn-reset-timer")?.addEventListener("click", () => {
   void invoke("reset_break_timer");
-  showToast("Таймер перерыва сброшен");
+  showToast(t().toastTimerReset);
 });
 document.getElementById("btn-test-notif")?.addEventListener("click", () => {
   void invoke("trigger_test_notification");
 });
 document.getElementById("btn-reset-pos")?.addEventListener("click", () => {
   void invoke("reset_window_position");
-  showToast("Компаньон возвращён в центр экрана");
+  showToast(t().toastPosReset);
+});
+
+// One-click GitHub Releases self-updater
+interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  downloadUrl: string | null;
+  releaseUrl: string;
+  notes: string;
+}
+
+const updateStatusEl = document.getElementById("update-status") as HTMLParagraphElement | null;
+const btnCheckUpdates = document.getElementById("btn-check-updates") as HTMLButtonElement | null;
+const btnInstallUpdate = document.getElementById("btn-install-update") as HTMLButtonElement | null;
+let pendingUpdateUrl: string | null = null;
+let appVersion = "1.1.0";
+
+void invoke<string>("get_app_version")
+  .then((v) => {
+    appVersion = v;
+    if (updateStatusEl) updateStatusEl.textContent = `${t().updatesVersionLabel}: v${appVersion}`;
+  })
+  .catch(() => {});
+
+btnCheckUpdates?.addEventListener("click", async () => {
+  if (!btnCheckUpdates) return;
+  btnCheckUpdates.disabled = true;
+  btnCheckUpdates.textContent = t().btnCheckingUpdates;
+  try {
+    const info = await invoke<UpdateInfo>("check_for_updates");
+    appVersion = info.currentVersion;
+    if (info.hasUpdate && info.downloadUrl) {
+      pendingUpdateUrl = info.downloadUrl;
+      if (updateStatusEl) {
+        updateStatusEl.textContent = `${t().updateAvailable(info.latestVersion)} (v${info.currentVersion} → v${info.latestVersion})`;
+      }
+      if (btnInstallUpdate) btnInstallUpdate.style.display = "";
+      showToast(t().updateAvailable(info.latestVersion));
+    } else {
+      pendingUpdateUrl = null;
+      if (btnInstallUpdate) btnInstallUpdate.style.display = "none";
+      if (updateStatusEl) {
+        updateStatusEl.textContent = `${t().updateUpToDate} (v${info.currentVersion})`;
+      }
+      showToast(t().updateUpToDate);
+    }
+  } catch (err) {
+    if (updateStatusEl) updateStatusEl.textContent = `${t().updateError}: ${String(err)}`;
+    showToast(t().updateError);
+  } finally {
+    btnCheckUpdates.disabled = false;
+    btnCheckUpdates.textContent = t().btnCheckUpdates;
+  }
+});
+
+btnInstallUpdate?.addEventListener("click", async () => {
+  if (!pendingUpdateUrl || !btnInstallUpdate) return;
+  btnInstallUpdate.disabled = true;
+  btnInstallUpdate.textContent = t().btnInstallingUpdate;
+  try {
+    await invoke("install_update", { downloadUrl: pendingUpdateUrl });
+  } catch (err) {
+    showToast(`${t().updateError}: ${String(err)}`);
+    btnInstallUpdate.disabled = false;
+    btnInstallUpdate.textContent = t().btnInstallUpdate;
+  }
 });
 
 async function init() {

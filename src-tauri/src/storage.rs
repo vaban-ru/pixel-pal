@@ -3,9 +3,15 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
+fn default_language() -> String {
+    "ru".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_language")]
+    pub language: String,
     pub active_skin_id: String,
     pub scale: f64,
     pub opacity: f64,
@@ -28,6 +34,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: default_language(),
             active_skin_id: "clawd".to_string(),
             scale: 1.0,
             opacity: 1.0,

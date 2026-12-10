@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { renderSkinToCanvas } from "./skinEngine";
 import { loadAllSkins, BUILTIN_SKINS } from "./skins";
 import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
+import { getStrings } from "./i18n";
 import type {
   ActivityState,
   AppSettings,
@@ -30,6 +31,7 @@ const btnBreakDone = document.getElementById("btn-break-done") as HTMLButtonElem
 const btnBreakSnooze = document.getElementById("btn-break-snooze") as HTMLButtonElement;
 
 let settings: AppSettings = {
+  language: "ru",
   activeSkinId: "clawd",
   scale: 1.0,
   opacity: 1.0,
@@ -108,21 +110,6 @@ interface NotifGroup {
 }
 let lastNotifGroup: NotifGroup | null = null;
 
-const POKE_PHRASES = [
-  "Руки убери, я занят.",
-  "Чё тыкаешь? Я тебе не кнопка.",
-  "О, опять кликать начал. Работать не пробовал?",
-  "Да-да, очень смешно. Ещё раз ткнёшь — обижусь.",
-  "Хватит меня трогать, пиксели сотрёшь.",
-  "Серьёзно? Из всех окон ты решил потыкать в меня?",
-  "Отстань, я тут вообще-то занят делом.",
-  "Осторожнее, терпение у меня не бесконечное.",
-  "Ты меня проверяешь на прочность или просто скучаешь?",
-  "Ладно, потыкал — и хватит. Иди работай.",
-  "Меня не нажимать надо, а задачи закрывать.",
-  "Вот прям сейчас тебе срочно надо было на меня нажать, да?",
-];
-
 const POKE_MOODS: CompanionMood[] = ["angry", "suspicious", "bored", "smug", "angry"];
 const POKE_PARTICLES: Array<[string, string]> = [
   ["💢", "#f87171"],
@@ -131,18 +118,18 @@ const POKE_PARTICLES: Array<[string, string]> = [
   ["⚡", "#facc15"],
 ];
 
-const CLEANING_PHRASES = [
-  "Опять хлам выкинул? Ладно, подмету...",
-  "Убираюсь за тобой. Как обычно.",
-  "Чистота сама себя не наведёт, да?",
-];
+function t() {
+  return getStrings(settings.language);
+}
 
-const VIBECODING_PHRASES = [
-  "О, вайбкодим? Только промпт нормально напиши.",
-  "Опять нейросеть за тебя работает? Уважаю.",
-  "Харнес открыт — можно попить кофе и посмотреть.",
-  "Вайбкодинг пошёл. Главное потом проверить, чё оно нагенерило.",
-];
+function applyCompanionLanguage() {
+  const s = t();
+  document.documentElement.lang = settings.language === "en" ? "en" : "ru";
+  gearBtn.title = s.gearTooltip;
+  bubbleCloseEl.title = s.closeTooltip;
+  btnBreakDone.textContent = s.btnBreakDone;
+  btnBreakSnooze.textContent = s.btnBreakSnooze;
+}
 
 const IDLE_EMOTION_POOL: Array<{
   mood: CompanionMood;
@@ -241,12 +228,11 @@ function triggerBreakReminder(escalated: boolean) {
     playBreakChime(escalated);
   }
 
+  const s = t();
   showBubble({
     kind: "break",
-    badge: escalated ? "Хватит сидеть!" : "Пора размяться",
-    text: escalated
-      ? "Ты сидишь уже слишком долго! Встань хотя бы на пару минут — спина скажет спасибо."
-      : `Прошло ${settings.breakIntervalMin} мин. Встань из-за компа, потянись и дай глазам отдохнуть!`,
+    badge: escalated ? s.breakBadgeEscalated : s.breakBadgeSoft,
+    text: escalated ? s.breakTextEscalated : s.breakTextSoft(settings.breakIntervalMin),
     actions: true,
     escalated,
   });
@@ -261,12 +247,13 @@ function resetBreakTimer(withPraise = false) {
     hideBubble();
   }
   if (withPraise) {
+    const s = t();
     setTemporaryMood("smug", 3200);
     jumpUntil = performance.now() + 600;
     showBubble({
       kind: "chat",
-      badge: "О, вернулся",
-      text: "Ну наконец-то размялся. Таймер сбросил.",
+      badge: s.returnBadge,
+      text: s.returnText,
       autoHideMs: 3200,
     });
   } else {
@@ -284,7 +271,7 @@ function snoozeBreak() {
   setTemporaryMood("neutral", 0);
   showBubble({
     kind: "chat",
-    text: "Хорошо, напомню через 10 минут!",
+    text: t().snoozeText,
     autoHideMs: 2200,
   });
 }
@@ -341,14 +328,15 @@ function handleWindowsNotification(notif: WinNotification) {
   showBubble({
     kind: "notification",
     badge,
-    text: bodyText || "Новое уведомление",
+    text: bodyText || t().notifFallback,
     autoHideMs: Math.max(2, settings.notificationDurationSec) * 1000,
   });
 }
 
 function applySettings(next: AppSettings) {
   const prevDnd = settings.dnd;
-  settings = next;
+  settings = { ...next, language: next.language === "en" ? "en" : "ru" };
+  applyCompanionLanguage();
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
@@ -609,10 +597,11 @@ window.addEventListener("mouseup", () => {
       playPetChirp();
     }
     if (breakPhase === "working") {
-      let idx = Math.floor(Math.random() * POKE_PHRASES.length);
-      if (idx === lastPokeIdx) idx = (idx + 1) % POKE_PHRASES.length;
+      const phrases = t().pokePhrases;
+      let idx = Math.floor(Math.random() * phrases.length);
+      if (idx === lastPokeIdx) idx = (idx + 1) % phrases.length;
       lastPokeIdx = idx;
-      showBubble({ kind: "chat", text: POKE_PHRASES[idx], autoHideMs: 2800 });
+      showBubble({ kind: "chat", text: phrases[idx], autoHideMs: 2800 });
     }
   }
   pointerDown = false;
@@ -740,9 +729,10 @@ async function init() {
     const prevCleaning = activityState.isCleaning;
     const prevAct = activityState.activity;
     activityState = event.payload;
+    const s = t();
     if (activityState.isCleaning && !prevCleaning && breakPhase === "working" && !settings.dnd) {
-      const phrase = CLEANING_PHRASES[Math.floor(Math.random() * CLEANING_PHRASES.length)];
-      showBubble({ kind: "chat", badge: "Уборка", text: phrase, autoHideMs: 3200 });
+      const phrase = s.cleaningPhrases[Math.floor(Math.random() * s.cleaningPhrases.length)];
+      showBubble({ kind: "chat", badge: s.cleaningBadge, text: phrase, autoHideMs: 3200 });
     } else if (
       activityState.activity === "vibecoding" &&
       prevAct !== "vibecoding" &&
@@ -751,8 +741,8 @@ async function init() {
       performance.now() - lastVibeCommentAt > 90000
     ) {
       lastVibeCommentAt = performance.now();
-      const phrase = VIBECODING_PHRASES[Math.floor(Math.random() * VIBECODING_PHRASES.length)];
-      showBubble({ kind: "chat", badge: "Вайбкодинг", text: phrase, autoHideMs: 3400 });
+      const phrase = s.vibecodingPhrases[Math.floor(Math.random() * s.vibecodingPhrases.length)];
+      showBubble({ kind: "chat", badge: s.vibecodingBadge, text: phrase, autoHideMs: 3400 });
     }
   });
 
@@ -774,7 +764,7 @@ async function init() {
 
   await listen("break-reset", () => {
     resetBreakTimer(false);
-    showBubble({ kind: "chat", text: "Таймер перерыва сброшен!", autoHideMs: 2200 });
+    showBubble({ kind: "chat", text: t().timerResetBubble, autoHideMs: 2200 });
   });
 }
 

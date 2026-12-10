@@ -1,4 +1,7 @@
+export type AppLanguage = "ru" | "en";
+
 export interface AppSettings {
+  language: AppLanguage;
   activeSkinId: string;
   scale: number;
   opacity: number;
