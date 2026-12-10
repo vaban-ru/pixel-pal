@@ -2342,7 +2342,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixel-pal"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "quick-xml 0.37.5",
  "rusqlite",
