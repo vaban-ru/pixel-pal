@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import { renderSkinToCanvas } from "./skinEngine";
 import { loadAllSkins, BUILTIN_SKINS } from "./skins";
 import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
@@ -181,7 +181,14 @@ function showBubble(opts: {
     bubbleHideTimer = null;
   }
   bubbleKind = opts.kind;
+  void invoke("set_bubble_visible", { visible: true }).catch(() => {});
   bubbleEl.classList.remove("hidden", "escalated");
+  void getCurrentWindow()
+    .outerPosition()
+    .then((pos) => {
+      bubbleEl.classList.toggle("below", pos.y < -20);
+    })
+    .catch(() => {});
   if (opts.escalated) {
     bubbleEl.classList.add("escalated");
   }
@@ -216,6 +223,7 @@ function hideBubble() {
     bubbleHideTimer = null;
   }
   bubbleKind = "none";
+  void invoke("set_bubble_visible", { visible: false }).catch(() => {});
   bubbleEl.classList.add("hidden");
   bubbleEl.classList.remove("escalated");
 }
@@ -564,40 +572,69 @@ function animate(now: number) {
   requestAnimationFrame(animate);
 }
 
-// Mouse drag vs click (petting)
+// Custom smooth mouse drag (allows dragging all the way to y < 0 top edge without OS clamping!)
 let pointerDown = false;
-let downX = 0;
-let downY = 0;
+let downScreenX = 0;
+let downScreenY = 0;
+let startWinX = 0;
+let startWinY = 0;
 let dragStarted = false;
+let dragMovePending = false;
+let lastTargetX = 0;
+let lastTargetY = 0;
 
-petWrap.addEventListener("mousedown", (e) => {
+petWrap.addEventListener("mousedown", async (e) => {
   if (e.button !== 0) return;
   if ((e.target as HTMLElement).closest("button")) return;
   pointerDown = true;
   dragStarted = false;
-  downX = e.screenX;
-  downY = e.screenY;
+  downScreenX = e.screenX;
+  downScreenY = e.screenY;
+  try {
+    const pos = await getCurrentWindow().outerPosition();
+    startWinX = pos.x;
+    startWinY = pos.y;
+    lastTargetX = pos.x;
+    lastTargetY = pos.y;
+  } catch {
+    // ignore
+  }
 });
 
-window.addEventListener("mousemove", async (e) => {
-  if (!pointerDown || dragStarted) return;
-  const dist = Math.hypot(e.screenX - downX, e.screenY - downY);
-  if (dist > 4) {
+window.addEventListener("mousemove", (e) => {
+  if (!pointerDown) return;
+  const dx = e.screenX - downScreenX;
+  const dy = e.screenY - downScreenY;
+  if (!dragStarted) {
+    if (Math.hypot(dx, dy) <= 4) return;
     dragStarted = true;
-    pointerDown = false;
-    try {
-      const win = getCurrentWindow();
-      await win.startDragging();
-      const pos = await win.outerPosition();
-      await invoke("save_window_position", { x: pos.x, y: pos.y });
-    } catch {
-      // ignore drag errors
-    }
+    void invoke("set_dragging", { dragging: true }).catch(() => {});
+  }
+  const dpr = window.devicePixelRatio || 1;
+  lastTargetX = Math.round(startWinX + dx * dpr);
+  lastTargetY = Math.round(startWinY + dy * dpr);
+  if (!dragMovePending) {
+    dragMovePending = true;
+    requestAnimationFrame(() => {
+      dragMovePending = false;
+      if (!dragStarted) return;
+      void getCurrentWindow()
+        .setPosition(new PhysicalPosition(lastTargetX, lastTargetY))
+        .catch(() => {});
+    });
   }
 });
 
 window.addEventListener("mouseup", () => {
-  if (pointerDown && !dragStarted) {
+  if (dragStarted) {
+    dragStarted = false;
+    pointerDown = false;
+    void invoke("set_dragging", { dragging: false }).catch(() => {});
+    bubbleEl.classList.toggle("below", lastTargetY < -20);
+    void invoke("save_window_position", { x: lastTargetX, y: lastTargetY }).catch(() => {});
+    return;
+  }
+  if (pointerDown) {
     // Sarcastic / grumpy poke reaction
     const pokeMood = POKE_MOODS[Math.floor(Math.random() * POKE_MOODS.length)];
     setTemporaryMood(pokeMood, 2400);

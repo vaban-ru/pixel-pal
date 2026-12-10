@@ -17,6 +17,8 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, W
 struct AppState {
     settings: Arc<Mutex<AppSettings>>,
     settings_loaded: Arc<AtomicBool>,
+    bubble_visible: Arc<AtomicBool>,
+    is_dragging: Arc<AtomicBool>,
 }
 
 fn ensure_settings_loaded(
@@ -50,8 +52,8 @@ struct IdlePayload {
     fullscreen: bool,
 }
 
-const BASE_WIN_W: f64 = 320.0;
-const BASE_WIN_H: f64 = 340.0;
+const BASE_WIN_W: f64 = 240.0;
+const BASE_WIN_H: f64 = 260.0;
 
 fn apply_main_window_scale(app: &AppHandle, scale: f64) {
     let clamped = scale.clamp(0.5, 2.5);
@@ -179,6 +181,16 @@ fn reset_break_timer(app: AppHandle) {
 }
 
 #[tauri::command]
+fn set_bubble_visible(state: State<'_, AppState>, visible: bool) {
+    state.bubble_visible.store(visible, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn set_dragging(state: State<'_, AppState>, dragging: bool) {
+    state.is_dragging.store(dragging, Ordering::Relaxed);
+}
+
+#[tauri::command]
 fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
@@ -197,11 +209,14 @@ fn spawn_system_monitor(
     app: AppHandle,
     settings: Arc<Mutex<AppSettings>>,
     user_hidden: Arc<AtomicBool>,
+    bubble_visible: Arc<AtomicBool>,
+    is_dragging: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let mut last_cursor = (i32::MIN, i32::MIN);
         let mut tick_count: u32 = 0;
         let mut hidden_for_fs = false;
+        let mut ignoring_cursor = false;
         let mut tracker = activity::ActivityTracker::new();
         let mut last_activity: Option<activity::ActivityPayload> = None;
 
@@ -215,12 +230,33 @@ fn spawn_system_monitor(
                 (s.follow_cursor, s.hide_in_fullscreen)
             };
 
-            if follow_cursor && !user_hidden.load(Ordering::Relaxed) && !hidden_for_fs {
-                let (cx, cy) = win_monitor::get_cursor_pos();
-                if (cx, cy) != last_cursor {
-                    last_cursor = (cx, cy);
-                    if let Some(win) = app.get_webview_window("main") {
-                        if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+            let (cx, cy) = win_monitor::get_cursor_pos();
+
+            // Tight pixel-accurate hit-testing: pass clicks through transparent empty areas
+            if !user_hidden.load(Ordering::Relaxed) && !hidden_for_fs {
+                if let Some(win) = app.get_webview_window("main") {
+                    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                        let dragging = is_dragging.load(Ordering::Relaxed);
+                        let has_bubble = bubble_visible.load(Ordering::Relaxed);
+                        let rel_x = (cx - pos.x) as f64 / (size.width.max(1) as f64);
+                        let rel_y = (cy - pos.y) as f64 / (size.height.max(1) as f64);
+
+                        // Character body + gear button live in [0.16..0.88] x [0.38..0.94]
+                        let in_pet =
+                            (0.16..=0.88).contains(&rel_x) && (0.38..=0.94).contains(&rel_y);
+                        // Bubble lives in upper area [0.03..0.97] x [0.02..0.46] (or lower when flipped)
+                        let in_bubble = has_bubble
+                            && (0.03..=0.97).contains(&rel_x)
+                            && (0.02..=0.98).contains(&rel_y);
+
+                        let should_ignore = !(dragging || in_pet || in_bubble);
+                        if should_ignore != ignoring_cursor {
+                            ignoring_cursor = should_ignore;
+                            let _ = win.set_ignore_cursor_events(should_ignore);
+                        }
+
+                        if follow_cursor && (cx, cy) != last_cursor {
+                            last_cursor = (cx, cy);
                             let _ = app.emit(
                                 "cursor-moved",
                                 CursorPayload {
@@ -366,15 +402,21 @@ pub fn run() {
     let settings = Arc::new(Mutex::new(AppSettings::default()));
     let settings_loaded = Arc::new(AtomicBool::new(false));
     let user_hidden = Arc::new(AtomicBool::new(false));
+    let bubble_visible = Arc::new(AtomicBool::new(false));
+    let is_dragging = Arc::new(AtomicBool::new(false));
 
     let setup_settings = settings.clone();
     let setup_loaded = settings_loaded.clone();
     let setup_hidden = user_hidden.clone();
+    let setup_bubble = bubble_visible.clone();
+    let setup_dragging = is_dragging.clone();
 
     tauri::Builder::default()
         .manage(AppState {
             settings,
             settings_loaded,
+            bubble_visible,
+            is_dragging,
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -413,7 +455,13 @@ pub fn run() {
             }
 
             setup_tray(&handle, setup_settings.clone(), setup_hidden.clone())?;
-            spawn_system_monitor(handle.clone(), setup_settings, setup_hidden);
+            spawn_system_monitor(
+                handle.clone(),
+                setup_settings,
+                setup_hidden,
+                setup_bubble,
+                setup_dragging,
+            );
             notifications::spawn_notification_watcher(handle);
 
             Ok(())
@@ -430,6 +478,8 @@ pub fn run() {
             trigger_test_break,
             trigger_test_notification,
             reset_break_timer,
+            set_bubble_visible,
+            set_dragging,
             get_app_version,
             check_for_updates,
             install_update,
