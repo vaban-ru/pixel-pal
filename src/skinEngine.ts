@@ -662,97 +662,120 @@ export function renderSkinToCanvas(
   }
 }
 
-export const SKIN_PROMPT = `You are creating a pixel-art skin for my desktop companion (Pixel Pal) in JSON format ("companion-skin/1").
-Read my character description (or attached image) and return ONE valid skin JSON file (inside a \`\`\`json ... \`\`\` code block), ready to paste into the app.
+export const SKIN_PROMPT = `You are creating a chunky, authentic pixel-art skin for Pixel Pal, my desktop companion, in JSON format ("companion-skin/1").
+Read my message and any attached images, then return ONE valid JSON file that draws my subject and looks like crisp retro pixel art (like a 16-bit/32-bit game sprite, NOT a downscaled smooth vector drawing).
 
-### Design guidelines
-- The character can be anything: a movie/game/anime character, pet, robot, meme, or original idea.
-- Draw a recognizable silhouette, distinctive head/ears/hair/mask shape, clean colors, and a crisp dark outline.
-- Avoid generic circles unless the character is actually round.
-- Do NOT draw glasses or headphones into "faceBase" (Pixel Pal automatically renders reactive glasses and headphones over the character).
+### Pixel-art style & readability (CRITICAL)
+- **Chunky pixel-art aesthetic**: design on a coarse pixel grid (e.g. draw at half resolution and double every pixel 2x2, or keep every stroke, outline, highlight, and detail at least **2 px thick**). Details thinner than 2 px disappear at desktop size!
+- **Bold 2 px dark outline**: wrap the entire silhouette, limbs, ears, and eyes in a solid 2 px dark ink outline (never a thin 1 px hairline).
+- **Flat cel-shaded 3-tone palette**: use a clean base tone, a crisp 2-4 px top/left highlight band, and a 2-3 px bottom/right shadow band. Avoid smooth gradients, noisy dithering, or tiny scattered 1 px dots.
+- **True silhouette**: draw the subject as it really looks — its actual head/mask/ears/hair/body shape, signature colors, and distinctive features so it is recognizable at a glance from arm's length. Do NOT turn non-round characters into generic smooth ovals or circles.
+- **No baked-in glasses**: do NOT draw glasses into "faceBase" (Pixel Pal dynamically renders reactive coding/3D/vibecoding glasses around your eye boxes).
+- **Optional custom headphones**: you MAY include a "headphones" sprite (frame "on", anchor at head center) styled to match the character (matte black, metallic, fur muffs, armor plates, accent stripe). Pixel Pal puts them on automatically when music or games are playing.
+
+### How to work
+1. Reply with at most 3 short lines of notes, then the complete JSON in ONE \`\`\`json code block (or downloadable \`<id>.json\`). Nothing else.
+2. Do not ask follow-up questions unless something essential is missing — pick sensible defaults and note them briefly.
+3. **If you can run code (Python/JS)**, build the sprite matrices with code on a coarse grid (e.g. ~56x44 logical pixels scaled 2x2 to ~112x88) and programmatically verify BEFORE replying: equal row lengths in every frame, every non-"." character declared in "keys", all color names defined in "colors" as "#RRGGBB", anchors valid, and all 3 pupil sizes ("S", "M", "L") fitting inside "box".
+4. If I paste validation errors back, fix only those and return the full valid JSON.
 
 ### Technical specification ("companion-skin/1")
-- Virtual stage: 180x158 pixels, character centered at (0, 0). Transparent pixel is "." (dot).
-- Main sprite "faceBase" (recommended 64x64 to 120x92 px) — body/head with "anchor" at the center of the head.
-- Eyes: "eyeL" (anchor at the center of the eye) and "eyeR": { "mirror": "eyeL" }.
-  - Default eye offsets are (-33, -7) and (+33, -7) from head center; set custom coordinates in "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] } so the eyes sit naturally inside the face.
-  - Eye frames in "eyeL.frames": "open", "wide", "half", "shut", "happy", "angry", "sad", "heart", "star", "glitch".
-  - In "eyes.frames", specify "pupil": "auto" (with "box": [x0, y0, x1, y1] inside eyeL bounds where the pupil can move) or "pupil": null (for shut/happy/heart/star/glitch).
-- Pupil: "pupil" with frames "S", "M", "L" (e.g. 3x3, 5x5, 7x7 px).
-- Mouth: "mouth" with frames "neutral", "happy", "grin", "frown", "o", "talkA", "talkB".
-- Palette "colors": up to 14 colors in "#RRGGBB" format. Every character (except ".") used in any sprite MUST be declared in that sprite's "keys" and map to a color name in "colors".
-- STRICT RULE: Every row string inside a sprite MUST have the exact same character length, and every frame of the same sprite MUST have the same width and height.
+- Virtual stage: 180x158 px, head centered at (0, 0). Transparent pixel is "." (dot).
+- "faceBase" (max 128x100 px): main body/head with "anchor" at the point between the eyes, ~7 px below eye level. Leave space on the face for the eye sprites (they draw on top).
+- Eyes: "eyeL" (anchor at eye center) and "eyeR": { "mirror": "eyeL" }.
+  - Default eye offsets are (-33, -7) and (+33, -7); customize via "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] } so the eyes sit cleanly inside the face with margin around them.
+  - Required eye frames: "open", "half", "shut". Recommended extra frames: "wide", "happy", "angry", "sad", "heart", "star", "glitch".
+  - Optional "frontL" + "frontR": { "mirror": "frontL" } sharing the exact same size & anchor as "eyeL" — drawn OVER the pupil for eyelids (half/angry/sad) and bold 2x2 catchlights (open/wide).
+  - In "eyes.frames", set "pupil": "auto" + "box": [x0, y0, x1, y1] (pupil anchor travel bounds inside eyeL) for open/wide/half/angry/sad, or "pupil": null for shut/happy/heart/star/glitch.
+- Pupils: "pupil" sprite with 3 clearly distinct sizes: "S", "M", "L" (all centered on the same grid & anchor, e.g. 3x3, 7x7, 11x11 on an 11x11 grid).
+- Mouth: "mouth" sprite (anchor at top center) with frames: "neutral" (required), "happy", "grin", "frown", "flat", "small", "o", "talkA", "talkB".
+- Palette "colors": up to 14 colors in "#RRGGBB". Every character except "." in any sprite MUST exist in that sprite's "keys" and map to "colors".
+- STRICT RULE: Every row string in a sprite MUST have identical length, and every frame of a sprite MUST have identical width and height.
 
-### Minimal working JSON structure:
+### Minimal valid JSON structure (format reference only — draw your subject's real chunky pixel-art shape):
 \`\`\`json
 {
   "format": "companion-skin/1",
   "id": "my-buddy",
   "name": "My Buddy",
-  "accent": "#7dd3fc",
+  "accent": "#e28464",
   "colors": {
-    "body": "#58a6ff",
-    "shade": "#2b6cb0",
-    "outline": "#111827",
-    "eye": "#ffffff",
-    "pupil": "#0f172a",
-    "mouth": "#111827"
+    "body": "#da7756",
+    "hi": "#f0a082",
+    "shade": "#b55638",
+    "ink": "#24130e",
+    "eyeBg": "#161210",
+    "cream": "#fff2e2"
   },
   "layout": {
-    "eyeOffset": [20, -6],
-    "mouthOffset": [0, 16]
+    "eyeOffset": [30, -6],
+    "mouthOffset": [0, 20]
   },
   "faceBase": "faceBase",
   "mouth": "mouth",
   "sprites": {
     "faceBase": {
-      "keys": { "b": "body", "s": "shade", "k": "outline" },
-      "anchor": [32, 32],
-      "frames": { "base": ["...64 chars per row..."] }
+      "keys": { "b": "body", "h": "hi", "s": "shade", "k": "ink" },
+      "anchor": [56, 36],
+      "frames": { "base": ["...112 chars per row (2x2 chunky blocks, 2px ink outline)..."] }
     },
     "eyeL": {
-      "keys": { "w": "eye", "k": "outline" },
-      "anchor": [8, 8],
+      "keys": { "e": "eyeBg", "k": "ink", "w": "cream" },
+      "anchor": [12, 14],
       "frames": {
-        "open": ["..."],
-        "shut": ["..."],
-        "happy": ["..."],
-        "angry": ["..."]
+        "open": ["...24x28..."],
+        "half": ["...24x28..."],
+        "shut": ["...24x28..."],
+        "happy": ["...24x28..."],
+        "angry": ["...24x28..."]
       }
     },
     "eyeR": { "mirror": "eyeL" },
-    "pupil": {
-      "keys": { "p": "pupil" },
-      "anchor": [3, 3],
+    "frontL": {
+      "keys": { "b": "body", "s": "shade", "k": "ink", "w": "cream" },
+      "anchor": [12, 14],
       "frames": {
-        "S": [".......", ".......", "..ppp..", "..ppp..", "..ppp..", ".......", "......."],
-        "M": [".......", ".ppppp.", ".ppppp.", ".ppppp.", ".ppppp.", ".ppppp.", "......."],
-        "L": ["ppppppp", "ppppppp", "ppppppp", "ppppppp", "ppppppp", "ppppppp", "ppppppp"]
+        "open": ["...2x2 catchlight..."],
+        "half": ["...chunky upper eyelid..."],
+        "shut": ["...transparent..."],
+        "happy": ["...transparent..."],
+        "angry": ["...angled brow..."]
+      }
+    },
+    "frontR": { "mirror": "frontL" },
+    "pupil": {
+      "keys": { "o": "cream" },
+      "anchor": [5, 5],
+      "frames": {
+        "S": ["...........","...........","...........","...........","....ooo....","....ooo....","....ooo....","...........","...........","...........","..........."],
+        "M": ["...........","...........","..ooooooo..","..ooooooo..","..ooooooo..","..ooooooo..","..ooooooo..","..ooooooo..","..ooooooo..","...........","..........."],
+        "L": ["ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo","ooooooooooo"]
       }
     },
     "mouth": {
-      "keys": { "m": "mouth" },
-      "anchor": [6, 2],
+      "keys": { "e": "eyeBg", "w": "cream" },
+      "anchor": [10, 0],
       "frames": {
-        "neutral": ["............", "..mmmmmmmm.."],
-        "happy": ["..m......m..", "...mmmmmm..."],
-        "frown": ["...mmmmmm...", "..m......m.."],
-        "o": ["....mmmm....", "...m....m..."],
-        "talkA": ["...mmmmmm...", "...m....m..."],
-        "talkB": ["..mmmmmmmm..", "..m......m.."]
+        "neutral": ["....................","......eeeeeeee......","......eeeeeeee......","...................."],
+        "happy": ["....ee........ee....","....eeeeeeeeeeee....","......eeeeeeee......","...................."],
+        "frown": ["......eeeeeeee......","....ee........ee....","....ee........ee....","...................."],
+        "o": [".......eeeeee.......",".......eewwee.......",".......eewwee.......",".......eeeeee......."],
+        "talkA": ["......eeeeeeee......","......eewwwwee......","......eeeeeeee......","...................."],
+        "talkB": [".....eeeeeeeeee.....",".....eeeeeeeeee.....","....................","...................."]
       }
     }
   },
   "eyes": {
-    "sprites": { "eyeL": "eyeL", "eyeR": "eyeR", "pupilL": "pupil", "pupilR": "pupil" },
+    "sprites": { "eyeL": "eyeL", "eyeR": "eyeR", "pupilL": "pupil", "pupilR": "pupil", "frontL": "frontL", "frontR": "frontR" },
     "converge": 1,
     "pupils": ["S", "M", "L"],
     "pupilDefault": "M",
     "frames": {
-      "open": { "pupil": "auto", "box": [4, 4, 12, 12] },
+      "open": { "pupil": "auto", "box": [6, 6, 17, 21] },
+      "half": { "pupil": "auto", "box": [6, 16, 17, 21] },
       "shut": { "pupil": null },
       "happy": { "pupil": null },
-      "angry": { "pupil": "auto", "box": [4, 6, 12, 12] }
+      "angry": { "pupil": "auto", "box": [6, 14, 17, 21] }
     }
   }
 }

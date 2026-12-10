@@ -1,6 +1,6 @@
 [package]
 name = "pixel-pal"
-version = "1.1.1"
+version = "1.1.2"
 description = "Personal desktop pixel companion with break reminders and Windows notification reactions"
 authors = ["User"]
 edition = "2021"
