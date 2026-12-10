@@ -123,6 +123,32 @@ export const UI_STRINGS = {
     breakBadgeEscalated: "Хватит сидеть!",
     breakTextSoft: (mins: number) =>
       `Прошло ${mins} мин. Встань из-за компа, потянись и дай глазам отдохнуть!`,
+    breakSoftPhrases: [
+      (mins: number) =>
+        `Уже ${mins} мин за компом. Встань, потянись — кресло без тебя не убежит.`,
+      (mins: number) =>
+        `Прошло ${mins} мин. Поздравляю, ты почти сросся со стулом! Пора встать.`,
+      (mins: number) =>
+        `${mins} мин без паузы. Глаза просят пощады, а спина пишет заявление об увольнении.`,
+      (mins: number) =>
+        `Прошло ${mins} мин! Сходи попей воды, проверь, существует ли ещё реальный мир.`,
+      (mins: number) =>
+        `${mins} мин сидишь как статуя. Разомнись, пока тебя в музей не сдали!`,
+      (mins: number) =>
+        `Твои ${mins} мин вышли. Код никуда не денется, а вот позвоночник — вопрос спорный.`,
+      (mins: number) =>
+        `Ого, ${mins} мин подряд! Даже я успел походить, а ты всё в монитор смотришь.`,
+      (mins: number) =>
+        `${mins} мин — солидно. Теперь героически оторвись от экрана на пару минут!`,
+      (mins: number) =>
+        `Прошло ${mins} мин. Встань, разомни плечи — сделай вид, что ты живой человек.`,
+      (mins: number) =>
+        `${mins} мин! Твоя осанка сейчас напоминает креветку. Вставай потянуться!`,
+      (mins: number) =>
+        `Пролетело ${mins} мин. Дай глазам посмотреть на что-то дальше 50 сантиметров.`,
+      (mins: number) =>
+        `${mins} мин за экраном — пора на техперерыв! Чай сам себя не нальёт.`,
+    ],
     breakTextEscalated:
       "Ты сидишь уже слишком долго! Встань хотя бы на пару минут — спина скажет спасибо.",
     returnBadge: "О, вернулся",
@@ -147,6 +173,16 @@ export const UI_STRINGS = {
       "Алло, человек! Спина уже знаком вопроса согнулась. Пора встать!",
       "Я не отстану, пока ты не пройдёшься. Хотя бы до кухни!",
       "Глаза не казённые, вставай давай! Пара минут погоды не сделает.",
+      "Игнорить меня вздумал? Твой позвоночник этого не простит — марш разминаться!",
+      "Серьёзно, всё ещё сидишь?! Я сейчас начну прыгать громче!",
+      "Ты пустил корни в это кресло. Срочная эвакуация на 2 минуты!",
+      "Думаешь, если не смотреть на меня, перерыв отменится? Нет! Вставай!",
+      "Остеохондроз уже стучится в чат. Встань и потянись немедленно!",
+      "Я терпеливый пиксель, но даже у меня нервы сдают. Иди разомнись!",
+      "Кнопка «Отошёл» не для красоты тут висит — сходи реально отдохни!",
+      "Ещё минута такого сидения, и мы с твоей спиной объявим забастовку!",
+      "Вставай, герой клавиатуры! Монитор без тебя не заскучает.",
+      "Напоминаю настойчиво: люди не созданы для 100% аптайма на стуле!",
     ],
     timerResetBubble: "Таймер перерыва сброшен!",
     notifFallback: "Новое уведомление",
@@ -593,6 +629,30 @@ export const UI_STRINGS = {
     breakBadgeEscalated: "Get up already!",
     breakTextSoft: (mins: number) =>
       `${mins} min passed. Stand up, stretch, and rest your eyes!`,
+    breakSoftPhrases: [
+      (mins: number) =>
+        `${mins} min at the screen. Stand up and stretch — your chair won't run away.`,
+      (mins: number) =>
+        `${mins} min passed. Congrats, you're 90% fused with your chair! Time to stand up.`,
+      (mins: number) =>
+        `${mins} min non-stop. Your eyes beg for mercy and your back is typing a resignation letter.`,
+      (mins: number) =>
+        `${mins} min already! Go grab some water and confirm the outside world still exists.`,
+      (mins: number) =>
+        `${mins} min sitting like a statue. Move around before a museum claims you!`,
+      (mins: number) =>
+        `That's ${mins} min. Your tasks will wait, your spine might not.`,
+      (mins: number) =>
+        `${mins} min straight! Even I went for a pixel stroll while you stared at the monitor.`,
+      (mins: number) =>
+        `${mins} min — impressive. Now heroically detach from the screen for 2 minutes!`,
+      (mins: number) =>
+        `${mins} min! Your posture currently resembles a shrimp. Stand up and stretch!`,
+      (mins: number) =>
+        `${mins} min flew by. Look at something farther than 20 inches away!`,
+      (mins: number) =>
+        `${mins} min of screen time — pit stop! Tea isn't going to pour itself.`,
+    ],
     breakTextEscalated:
       "You've been sitting way too long! Stand up for a couple minutes — your back will thank you.",
     returnBadge: "Welcome back",
@@ -617,6 +677,16 @@ export const UI_STRINGS = {
       "Hey human! Your posture looks like a shrimp right now. Stand up!",
       "I'm not stopping until you stretch. At least walk to the kitchen!",
       "Rest those eyes for two minutes — your tasks won't run away.",
+      "Ignoring me, huh? Your spine will remember this betrayal — go stretch!",
+      "Seriously, STILL sitting?! Don't make me jump louder!",
+      "You've literally grown roots into that chair. Emergency 2-minute evacuation!",
+      "Pretending I'm not here won't cancel break time. Up you go!",
+      "Back pain has entered the chat. Stand up and stretch right now!",
+      "I'm a patient little pixel, but even I have limits. Go walk around!",
+      "That 'Took a break' button isn't just decoration — go actually rest!",
+      "One more minute of slouching and your spine and I are going on strike!",
+      "Stand up, keyboard warrior! Your monitor can survive two minutes alone.",
+      "Friendly reminder: humans aren't built for 100% chair uptime!",
     ],
     timerResetBubble: "Break timer reset!",
     notifFallback: "New notification",

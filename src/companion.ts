@@ -476,12 +476,20 @@ function triggerBreakReminder(escalated: boolean) {
   }
 
   const s = t();
+  const softText = (() => {
+    const fnList = s.breakSoftPhrases;
+    const prev = lastPhraseIdxMap.get("breakSoft") ?? -1;
+    let idx = Math.floor(Math.random() * fnList.length);
+    if (idx === prev) idx = (idx + 1) % fnList.length;
+    lastPhraseIdxMap.set("breakSoft", idx);
+    return fnList[idx](settings.breakIntervalMin);
+  })();
   showBubble({
     kind: "break",
     badge: escalated ? s.breakBadgeEscalated : s.breakBadgeSoft,
     text: escalated
       ? pickPhrase("breakEscalated", s.breakEscalatedPhrases)
-      : s.breakTextSoft(settings.breakIntervalMin),
+      : softText,
     actions: true,
     escalated,
   });
@@ -1445,7 +1453,7 @@ async function init() {
     if (!settings.followCursor || sleeping || settings.dnd) return;
     const { x, y, winX, winY, winW, winH } = event.payload;
     const centerX = winX + winW / 2;
-    const centerY = winY + winH * 0.62;
+    const centerY = winY + winH * 0.74;
     const dx = x - centerX;
     const dy = y - centerY;
     const normDist = 360;

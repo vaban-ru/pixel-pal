@@ -29,17 +29,17 @@ body {
 .bubble {
   --bubble-font-size: 13px;
   position: absolute;
-  bottom: 62%;
+  bottom: 46%;
   left: 50%;
   transform: translateX(-50%);
-  width: calc(100% - 10px);
-  max-width: calc(100% - 10px);
-  background: rgba(18, 22, 31, 0.93);
+  width: calc(100% - 16px);
+  max-width: calc(100% - 16px);
+  background: rgba(18, 22, 31, 0.94);
   color: #f1f5f9;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 14px;
   padding: 9px 12px;
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
   transition: opacity 0.2s ease, transform 0.2s ease;
   z-index: 10;
 }
@@ -59,7 +59,7 @@ body {
 
 .bubble.below {
   bottom: auto;
-  top: 76%;
+  top: 56%;
 }
 
 .bubble.below::after {
@@ -201,8 +201,8 @@ body {
 .pet-wrap {
   position: relative;
   width: 100%;
-  height: 66%;
-  flex: 0 0 66%;
+  height: 46%;
+  flex: 0 0 46%;
   min-height: 0;
   display: flex;
   align-items: center;
@@ -223,15 +223,15 @@ body {
 /* Floating SMTC Mini-Player on hover */
 .mini-player {
   position: absolute;
-  bottom: 64%;
+  bottom: 46%;
   left: 50%;
   transform: translateX(-50%);
-  width: calc(100% - 14px);
+  width: calc(100% - 18px);
   background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(125, 211, 252, 0.25);
   border-radius: 12px;
   padding: 6px 8px;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -241,7 +241,7 @@ body {
 
 .mini-player.below {
   bottom: auto;
-  top: 76%;
+  top: 58%;
 }
 
 .mini-player.hidden {
