@@ -1,4 +1,11 @@
-import type { ActivityKind, CompanionMood, SkinJson, SpriteDef, ValidationResult } from "./types";
+import type {
+  AccessoryId,
+  ActivityKind,
+  CompanionMood,
+  SkinJson,
+  SpriteDef,
+  ValidationResult,
+} from "./types";
 import { ACTIVITY_PROP_COLORS, DEFAULT_ACTIVITY_SPRITES } from "./activitySprites";
 
 const BUILTIN_COLORS: Record<string, string> = {
@@ -227,8 +234,11 @@ export interface RenderState {
   isMusic?: boolean;
   isWatching?: boolean;
   isCleaning?: boolean;
+  isWatchingTask?: boolean;
   animFrame?: number; // 0 or 1 for 2-frame prop animations
   showHeadphones?: boolean;
+  audioBands?: number[];
+  equippedAccessory?: AccessoryId | null;
 }
 
 function pickEyeFrames(
@@ -517,7 +527,7 @@ export function renderSkinToCanvas(
   };
 
   // Helper to draw pixel-art glasses dynamically aligned to the skin's actual eye bounding boxes
-  const drawAlignedGlasses = (mode: "coding" | "3d" | "vibe") => {
+  const drawAlignedGlasses = (mode: "coding" | "3d" | "vibe" | "deal") => {
     if (!eyeL || !eyeR) return;
     const pad = 2;
     const lx0 = eyeLX - eyeL.anchor[0] - pad;
@@ -531,8 +541,10 @@ export function renderSkinToCanvas(
     const ry1 = ry0 + eyeR.height + pad * 2 - 1;
 
     const frameOuter = "#111827";
-    const frameInner = mode === "3d" ? "#f8fafc" : mode === "vibe" ? "#6d28d9" : "#334155";
-    const frameHi = mode === "3d" ? "#e2e8f0" : mode === "vibe" ? "#c084fc" : "#64748b";
+    const frameInner =
+      mode === "3d" ? "#f8fafc" : mode === "vibe" ? "#6d28d9" : mode === "deal" ? "#111827" : "#334155";
+    const frameHi =
+      mode === "3d" ? "#e2e8f0" : mode === "vibe" ? "#c084fc" : mode === "deal" ? "#ffffff" : "#64748b";
 
     const drawLensFrame = (
       x0: number,
@@ -579,7 +591,23 @@ export function renderSkinToCanvas(
       }
     };
 
-    if (mode === "3d") {
+    if (mode === "deal") {
+      const fillDealLens = (x0: number, y0: number, x1: number, y1: number) => {
+        for (let y = y0; y <= y1; y++) {
+          for (let x = x0; x <= x1; x++) {
+            drawPx(x, y, "#0b0f19");
+          }
+        }
+        // Classic 8-bit diagonal white shine stripes
+        for (let i = 0; i < 6; i++) {
+          drawPx(x0 + 4 + i, y0 + 2 + i, "#ffffff");
+          drawPx(x0 + 5 + i, y0 + 2 + i, "#ffffff");
+          drawPx(x0 + 10 + i, y0 + 2 + i, "#e2e8f0");
+        }
+      };
+      fillDealLens(lx0, ly0, lx1, ly1);
+      fillDealLens(rx0, ry0, rx1, ry1);
+    } else if (mode === "3d") {
       drawLensFrame(lx0, ly0, lx1, ly1, "#ef4444", 0.42);
       drawLensFrame(rx0, ry0, rx1, ry1, "#22d3ee", 0.42);
     } else if (mode === "vibe") {
@@ -619,10 +647,16 @@ export function renderSkinToCanvas(
       drawAlignedGlasses("vibe");
     } else if (act === "coding") {
       drawAlignedGlasses("coding");
+    } else if (state.equippedAccessory === "deal_glasses") {
+      drawAlignedGlasses("deal");
     }
   }
 
-  // 5. Headphones (reactive to music / gaming / preview) & custom accessories
+  // 5. Headphones (reactive to music / gaming / preview) & custom / unlockable accessories
+  const bodyTop = faceBase ? CY - faceBase.anchor[1] : CY - 36;
+  const bodyHalfW = faceBase ? Math.round(faceBase.width / 2) : 56;
+  const bodyBottom = faceBase ? CY + (faceBase.height - faceBase.anchor[1]) : CY + 46;
+
   if (skin.accessory && skin.sprites[skin.accessory]) {
     drawSprite(resolveSprite(skin, skin.accessory), "on", CX, CY);
   }
@@ -631,14 +665,23 @@ export function renderSkinToCanvas(
     Boolean(state.isMusic) ||
     act === "music" ||
     act === "gaming";
-  if (wearHeadphones && skin.headphones && skin.sprites[skin.headphones]) {
+  if (state.equippedAccessory === "gold_headphones") {
+    drawSprite(resolveActivitySprite(skin, "accGoldHeadphones"), "on", CX, bodyTop + 14);
+  } else if (wearHeadphones && skin.headphones && skin.sprites[skin.headphones]) {
     drawSprite(resolveSprite(skin, skin.headphones), "on", CX, CY);
   }
 
-  // 6. Reactive foreground & side activity props (positioned cleanly on desk around body)
-  const bodyHalfW = faceBase ? Math.round(faceBase.width / 2) : 56;
-  const bodyBottom = faceBase ? CY + (faceBase.height - faceBase.anchor[1]) : CY + 46;
+  if (state.equippedAccessory === "crown") {
+    drawSprite(resolveActivitySprite(skin, "accCrown"), "on", CX, bodyTop + 3);
+  } else if (state.equippedAccessory === "night_cap") {
+    drawSprite(resolveActivitySprite(skin, "accNightCap"), "on", CX + 2, bodyTop + 4);
+  } else if (state.equippedAccessory === "halo") {
+    drawSprite(resolveActivitySprite(skin, "accHalo"), "on", CX, bodyTop - 5);
+  } else if (state.equippedAccessory === "top_hat") {
+    drawSprite(resolveActivitySprite(skin, "accTopHat"), "on", CX, bodyTop + 3);
+  }
 
+  // 6. Reactive foreground & side activity props (positioned cleanly on desk around body)
   if (act === "cleaning" || state.isCleaning) {
     drawSprite(resolveActivitySprite(skin, "propBroom"), frameKey, CX + bodyHalfW + 8, bodyBottom - 16);
   } else if (act === "gaming") {
@@ -659,6 +702,30 @@ export function renderSkinToCanvas(
     drawSprite(resolveActivitySprite(skin, "propChat"), frameKey, CX + bodyHalfW + 8, CY - 24);
   } else if (act === "reading") {
     drawSprite(resolveActivitySprite(skin, "propBook"), frameKey, CX, bodyBottom - 1);
+  } else if (state.isWatchingTask) {
+    drawSprite(resolveActivitySprite(skin, "propMagnifier"), frameKey, CX + bodyHalfW + 8, bodyBottom - 18);
+  }
+
+  // 7. 5-bar pixel equalizer when audio is playing
+  if (state.audioBands && state.audioBands.length === 5) {
+    const maxBand = Math.max(...state.audioBands);
+    if (maxBand > 0.03) {
+      const barW = 4;
+      const barGap = 2;
+      const totalW = 5 * barW + 4 * barGap;
+      const startX = CX - Math.floor(totalW / 2);
+      const baseY = Math.min(STAGE_H - 4, bodyBottom + 8);
+      const eqColors = ["#38bdf8", "#60a5fa", "#818cf8", "#c084fc", "#f472b6"];
+      for (let i = 0; i < 5; i++) {
+        const h = Math.max(2, Math.min(14, Math.round(state.audioBands[i] * 14)));
+        const bx = startX + i * (barW + barGap);
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < barW; x++) {
+            drawPx(bx + x, baseY - y, eqColors[i], 0.92);
+          }
+        }
+      }
+    }
   }
 }
 

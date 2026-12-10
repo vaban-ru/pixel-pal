@@ -127,6 +127,25 @@ body {
   color: #fff;
 }
 
+.bubble-text-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bubble-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  flex-shrink: 0;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.bubble-swatch.hidden {
+  display: none;
+}
+
 .bubble-text {
   font-size: var(--bubble-font-size);
   line-height: 1.35;
@@ -193,6 +212,90 @@ body {
 
 .pet-wrap:active {
   cursor: grabbing;
+}
+
+.pet-wrap.drop-target {
+  filter: drop-shadow(0 0 12px rgba(56, 189, 248, 0.85));
+  transform: scale(1.05);
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+
+/* Floating SMTC Mini-Player on hover */
+.mini-player {
+  position: absolute;
+  bottom: 64%;
+  left: 50%;
+  transform: translateX(-50%);
+  width: calc(100% - 14px);
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(125, 211, 252, 0.25);
+  border-radius: 12px;
+  padding: 6px 8px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  z-index: 9;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.mini-player.below {
+  bottom: auto;
+  top: 76%;
+}
+
+.mini-player.hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(5px) scale(0.96);
+}
+
+.mp-track {
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 2px;
+}
+
+.mp-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.mp-btn {
+  border: none;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+  width: 28px;
+  height: 24px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, transform 0.1s ease;
+}
+
+.mp-btn:hover {
+  background: rgba(125, 211, 252, 0.24);
+  transform: scale(1.06);
+}
+
+.mp-btn--main {
+  background: rgba(56, 189, 248, 0.26);
+  width: 34px;
+}
+
+.mp-btn--main:hover {
+  background: rgba(56, 189, 248, 0.44);
 }
 
 #pet-canvas {

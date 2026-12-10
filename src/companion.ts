@@ -1,16 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
-import { renderSkinToCanvas } from "./skinEngine";
+import { renderSkinToCanvas, validateSkinJson } from "./skinEngine";
 import { loadAllSkins, BUILTIN_SKINS } from "./skins";
 import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
 import { getStrings } from "./i18n";
+import { DEFAULT_ACHIEVEMENTS, evaluateAchievements } from "./achievements";
 import type {
+  AchievementsData,
   ActivityState,
   AppSettings,
+  AudioBeatPayload,
+  ClipboardReactionPayload,
   CompanionMood,
   SkinJson,
   SkinRecord,
+  WatcherDonePayload,
+  WatcherStatusPayload,
   WinNotification,
 } from "./types";
 
@@ -24,10 +30,17 @@ const bubbleEl = document.getElementById("bubble") as HTMLDivElement;
 const bubbleHeaderEl = document.getElementById("bubble-header") as HTMLDivElement;
 const bubbleBadgeEl = document.getElementById("bubble-badge") as HTMLSpanElement;
 const bubbleCloseEl = document.getElementById("bubble-close") as HTMLButtonElement;
+const bubbleSwatchEl = document.getElementById("bubble-swatch") as HTMLSpanElement;
 const bubbleTextEl = document.getElementById("bubble-text") as HTMLDivElement;
 const bubbleActionsEl = document.getElementById("bubble-actions") as HTMLDivElement;
 const btnBreakDone = document.getElementById("btn-break-done") as HTMLButtonElement;
 const btnBreakSnooze = document.getElementById("btn-break-snooze") as HTMLButtonElement;
+
+const miniPlayerEl = document.getElementById("mini-player") as HTMLDivElement;
+const mpTrackEl = document.getElementById("mp-track") as HTMLDivElement;
+const mpPrevBtn = document.getElementById("mp-prev") as HTMLButtonElement;
+const mpToggleBtn = document.getElementById("mp-toggle") as HTMLButtonElement;
+const mpNextBtn = document.getElementById("mp-next") as HTMLButtonElement;
 
 let settings: AppSettings = {
   language: "ru",
@@ -51,6 +64,11 @@ let settings: AppSettings = {
   ignoredApps: [],
   posX: null,
   posY: null,
+  miniPlayerEnabled: true,
+  audioReactive: true,
+  dropToTrash: true,
+  watcherEnabled: true,
+  clipboardHelper: true,
 };
 
 let allSkins: SkinRecord[] = [...BUILTIN_SKINS];
@@ -84,12 +102,39 @@ let activityState: ActivityState = {
   isCleaning: false,
   appName: "",
   windowTitle: "",
+  mediaTitle: "",
+  mediaArtist: "",
+  mediaPlaying: false,
+  hasMediaSession: false,
 };
 let lastMusicNoteAt = 0;
 let lastDustAt = 0;
 let lastVibeSparkAt = 0;
 let lastVibeCommentAt = 0;
 let lastPokeIdx = -1;
+
+// Real-time WASAPI audio beat state
+let audioBands: number[] = [0, 0, 0, 0, 0];
+let audioLevel = 0;
+let beatImpulse = 0;
+let lastAudioAt = 0;
+let lastSpikeAt = 0;
+
+// Hover mini-player state
+let stageHovered = false;
+let miniPlayerVisible = false;
+let hoverLeaveTimer: number | null = null;
+
+// Drop Zone state
+let dropCleanUntil = 0;
+let previewDroppedSkin: { skin: SkinJson; rawJson: string } | null = null;
+
+// Download & heavy process watcher state
+let watcherStatus: WatcherStatusPayload = { active: false, kind: "", name: "" };
+
+// Achievements & unlockable accessories state
+let achievements: AchievementsData = structuredClone(DEFAULT_ACHIEVEMENTS);
+let statsDirtySec = 0;
 
 // Break timer state
 let activeWorkSec = 0;
@@ -101,7 +146,7 @@ let lastZzzAt = 0;
 
 // Bubble state
 let bubbleHideTimer: number | null = null;
-let bubbleKind: "none" | "notification" | "break" | "chat" | "update" = "none";
+let bubbleKind: "none" | "notification" | "break" | "chat" | "update" | "drop_skin" = "none";
 let pendingUpdateDownloadUrl: string | null = null;
 
 // Notification anti-spam grouping
@@ -164,10 +209,79 @@ function spawnParticle(symbol: string, color: string) {
   setTimeout(() => el.remove(), 1350);
 }
 
+function syncOverlayHitbox() {
+  const hasOverlay = bubbleKind !== "none" || miniPlayerVisible;
+  void invoke("set_bubble_visible", { visible: hasOverlay }).catch(() => {});
+}
+
+function updateMiniPlayer() {
+  const isAsleep = sleeping || settings.dnd;
+  const shouldShow =
+    stageHovered &&
+    settings.miniPlayerEnabled &&
+    activityState.hasMediaSession &&
+    !isAsleep &&
+    bubbleKind === "none";
+
+  if (shouldShow) {
+    const label = [activityState.mediaArtist, activityState.mediaTitle]
+      .filter(Boolean)
+      .join(" — ");
+    mpTrackEl.textContent = label || "Media";
+    mpToggleBtn.textContent = activityState.mediaPlaying ? "⏸" : "▶";
+    miniPlayerEl.classList.remove("hidden");
+    void getCurrentWindow()
+      .outerPosition()
+      .then((pos) => {
+        miniPlayerEl.classList.toggle("below", pos.y < -20);
+      })
+      .catch(() => {});
+  } else {
+    miniPlayerEl.classList.add("hidden");
+  }
+
+  if (shouldShow !== miniPlayerVisible) {
+    miniPlayerVisible = shouldShow;
+    syncOverlayHitbox();
+  }
+}
+
+function checkAndSaveAchievements(forceSave = false) {
+  const newly = evaluateAchievements(achievements);
+  if (newly.length > 0) {
+    const first = newly[0];
+    const s = t();
+    const lang = settings.language === "en" ? "en" : "ru";
+    if (settings.soundEnabled && !settings.dnd) {
+      playBreakChime(false);
+    }
+    setTemporaryMood("excited", 3800);
+    jumpUntil = performance.now() + 900;
+    spawnParticle("🏆", "#fbbf24");
+    spawnParticle("✨", "#38bdf8");
+    if (breakPhase === "working" && !settings.dnd) {
+      showBubble({
+        kind: "chat",
+        badge: s.achievementBadge,
+        text: s.achievementUnlocked(first.title[lang], first.accessoryName[lang]),
+        autoHideMs: 5200,
+      });
+    }
+    statsDirtySec = 0;
+    void invoke("save_achievements", { data: achievements }).catch(() => {});
+    return;
+  }
+  if (forceSave) {
+    statsDirtySec = 0;
+    void invoke("save_achievements", { data: achievements }).catch(() => {});
+  }
+}
+
 function showBubble(opts: {
-  kind: "notification" | "break" | "chat" | "update";
+  kind: "notification" | "break" | "chat" | "update" | "drop_skin";
   badge?: string;
   text: string;
+  swatchColor?: string;
   actions?: boolean;
   primaryLabel?: string;
   secondaryLabel?: string;
@@ -179,7 +293,8 @@ function showBubble(opts: {
     bubbleHideTimer = null;
   }
   bubbleKind = opts.kind;
-  void invoke("set_bubble_visible", { visible: true }).catch(() => {});
+  updateMiniPlayer();
+  syncOverlayHitbox();
   bubbleEl.classList.remove("hidden", "escalated");
   void getCurrentWindow()
     .outerPosition()
@@ -195,6 +310,12 @@ function showBubble(opts: {
     bubbleBadgeEl.textContent = opts.badge;
   } else {
     bubbleHeaderEl.classList.add("hidden");
+  }
+  if (opts.swatchColor) {
+    bubbleSwatchEl.style.background = opts.swatchColor;
+    bubbleSwatchEl.classList.remove("hidden");
+  } else {
+    bubbleSwatchEl.classList.add("hidden");
   }
   bubbleTextEl.textContent = opts.text;
   if (opts.actions) {
@@ -220,10 +341,15 @@ function hideBubble() {
     window.clearTimeout(bubbleHideTimer);
     bubbleHideTimer = null;
   }
+  if (bubbleKind === "drop_skin") {
+    previewDroppedSkin = null;
+  }
   bubbleKind = "none";
-  void invoke("set_bubble_visible", { visible: false }).catch(() => {});
+  bubbleSwatchEl.classList.add("hidden");
   bubbleEl.classList.add("hidden");
   bubbleEl.classList.remove("escalated");
+  updateMiniPlayer();
+  syncOverlayHitbox();
 }
 
 function setTemporaryMood(nextMood: CompanionMood, durationMs: number) {
@@ -254,6 +380,7 @@ function triggerBreakReminder(escalated: boolean) {
 }
 
 function resetBreakTimer(withPraise = false) {
+  const wasReminding = breakPhase !== "working";
   activeWorkSec = 0;
   breakPhase = "working";
   reminderStartedAt = 0;
@@ -262,6 +389,10 @@ function resetBreakTimer(withPraise = false) {
     hideBubble();
   }
   if (withPraise) {
+    if (wasReminding) {
+      achievements.stats.breaksTaken += 1;
+      checkAndSaveAchievements(true);
+    }
     const s = t();
     setTemporaryMood("smug", 3200);
     jumpUntil = performance.now() + 600;
@@ -474,17 +605,27 @@ function animate(now: number) {
   // Talking animation
   const talkPhase = now < talkUntil ? (Math.floor(now / 120) % 2) + 1 : 0;
 
+  // Decay real-time audio beat impulse & bands when silent
+  beatImpulse *= 0.84;
+  if (now - lastAudioAt > 450) {
+    audioLevel *= 0.85;
+    for (let i = 0; i < 5; i++) audioBands[i] *= 0.82;
+  }
+
+  const effectiveCleaning = activityState.isCleaning || now < dropCleanUntil;
+
   // Determine 2-frame prop animation speed based on current activity
   let animPeriodMs = 450;
-  if (activityState.isCleaning) animPeriodMs = 190;
+  if (effectiveCleaning) animPeriodMs = 190;
   else if (activityState.isTyping) animPeriodMs = 110;
   else if (activityState.activity === "gaming") animPeriodMs = 160;
   else if (activityState.activity === "watching") animPeriodMs = 420;
   else if (activityState.activity === "chatting") animPeriodMs = 320;
   else if (activityState.activity === "reading") animPeriodMs = 900;
+  else if (watcherStatus.active) animPeriodMs = 520;
   const animFrame = Math.floor(now / animPeriodMs) % 2;
 
-  // Breathing / jumping / shaking / musical groove motion
+  // Breathing / jumping / shaking / real-time audio beat groove motion
   let bobY = Math.sin(now / (isAsleep ? 1100 : 700)) * (isAsleep ? 1.5 : 2.2);
   let shakeX = 0;
 
@@ -495,9 +636,17 @@ function animate(now: number) {
   } else if (breakPhase === "escalated") {
     bobY -= Math.abs(Math.sin(now / 180)) * 6;
     shakeX = Math.sin(now / 55) * 2.2;
-  } else if (!isAsleep && activityState.isCleaning) {
+  } else if (!isAsleep && effectiveCleaning) {
     shakeX = Math.sin(now / 160) * 3.2;
     bobY = Math.sin(now / 260) * 2.4;
+  } else if (
+    !isAsleep &&
+    settings.audioReactive &&
+    audioLevel > 0.04 &&
+    (activityState.isMusic || activityState.activity === "music" || beatImpulse > 0.12)
+  ) {
+    bobY = -beatImpulse * 9.0 - audioLevel * 2.2;
+    shakeX = Math.sin(now / 380) * (1.2 + audioLevel * 1.4);
   } else if (!isAsleep && (activityState.isMusic || activityState.activity === "music")) {
     bobY = -Math.abs(Math.sin(now / 240)) * 4.5;
     shakeX = Math.sin(now / 480) * 1.8;
@@ -547,7 +696,7 @@ function animate(now: number) {
 
   renderSkinToCanvas(
     ctx,
-    activeSkin,
+    previewDroppedSkin ? previewDroppedSkin.skin : activeSkin,
     {
       mood: effectiveMood,
       blinking,
@@ -556,12 +705,15 @@ function animate(now: number) {
       gazeY: renderGazeY,
       bobY,
       shakeX,
-      activity: isAsleep ? "idle" : activityState.activity,
+      activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
       isTyping: !isAsleep && activityState.isTyping,
       isMusic: !isAsleep && activityState.isMusic,
       isWatching: !isAsleep && activityState.isWatching,
-      isCleaning: !isAsleep && activityState.isCleaning,
+      isCleaning: !isAsleep && effectiveCleaning,
+      isWatchingTask: !isAsleep && settings.watcherEnabled && watcherStatus.active,
       animFrame,
+      audioBands: settings.audioReactive && !isAsleep ? audioBands : undefined,
+      equippedAccessory: achievements.equippedAccessory,
     },
     canvas.width,
     canvas.height
@@ -678,7 +830,7 @@ window.addEventListener(
 );
 
 bubbleCloseEl.addEventListener("click", () => hideBubble());
-btnBreakDone.addEventListener("click", () => {
+btnBreakDone.addEventListener("click", async () => {
   if (bubbleKind === "update" && pendingUpdateDownloadUrl) {
     const url = pendingUpdateDownloadUrl;
     pendingUpdateDownloadUrl = null;
@@ -686,14 +838,60 @@ btnBreakDone.addEventListener("click", () => {
     void invoke("install_update", { downloadUrl: url }).catch(() => hideBubble());
     return;
   }
+  if (bubbleKind === "drop_skin" && previewDroppedSkin) {
+    const { skin, rawJson } = previewDroppedSkin;
+    previewDroppedSkin = null;
+    try {
+      const savedId = await invoke<string>("save_custom_skin", { id: skin.id, rawJson });
+      const next = { ...settings, activeSkinId: savedId };
+      await invoke("update_settings", { newSettings: next });
+      await refreshSkins();
+      setTemporaryMood("happy", 2400);
+      spawnParticle("✨", "#4ade80");
+    } catch {
+      // ignore
+    }
+    hideBubble();
+    return;
+  }
   resetBreakTimer(true);
 });
 btnBreakSnooze.addEventListener("click", () => {
-  if (bubbleKind === "update") {
+  if (bubbleKind === "update" || bubbleKind === "drop_skin") {
     hideBubble();
     return;
   }
   snoozeBreak();
+});
+
+// Mini-player hover & controls
+stageEl.addEventListener("mouseenter", () => {
+  if (hoverLeaveTimer !== null) {
+    window.clearTimeout(hoverLeaveTimer);
+    hoverLeaveTimer = null;
+  }
+  stageHovered = true;
+  updateMiniPlayer();
+});
+
+stageEl.addEventListener("mouseleave", () => {
+  hoverLeaveTimer = window.setTimeout(() => {
+    stageHovered = false;
+    updateMiniPlayer();
+  }, 180);
+});
+
+mpPrevBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  void invoke("media_control", { action: "prev" }).catch(() => {});
+});
+mpToggleBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  void invoke("media_control", { action: "toggle" }).catch(() => {});
+});
+mpNextBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  void invoke("media_control", { action: "next" }).catch(() => {});
 });
 
 async function runAutoUpdateCheck() {
@@ -733,6 +931,12 @@ async function init() {
     allSkins = await loadAllSkins();
     const initial = await invoke<AppSettings>("get_settings");
     applySettings(initial);
+    const loadedAch = await invoke<AchievementsData>("get_achievements");
+    achievements = {
+      stats: { ...DEFAULT_ACHIEVEMENTS.stats, ...loadedAch.stats },
+      unlocked: loadedAch.unlocked ?? [],
+      equippedAccessory: loadedAch.equippedAccessory ?? null,
+    };
   } catch (err) {
     console.error("Failed to load initial settings/skins:", err);
   }
@@ -794,9 +998,22 @@ async function init() {
 
     if (settings.dnd) return;
 
-    // Count active time at PC
+    // Count active time at PC & accumulate achievement stats
     if (idleSec < 60) {
       activeWorkSec += 1;
+      achievements.stats.totalActiveSec += 1;
+      const hr = new Date().getHours();
+      if (hr >= 0 && hr < 5) {
+        achievements.stats.nightWorkSec += 1;
+      }
+      if (activityState.isMusic || activityState.activity === "music") {
+        achievements.stats.musicSec += 1;
+      }
+      if (activityState.activity === "vibecoding") {
+        achievements.stats.vibeSec += 1;
+      }
+      statsDirtySec += 1;
+      checkAndSaveAchievements(statsDirtySec >= 30);
     }
 
     const limitSec = settings.breakIntervalMin * 60;
@@ -814,7 +1031,12 @@ async function init() {
     const prevCleaning = activityState.isCleaning;
     const prevAct = activityState.activity;
     activityState = event.payload;
+    updateMiniPlayer();
     const s = t();
+    if (activityState.isCleaning && !prevCleaning) {
+      achievements.stats.cleanCount += 1;
+      checkAndSaveAchievements(true);
+    }
     if (activityState.isCleaning && !prevCleaning && breakPhase === "working" && !settings.dnd) {
       const phrase = s.cleaningPhrases[Math.floor(Math.random() * s.cleaningPhrases.length)];
       showBubble({ kind: "chat", badge: s.cleaningBadge, text: phrase, autoHideMs: 3200 });
@@ -829,6 +1051,161 @@ async function init() {
       const phrase = s.vibecodingPhrases[Math.floor(Math.random() * s.vibecodingPhrases.length)];
       showBubble({ kind: "chat", badge: s.vibecodingBadge, text: phrase, autoHideMs: 3400 });
     }
+  });
+
+  // Real-time WASAPI audio beat & equalizer
+  await listen<AudioBeatPayload>("audio-beat", (event) => {
+    if (!settings.audioReactive || settings.dnd) return;
+    const { level, bass, beat, spike, bands } = event.payload;
+    audioLevel = level;
+    audioBands = bands;
+    lastAudioAt = performance.now();
+    if (beat) {
+      beatImpulse = Math.min(1.0, 0.55 + bass * 0.65);
+    }
+    if (
+      spike &&
+      !sleeping &&
+      breakPhase === "working" &&
+      performance.now() - lastSpikeAt > 8000
+    ) {
+      lastSpikeAt = performance.now();
+      setTemporaryMood("surprised", 1700);
+      jumpUntil = performance.now() + 360;
+      spawnParticle("!", "#facc15");
+    }
+  });
+
+  // Drop Zone: hover highlight, skin try-on, and Recycle Bin feeding
+  await listen<boolean>("file-drag-over", (event) => {
+    const over = Boolean(event.payload);
+    petWrap.classList.toggle("drop-target", over);
+    if (over && breakPhase === "working") {
+      setTemporaryMood("excited", 1200);
+    }
+  });
+
+  await listen<{ fileName: string; rawJson: string }>("skin-file-dropped", (event) => {
+    const { rawJson } = event.payload;
+    const res = validateSkinJson(rawJson);
+    const s = t();
+    if (res.valid && res.skin) {
+      previewDroppedSkin = { skin: res.skin, rawJson };
+      setTemporaryMood("excited", 3200);
+      jumpUntil = performance.now() + 650;
+      spawnParticle("✨", "#38bdf8");
+      if (settings.soundEnabled && !settings.dnd) {
+        playNotificationPop();
+      }
+      showBubble({
+        kind: "drop_skin",
+        badge: s.dropSkinBadge,
+        text: s.dropSkinText(res.skin.name),
+        actions: true,
+        primaryLabel: s.btnDropSave,
+        secondaryLabel: s.btnDropCancel,
+      });
+    } else {
+      setTemporaryMood("suspicious", 2400);
+      showBubble({ kind: "chat", text: s.dropSkinInvalid, autoHideMs: 3200 });
+    }
+  });
+
+  await listen<{ count: number; firstName: string }>("files-trashed", (event) => {
+    const { count, firstName } = event.payload;
+    dropCleanUntil = performance.now() + 4500;
+    achievements.stats.dropsEaten += 1;
+    checkAndSaveAchievements(true);
+    setTemporaryMood("happy", 2600);
+    jumpUntil = performance.now() + 480;
+    spawnParticle("😋", "#fbbf24");
+    spawnParticle("✨", "#4ade80");
+    if (settings.soundEnabled && !settings.dnd) {
+      playPetChirp();
+    }
+    if (breakPhase === "working" && !settings.dnd) {
+      const s = t();
+      showBubble({
+        kind: "chat",
+        badge: s.dropTrashBadge,
+        text: count === 1 ? s.dropTrashOne(firstName) : s.dropTrashMany(count),
+        autoHideMs: 3600,
+      });
+    }
+  });
+
+  // Downloads & heavy processes watcher
+  await listen<WatcherStatusPayload>("watcher-status", (event) => {
+    watcherStatus = event.payload;
+  });
+
+  await listen<WatcherDonePayload>("watcher-done", (event) => {
+    if (!settings.watcherEnabled || settings.dnd) return;
+    achievements.stats.watchesCompleted += 1;
+    checkAndSaveAchievements(true);
+    setTemporaryMood("excited", 3200);
+    jumpUntil = performance.now() + 850;
+    spawnParticle("🎉", "#fbbf24");
+    spawnParticle("✨", "#38bdf8");
+    if (settings.soundEnabled) {
+      playNotificationPop();
+    }
+    if (breakPhase === "working") {
+      const s = t();
+      const text =
+        event.payload.kind === "download"
+          ? s.watcherDownloadDone(event.payload.name)
+          : s.watcherProcessDone(event.payload.name);
+      showBubble({
+        kind: "chat",
+        badge: s.watcherBadge,
+        text,
+        autoHideMs: 4800,
+      });
+    }
+  });
+
+  // Smart Clipboard reactions (#HEX color & Unix timestamp)
+  await listen<ClipboardReactionPayload>("clipboard-reaction", (event) => {
+    if (!settings.clipboardHelper || settings.dnd || breakPhase !== "working") return;
+    const { kind, display, hexColor } = event.payload;
+    const s = t();
+    if (kind === "color" && hexColor) {
+      setTemporaryMood("wink", 2200);
+      spawnParticle("🎨", hexColor);
+      showBubble({
+        kind: "chat",
+        badge: s.clipColorBadge,
+        text: hexColor,
+        swatchColor: hexColor,
+        autoHideMs: 3800,
+      });
+    } else if (kind === "timestamp") {
+      const sec = Number(display);
+      if (Number.isFinite(sec)) {
+        const dt = new Date(sec * 1000);
+        const formatted = new Intl.DateTimeFormat(
+          settings.language === "en" ? "en-US" : "ru-RU",
+          { dateStyle: "medium", timeStyle: "medium" }
+        ).format(dt);
+        setTemporaryMood("thinking", 2200);
+        showBubble({
+          kind: "chat",
+          badge: s.clipTimestampBadge,
+          text: formatted,
+          autoHideMs: 4400,
+        });
+      }
+    }
+  });
+
+  // Live achievements / accessory sync from Settings window
+  await listen<AchievementsData>("achievements-updated", (event) => {
+    achievements = {
+      stats: { ...DEFAULT_ACHIEVEMENTS.stats, ...event.payload.stats },
+      unlocked: event.payload.unlocked ?? [],
+      equippedAccessory: event.payload.equippedAccessory ?? null,
+    };
   });
 
   await listen<WinNotification>("win-notification", (event) => {

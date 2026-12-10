@@ -60,6 +60,18 @@
             <span class="sidebar__item-text" data-i18n="navSystem">Экран и система</span>
           </button>
 
+          <button class="nav-item sidebar__item" data-tab="achievements" type="button">
+            <svg class="sidebar__item-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
+              <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
+              <path d="M4 22h16" />
+              <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
+              <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
+              <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
+            </svg>
+            <span class="sidebar__item-text" data-i18n="navAchievements">Ачивки и фишки</span>
+          </button>
+
           <button class="nav-item sidebar__item" data-tab="updates" type="button">
             <svg class="sidebar__item-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
@@ -394,6 +406,96 @@
                   Вернуть в центр экрана
                 </button>
               </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- TAB: ACHIEVEMENTS & EXTRAS -->
+        <section id="tab-achievements" class="tab-panel">
+          <header class="page-header">
+            <h1 class="page-header__title" data-i18n="achievementsTitle">Ачивки и аксессуары</h1>
+            <p class="page-header__subtitle" data-i18n="achievementsSubtitle">
+              Открывай пиксельные аксессуары за привычки за ПК и надевай их поверх любого скина.
+            </p>
+          </header>
+
+          <section class="base-card">
+            <header class="base-card__header">
+              <div class="base-card__heading">
+                <h3 class="base-card__title" data-i18n="achievementsTitle">Ачивки и аксессуары</h3>
+              </div>
+              <div class="base-card__actions">
+                <button id="btn-unequip-acc" class="base-button base-button--secondary" type="button" data-i18n="accNone">
+                  Без аксессуара
+                </button>
+              </div>
+            </header>
+            <div class="base-card__body">
+              <div id="achievements-grid" class="ach-grid"></div>
+            </div>
+          </section>
+
+          <section class="base-card">
+            <header class="base-card__header">
+              <div class="base-card__heading">
+                <h3 class="base-card__title" data-i18n="featuresCardTitle">Умные фишки</h3>
+              </div>
+            </header>
+            <div class="base-card__body">
+              <label class="switch-row switch-row--first">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="miniPlayerTitle">Мини-плеер при наведении</span>
+                  <span class="switch-row__desc" data-i18n="miniPlayerDesc">Показывает название трека и кнопки ⏮ ⏯ ⏭ при наведении на помощника</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="mini-player-enabled" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
+
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="audioReactiveTitle">Реакция на реальный бит музыки</span>
+                  <span class="switch-row__desc" data-i18n="audioReactiveDesc">Помощник прыгает в такт системному звуку и рисует пиксельный эквалайзер</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="audio-reactive" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
+
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="dropToTrashTitle">Корзина по перетаскиванию (Drop Zone)</span>
+                  <span class="switch-row__desc" data-i18n="dropToTrashDesc">Перетащи файл на помощника, чтобы отправить его в Корзину (а .json — примерить скин)</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="drop-to-trash" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
+
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="watcherTitle">Караульный загрузок и процессов</span>
+                  <span class="switch-row__desc" data-i18n="watcherDesc">Следит за долгими загрузками и тяжёлыми процессами (FFmpeg, Blender, Cargo и др.)</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="watcher-enabled" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
+
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title" data-i18n="clipboardHelperTitle">Подсказки для буфера обмена</span>
+                  <span class="switch-row__desc" data-i18n="clipboardHelperDesc">Показывает цвет при копировании #HEX и дату при копировании Unix timestamp</span>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="clipboard-helper" class="switch__input" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </span>
+              </label>
             </div>
           </section>
         </section>

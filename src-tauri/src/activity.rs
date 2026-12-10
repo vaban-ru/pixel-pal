@@ -25,13 +25,19 @@ pub struct ActivityPayload {
     pub is_cleaning: bool,
     pub app_name: String,
     pub window_title: String,
+    pub media_title: String,
+    pub media_artist: String,
+    pub media_playing: bool,
+    pub has_media_session: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct MediaInfo {
+    has_session: bool,
     playing: bool,
     source_app: String,
     title: String,
+    artist: String,
 }
 
 /// Virtual-key codes that correspond to typing (letters, digits, space, enter, backspace, punctuation).
@@ -192,6 +198,10 @@ impl ActivityTracker {
             is_cleaning,
             app_name,
             window_title,
+            media_title: self.cached_media.title.clone(),
+            media_artist: self.cached_media.artist.clone(),
+            media_playing: self.cached_media.playing,
+            has_media_session: self.cached_media.has_session,
         }
     }
 }
@@ -219,11 +229,16 @@ fn query_playing_media() -> MediaInfo {
         return MediaInfo::default();
     };
 
+    let mut fallback_paused: Option<MediaInfo> = None;
+
     // Prefer the current session; fall back to scanning all sessions for any Playing session
     if let Ok(session) = manager.GetCurrentSession() {
         if let Some(info) = inspect_media_session(&session) {
             if info.playing {
                 return info;
+            }
+            if !info.title.is_empty() {
+                fallback_paused = Some(info);
             }
         }
     }
@@ -236,12 +251,15 @@ fn query_playing_media() -> MediaInfo {
                     if info.playing {
                         return info;
                     }
+                    if fallback_paused.is_none() && !info.title.is_empty() {
+                        fallback_paused = Some(info);
+                    }
                 }
             }
         }
     }
 
-    MediaInfo::default()
+    fallback_paused.unwrap_or_default()
 }
 
 fn inspect_media_session(
@@ -250,7 +268,8 @@ fn inspect_media_session(
     let pb = session.GetPlaybackInfo().ok()?;
     let status = pb.PlaybackStatus().ok()?;
     let playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    if !playing {
+    let paused = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
+    if !playing && !paused {
         return None;
     }
     let source_app = session
@@ -258,19 +277,78 @@ fn inspect_media_session(
         .map(|s| s.to_string_lossy())
         .unwrap_or_default();
 
-    let title = session
+    let props = session
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|op| op.get().ok())
-        .and_then(|props| props.Title().ok())
+        .and_then(|op| op.get().ok());
+
+    let title = props
+        .as_ref()
+        .and_then(|p| p.Title().ok())
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+
+    let artist = props
+        .as_ref()
+        .and_then(|p| p.Artist().ok())
         .map(|s| s.to_string_lossy())
         .unwrap_or_default();
 
     Some(MediaInfo {
+        has_session: true,
         playing,
         source_app,
         title,
+        artist,
     })
+}
+
+pub fn control_media(action: &str) -> Result<(), String> {
+    let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .map_err(|e| e.to_string())?;
+    let manager = op.get().map_err(|e| e.to_string())?;
+
+    // Find playing session first, else current session, else first available session
+    let mut target = manager.GetCurrentSession().ok();
+    if let Ok(sessions) = manager.GetSessions() {
+        let count = sessions.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(s) = sessions.GetAt(i) {
+                if let Ok(pb) = s.GetPlaybackInfo() {
+                    if pb.PlaybackStatus().ok()
+                        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    {
+                        target = Some(s);
+                        break;
+                    }
+                }
+                if target.is_none() {
+                    target = Some(s);
+                }
+            }
+        }
+    }
+
+    let Some(session) = target else {
+        return Err("No active media session".to_string());
+    };
+
+    match action {
+        "prev" => {
+            let op = session.TrySkipPreviousAsync().map_err(|e| e.to_string())?;
+            let _ = op.get();
+        }
+        "next" => {
+            let op = session.TrySkipNextAsync().map_err(|e| e.to_string())?;
+            let _ = op.get();
+        }
+        "toggle" => {
+            let op = session.TryTogglePlayPauseAsync().map_err(|e| e.to_string())?;
+            let _ = op.get();
+        }
+        _ => return Err(format!("Unknown media action: {action}")),
+    }
+    Ok(())
 }
 
 fn get_foreground_app() -> (String, String) {

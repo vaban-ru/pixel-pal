@@ -3,10 +3,20 @@ import { listen } from "@tauri-apps/api/event";
 import { renderSkinToCanvas, SKIN_PROMPT, validateSkinJson } from "./skinEngine";
 import { loadAllSkins } from "./skins";
 import { getStrings } from "./i18n";
-import type { AppLanguage, AppSettings, CompanionMood, SkinJson, SkinRecord } from "./types";
+import { ACHIEVEMENTS, DEFAULT_ACHIEVEMENTS } from "./achievements";
+import type {
+  AccessoryId,
+  AchievementsData,
+  AppLanguage,
+  AppSettings,
+  CompanionMood,
+  SkinJson,
+  SkinRecord,
+} from "./types";
 
 let settings: AppSettings;
 let skins: SkinRecord[] = [];
+let achievements: AchievementsData = structuredClone(DEFAULT_ACHIEVEMENTS);
 let draftSkin: SkinJson | null = null;
 let previewMood: CompanionMood = "neutral";
 
@@ -137,6 +147,14 @@ const followCursor = document.getElementById("follow-cursor") as HTMLInputElemen
 const hideFullscreen = document.getElementById("hide-fullscreen") as HTMLInputElement;
 const autostart = document.getElementById("autostart") as HTMLInputElement;
 
+const miniPlayerEnabled = document.getElementById("mini-player-enabled") as HTMLInputElement;
+const audioReactive = document.getElementById("audio-reactive") as HTMLInputElement;
+const dropToTrash = document.getElementById("drop-to-trash") as HTMLInputElement;
+const watcherEnabled = document.getElementById("watcher-enabled") as HTMLInputElement;
+const clipboardHelper = document.getElementById("clipboard-helper") as HTMLInputElement;
+const achievementsGrid = document.getElementById("achievements-grid") as HTMLDivElement;
+const btnUnequipAcc = document.getElementById("btn-unequip-acc") as HTMLButtonElement;
+
 async function commitSettings(patch: Partial<AppSettings>) {
   settings = { ...settings, ...patch };
   syncFormFromSettings();
@@ -181,7 +199,113 @@ function syncFormFromSettings() {
   hideFullscreen.checked = settings.hideInFullscreen;
   autostart.checked = settings.autostart;
 
+  miniPlayerEnabled.checked = settings.miniPlayerEnabled !== false;
+  audioReactive.checked = settings.audioReactive !== false;
+  dropToTrash.checked = settings.dropToTrash !== false;
+  watcherEnabled.checked = settings.watcherEnabled !== false;
+  clipboardHelper.checked = settings.clipboardHelper !== false;
+
   renderSkinGrid();
+  renderAchievementsGrid();
+}
+
+function renderAchievementsGrid() {
+  if (!achievementsGrid) return;
+  const lang = getLang();
+  const s = t();
+  const activeSkinObj =
+    skins.find((sk) => sk.id === settings?.activeSkinId)?.skin ?? skins[0]?.skin;
+
+  achievementsGrid.innerHTML = "";
+  for (const def of ACHIEVEMENTS) {
+    const unlocked = achievements.unlocked.includes(def.id);
+    const equipped = achievements.equippedAccessory === def.accessory;
+    const cur = def.getCurrent(achievements.stats);
+    const pct = Math.min(100, Math.round((cur / def.target) * 100));
+
+    const card = document.createElement("div");
+    card.className = `ach-card${unlocked ? " unlocked" : ""}${equipped ? " equipped" : ""}`;
+
+    const top = document.createElement("div");
+    top.className = "ach-top";
+
+    const c = document.createElement("canvas");
+    c.className = "ach-preview";
+    c.width = 124;
+    c.height = 116;
+    if (activeSkinObj) {
+      const cctx = c.getContext("2d")!;
+      renderSkinToCanvas(
+        cctx,
+        activeSkinObj,
+        {
+          mood: unlocked ? "happy" : "neutral",
+          blinking: false,
+          talkPhase: 0,
+          gazeX: 0,
+          gazeY: 0,
+          bobY: 0,
+          shakeX: 0,
+          equippedAccessory: def.accessory,
+        },
+        c.width,
+        c.height
+      );
+    }
+
+    const info = document.createElement("div");
+    info.className = "ach-info";
+    info.innerHTML = `
+      <div class="ach-title"><span>${def.icon}</span><span>${def.title[lang]}</span></div>
+      <div class="ach-acc">${def.accessoryName[lang]}</div>
+    `;
+
+    top.appendChild(c);
+    top.appendChild(info);
+
+    const desc = document.createElement("div");
+    desc.className = "ach-desc";
+    desc.textContent = def.desc[lang];
+
+    const prog = document.createElement("div");
+    prog.className = "ach-progress";
+    prog.innerHTML = `
+      <div class="ach-progress-row">
+        <span>${def.formatProgress(cur, def.target, lang)}</span>
+        <span>${pct}%</span>
+      </div>
+      <div class="ach-bar"><div class="ach-fill" style="width:${pct}%"></div></div>
+    `;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `base-button ${
+      equipped ? "base-button--primary" : "base-button--secondary"
+    } full`;
+    btn.disabled = !unlocked;
+    btn.textContent = !unlocked ? s.accLocked : equipped ? s.accEquipped : s.accEquip;
+    btn.addEventListener("click", async () => {
+      if (!unlocked) return;
+      const nextAcc: AccessoryId | null = equipped ? null : def.accessory;
+      try {
+        achievements = await invoke<AchievementsData>("equip_accessory", {
+          accessoryId: nextAcc,
+        });
+        renderAchievementsGrid();
+        showToast(
+          nextAcc ? s.toastAccessoryEquipped(def.accessoryName[lang]) : s.toastAccessoryRemoved
+        );
+      } catch (err) {
+        showToast(`${s.toastSaveError}: ${String(err)}`);
+      }
+    });
+
+    card.appendChild(top);
+    card.appendChild(desc);
+    card.appendChild(prog);
+    card.appendChild(btn);
+    achievementsGrid.appendChild(card);
+  }
 }
 
 function renderSkinGrid() {
@@ -501,6 +625,32 @@ autostart.addEventListener("change", () =>
   void commitSettings({ autostart: autostart.checked })
 );
 
+miniPlayerEnabled.addEventListener("change", () =>
+  void commitSettings({ miniPlayerEnabled: miniPlayerEnabled.checked })
+);
+audioReactive.addEventListener("change", () =>
+  void commitSettings({ audioReactive: audioReactive.checked })
+);
+dropToTrash.addEventListener("change", () =>
+  void commitSettings({ dropToTrash: dropToTrash.checked })
+);
+watcherEnabled.addEventListener("change", () =>
+  void commitSettings({ watcherEnabled: watcherEnabled.checked })
+);
+clipboardHelper.addEventListener("change", () =>
+  void commitSettings({ clipboardHelper: clipboardHelper.checked })
+);
+
+btnUnequipAcc?.addEventListener("click", async () => {
+  try {
+    achievements = await invoke<AchievementsData>("equip_accessory", { accessoryId: null });
+    renderAchievementsGrid();
+    showToast(t().toastAccessoryRemoved);
+  } catch (err) {
+    showToast(`${t().toastSaveError}: ${String(err)}`);
+  }
+});
+
 document.getElementById("btn-test-break")?.addEventListener("click", () => {
   void invoke("trigger_test_break", { escalated: false });
 });
@@ -590,8 +740,15 @@ async function init() {
   try {
     settings = await invoke<AppSettings>("get_settings");
     skins = await loadAllSkins();
+    const loadedAch = await invoke<AchievementsData>("get_achievements");
+    achievements = {
+      stats: { ...DEFAULT_ACHIEVEMENTS.stats, ...loadedAch.stats },
+      unlocked: loadedAch.unlocked ?? [],
+      equippedAccessory: loadedAch.equippedAccessory ?? null,
+    };
     syncFormFromSettings();
     renderSkinGrid();
+    renderAchievementsGrid();
   } catch (err) {
     console.error("Failed to initialize settings window:", err);
   }
@@ -604,6 +761,16 @@ async function init() {
   await listen("skins-updated", async () => {
     skins = await loadAllSkins();
     renderSkinGrid();
+    renderAchievementsGrid();
+  });
+
+  await listen<AchievementsData>("achievements-updated", (event) => {
+    achievements = {
+      stats: { ...DEFAULT_ACHIEVEMENTS.stats, ...event.payload.stats },
+      unlocked: event.payload.unlocked ?? [],
+      equippedAccessory: event.payload.equippedAccessory ?? null,
+    };
+    renderAchievementsGrid();
   });
 
   requestAnimationFrame(animatePreview);

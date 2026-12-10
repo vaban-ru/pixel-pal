@@ -43,6 +43,16 @@ pub struct AppSettings {
     pub ignored_apps: Vec<String>,
     pub pos_x: Option<i32>,
     pub pos_y: Option<i32>,
+    #[serde(default = "default_true")]
+    pub mini_player_enabled: bool,
+    #[serde(default = "default_true")]
+    pub audio_reactive: bool,
+    #[serde(default = "default_true")]
+    pub drop_to_trash: bool,
+    #[serde(default = "default_true")]
+    pub watcher_enabled: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_helper: bool,
 }
 
 impl Default for AppSettings {
@@ -69,6 +79,11 @@ impl Default for AppSettings {
             ignored_apps: vec![],
             pos_x: None,
             pos_y: None,
+            mini_player_enabled: true,
+            audio_reactive: true,
+            drop_to_trash: true,
+            watcher_enabled: true,
+            clipboard_helper: true,
         }
     }
 }
@@ -77,6 +92,38 @@ impl Default for AppSettings {
 pub struct CustomSkinEntry {
     pub id: String,
     pub raw_json: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AchievementStats {
+    #[serde(default)]
+    pub night_work_sec: u64,
+    #[serde(default)]
+    pub music_sec: u64,
+    #[serde(default)]
+    pub clean_count: u64,
+    #[serde(default)]
+    pub vibe_sec: u64,
+    #[serde(default)]
+    pub breaks_taken: u64,
+    #[serde(default)]
+    pub total_active_sec: u64,
+    #[serde(default)]
+    pub drops_eaten: u64,
+    #[serde(default)]
+    pub watches_completed: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AchievementsData {
+    #[serde(default)]
+    pub stats: AchievementStats,
+    #[serde(default)]
+    pub unlocked: Vec<String>,
+    #[serde(default)]
+    pub equipped_accessory: Option<String>,
 }
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -170,5 +217,24 @@ pub fn delete_custom_skin(app: &AppHandle, id: &str) -> Result<(), String> {
     if path.exists() {
         fs::remove_file(path).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub fn load_achievements(app: &AppHandle) -> AchievementsData {
+    let Ok(dir) = data_dir(app) else {
+        return AchievementsData::default();
+    };
+    let path = dir.join("achievements.json");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AchievementsData>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_achievements(app: &AppHandle, data: &AchievementsData) -> Result<(), String> {
+    let dir = data_dir(app)?;
+    let path = dir.join("achievements.json");
+    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())?;
     Ok(())
 }

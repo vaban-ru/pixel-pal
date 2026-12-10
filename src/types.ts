@@ -22,6 +22,11 @@ export interface AppSettings {
   ignoredApps: string[];
   posX: number | null;
   posY: number | null;
+  miniPlayerEnabled: boolean;
+  audioReactive: boolean;
+  dropToTrash: boolean;
+  watcherEnabled: boolean;
+  clipboardHelper: boolean;
 }
 
 export interface WinNotification {
@@ -104,6 +109,61 @@ export interface ActivityState {
   isCleaning: boolean;
   appName: string;
   windowTitle: string;
+  mediaTitle: string;
+  mediaArtist: string;
+  mediaPlaying: boolean;
+  hasMediaSession: boolean;
+}
+
+export interface AudioBeatPayload {
+  level: number;
+  bass: number;
+  beat: boolean;
+  spike: boolean;
+  bands: [number, number, number, number, number];
+}
+
+export interface WatcherStatusPayload {
+  active: boolean;
+  kind: "download" | "process" | "";
+  name: string;
+}
+
+export interface WatcherDonePayload {
+  kind: "download" | "process";
+  name: string;
+}
+
+export interface ClipboardReactionPayload {
+  kind: "color" | "timestamp";
+  raw: string;
+  display: string;
+  hexColor: string | null;
+}
+
+export type AccessoryId =
+  | "night_cap"
+  | "crown"
+  | "gold_headphones"
+  | "deal_glasses"
+  | "halo"
+  | "top_hat";
+
+export interface AchievementStats {
+  nightWorkSec: number;
+  musicSec: number;
+  cleanCount: number;
+  vibeSec: number;
+  breaksTaken: number;
+  totalActiveSec: number;
+  dropsEaten: number;
+  watchesCompleted: number;
+}
+
+export interface AchievementsData {
+  stats: AchievementStats;
+  unlocked: string[];
+  equippedAccessory: AccessoryId | null;
 }
 
 export type CompanionMood =

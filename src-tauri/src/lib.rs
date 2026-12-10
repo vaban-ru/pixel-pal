@@ -1,18 +1,28 @@
 mod activity;
+mod audio_beat;
 mod notifications;
 mod storage;
 mod updater;
+mod watcher;
 mod win_monitor;
 
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{AppSettings, CustomSkinEntry};
+use storage::{AchievementsData, AppSettings, CustomSkinEntry};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent};
+use tauri::{
+    AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent,
+};
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::{
+    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+    SHFILEOPSTRUCTW,
+};
 
 struct AppState {
     settings: Arc<Mutex<AppSettings>>,
@@ -206,6 +216,87 @@ fn set_bubble_visible(state: State<'_, AppState>, visible: bool) {
 #[tauri::command]
 fn set_dragging(state: State<'_, AppState>, dragging: bool) {
     state.is_dragging.store(dragging, Ordering::Relaxed);
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkinDroppedPayload {
+    file_name: String,
+    raw_json: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FilesTrashedPayload {
+    count: usize,
+    first_name: String,
+}
+
+fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let mut wide_list: Vec<u16> = Vec::new();
+    let mut count = 0usize;
+    for p in paths {
+        if !p.exists() {
+            continue;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        wide_list.extend(p.as_os_str().encode_wide());
+        wide_list.push(0);
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    // Double null terminator required by SHFileOperationW
+    wide_list.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide_list.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res != 0 {
+        return Err(format!("SHFileOperationW failed with code {res}"));
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn media_control(action: String) -> Result<(), String> {
+    activity::control_media(&action)
+}
+
+#[tauri::command]
+fn get_achievements(app: AppHandle) -> AchievementsData {
+    storage::load_achievements(&app)
+}
+
+#[tauri::command]
+fn save_achievements(app: AppHandle, data: AchievementsData) -> Result<AchievementsData, String> {
+    storage::save_achievements(&app, &data)?;
+    let _ = app.emit("achievements-updated", &data);
+    Ok(data)
+}
+
+#[tauri::command]
+fn equip_accessory(
+    app: AppHandle,
+    accessory_id: Option<String>,
+) -> Result<AchievementsData, String> {
+    let mut data = storage::load_achievements(&app);
+    data.equipped_accessory = accessory_id;
+    storage::save_achievements(&app, &data)?;
+    let _ = app.emit("achievements-updated", &data);
+    Ok(data)
 }
 
 #[tauri::command]
@@ -459,6 +550,71 @@ pub fn run() {
                     let _ = win.center();
                 }
                 let _ = win.show();
+
+                // Native Drag & Drop onto the companion window (Drop Zone)
+                let drop_handle = handle.clone();
+                let drop_settings = setup_settings.clone();
+                win.on_window_event(move |event| {
+                    if let WindowEvent::DragDrop(dd) = event {
+                        match dd {
+                            DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
+                                let _ = drop_handle.emit("file-drag-over", true);
+                            }
+                            DragDropEvent::Leave => {
+                                let _ = drop_handle.emit("file-drag-over", false);
+                            }
+                            DragDropEvent::Drop { paths, .. } => {
+                                let _ = drop_handle.emit("file-drag-over", false);
+                                if paths.is_empty() {
+                                    return;
+                                }
+                                // If a single .json file is dropped, try loading it as a skin
+                                if paths.len() == 1
+                                    && paths[0]
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("json"))
+                                        .unwrap_or(false)
+                                {
+                                    if let Ok(raw_json) = std::fs::read_to_string(&paths[0]) {
+                                        let file_name = paths[0]
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("skin.json")
+                                            .to_string();
+                                        let _ = drop_handle.emit(
+                                            "skin-file-dropped",
+                                            SkinDroppedPayload {
+                                                file_name,
+                                                raw_json,
+                                            },
+                                        );
+                                        return;
+                                    }
+                                }
+                                // Otherwise move dropped files safely to the Recycle Bin (if enabled)
+                                let drop_to_trash =
+                                    drop_settings.lock().unwrap().drop_to_trash;
+                                if drop_to_trash {
+                                    let first_name = paths[0]
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("file")
+                                        .to_string();
+                                    if let Ok(count) = move_files_to_recycle_bin(paths) {
+                                        if count > 0 {
+                                            let _ = drop_handle.emit(
+                                                "files-trashed",
+                                                FilesTrashedPayload { count, first_name },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
             }
 
             // Hide settings window on close instead of destroying it
@@ -475,11 +631,13 @@ pub fn run() {
             setup_tray(&handle, setup_settings.clone(), setup_hidden.clone())?;
             spawn_system_monitor(
                 handle.clone(),
-                setup_settings,
+                setup_settings.clone(),
                 setup_hidden,
                 setup_bubble,
                 setup_dragging,
             );
+            audio_beat::spawn_audio_beat_monitor(handle.clone(), setup_settings.clone());
+            watcher::spawn_watcher(handle.clone(), setup_settings);
             notifications::spawn_notification_watcher(handle);
 
             Ok(())
@@ -499,6 +657,10 @@ pub fn run() {
             reset_break_timer,
             set_bubble_visible,
             set_dragging,
+            media_control,
+            get_achievements,
+            save_achievements,
+            equip_accessory,
             get_app_version,
             check_for_updates,
             install_update,
