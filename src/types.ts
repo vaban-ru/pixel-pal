@@ -4,6 +4,7 @@ export interface AppSettings {
   language: AppLanguage;
   autoCheckUpdates: boolean;
   replaceWindowsToasts: boolean;
+  bubbleFontSize: number;
   activeSkinId: string;
   scale: number;
   opacity: number;

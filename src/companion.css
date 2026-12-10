@@ -27,12 +27,13 @@ body {
 }
 
 .bubble {
+  --bubble-font-size: 13px;
   position: absolute;
   bottom: 58%;
   left: 50%;
   transform: translateX(-50%);
-  width: calc(100% - 20px);
-  max-width: 280px;
+  width: calc(100% - 18px);
+  max-width: calc(100% - 18px);
   background: rgba(18, 22, 31, 0.93);
   color: #f1f5f9;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -80,14 +81,14 @@ body {
 }
 
 .bubble-badge {
-  font-size: 11px;
+  font-size: calc(var(--bubble-font-size) * 0.85);
   font-weight: 600;
   letter-spacing: 0.02em;
   color: #7dd3fc;
   background: rgba(125, 211, 252, 0.12);
   padding: 2px 7px;
   border-radius: 999px;
-  max-width: 210px;
+  max-width: 82%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -113,11 +114,11 @@ body {
 }
 
 .bubble-text {
-  font-size: 12.5px;
+  font-size: var(--bubble-font-size);
   line-height: 1.35;
   color: #e2e8f0;
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
@@ -138,8 +139,9 @@ body {
   flex: 1;
   border: none;
   border-radius: 8px;
-  padding: 5px 8px;
-  font-size: 11.5px;
+  padding: 6px 8px;
+  font-size: calc(var(--bubble-font-size) * 0.9);
+  line-height: 1;
   font-weight: 600;
   cursor: pointer;
   transition: transform 0.1s ease, background 0.15s ease;

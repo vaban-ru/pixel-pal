@@ -129,6 +129,8 @@ const ignoredApps = document.getElementById("ignored-apps") as HTMLInputElement;
 
 const scaleRange = document.getElementById("scale-range") as HTMLInputElement;
 const scaleVal = document.getElementById("scale-val") as HTMLSpanElement;
+const bubbleFontRange = document.getElementById("bubble-font-range") as HTMLInputElement;
+const bubbleFontVal = document.getElementById("bubble-font-val") as HTMLSpanElement;
 const opacityRange = document.getElementById("opacity-range") as HTMLInputElement;
 const opacityVal = document.getElementById("opacity-val") as HTMLSpanElement;
 const followCursor = document.getElementById("follow-cursor") as HTMLInputElement;
@@ -170,6 +172,9 @@ function syncFormFromSettings() {
 
   scaleRange.value = String(settings.scale);
   scaleVal.textContent = `${Math.round(settings.scale * 100)}%`;
+  const bf = settings.bubbleFontSize || 13;
+  bubbleFontRange.value = String(bf);
+  bubbleFontVal.textContent = `${bf} px`;
   opacityRange.value = String(settings.opacity);
   opacityVal.textContent = `${Math.round(settings.opacity * 100)}%`;
   followCursor.checked = settings.followCursor;
@@ -238,7 +243,7 @@ function renderSkinGrid() {
       delBtn.className = "skin-card-del";
       delBtn.type = "button";
       delBtn.title = t().skinDeleteTitle;
-      delBtn.textContent = "×";
+      delBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
       delBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         openDeleteModal(rec);
@@ -468,6 +473,13 @@ scaleRange.addEventListener("input", () => {
 });
 scaleRange.addEventListener("change", () =>
   void commitSettings({ scale: Number(scaleRange.value) })
+);
+
+bubbleFontRange.addEventListener("input", () => {
+  bubbleFontVal.textContent = `${bubbleFontRange.value} px`;
+});
+bubbleFontRange.addEventListener("change", () =>
+  void commitSettings({ bubbleFontSize: Number(bubbleFontRange.value) })
 );
 
 opacityRange.addEventListener("input", () => {

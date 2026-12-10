@@ -87,6 +87,7 @@ fn update_settings(
     updated.break_interval_min = updated.break_interval_min.clamp(1, 240);
     updated.idle_reset_min = updated.idle_reset_min.clamp(1, 60);
     updated.escalate_after_min = updated.escalate_after_min.clamp(1, 60);
+    updated.bubble_font_size = updated.bubble_font_size.clamp(10, 22);
 
     storage::save_settings(&app, &updated)?;
     {

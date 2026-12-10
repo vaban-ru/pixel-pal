@@ -11,6 +11,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bubble_font_size() -> u32 {
+    13
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -20,6 +24,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub replace_windows_toasts: bool,
+    #[serde(default = "default_bubble_font_size")]
+    pub bubble_font_size: u32,
     pub active_skin_id: String,
     pub scale: f64,
     pub opacity: f64,
@@ -45,6 +51,7 @@ impl Default for AppSettings {
             language: default_language(),
             auto_check_updates: true,
             replace_windows_toasts: false,
+            bubble_font_size: default_bubble_font_size(),
             active_skin_id: "clawd".to_string(),
             scale: 1.0,
             opacity: 1.0,

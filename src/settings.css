@@ -414,17 +414,22 @@ body {
 
 .skin-card-export,
 .skin-card-del {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border-radius: var(--radius-full);
   border: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
-  line-height: 1;
+  line-height: 0;
   cursor: pointer;
   transition: background-color 150ms ease, color 150ms ease;
+}
+
+.skin-card-export svg,
+.skin-card-del svg {
+  display: block;
 }
 
 .skin-card-export {
@@ -440,7 +445,6 @@ body {
 .skin-card-del {
   background: var(--danger-soft);
   color: var(--danger);
-  font-size: 15px;
 }
 
 .skin-card-del:hover {
@@ -584,11 +588,12 @@ body {
   justify-content: center;
   gap: 8px;
   height: var(--ctl);
-  padding: 0 16px;
+  padding: 0 16px 1px;
   border: 1px solid transparent;
   border-radius: var(--radius-full);
   font-family: var(--font-sans);
   font-size: 13.5px;
+  line-height: 1;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;

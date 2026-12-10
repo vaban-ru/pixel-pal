@@ -34,6 +34,7 @@ let settings: AppSettings = {
   language: "ru",
   autoCheckUpdates: true,
   replaceWindowsToasts: false,
+  bubbleFontSize: 13,
   activeSkinId: "clawd",
   scale: 1.0,
   opacity: 1.0,
@@ -346,6 +347,8 @@ function applySettings(next: AppSettings) {
   settings = { ...next, language: next.language === "en" ? "en" : "ru" };
   applyCompanionLanguage();
   stageEl.style.opacity = String(Math.max(0.25, Math.min(1, settings.opacity)));
+  const fontSize = Math.max(10, Math.min(22, settings.bubbleFontSize || 13));
+  bubbleEl.style.setProperty("--bubble-font-size", `${fontSize}px`);
   const found = allSkins.find((s) => s.id === settings.activeSkinId);
   activeSkin = found ? found.skin : allSkins[0].skin;
   if (!settings.followCursor || settings.dnd) {
