@@ -191,6 +191,8 @@ pub struct LayeredSurface {
     dib_byte_len: usize,
     /// Optional cached D2D bitmap for nearest-neighbor blitting of a dynamic sprite buffer.
     sprite_bmp: Option<(u32, u32, ID2D1Bitmap)>,
+    /// Optional immutable background bitmap (uploaded once, e.g. frozen desktop in screenshot editor).
+    static_bg: Option<(u32, u32, ID2D1Bitmap)>,
 }
 
 impl LayeredSurface {
@@ -259,6 +261,7 @@ impl LayeredSurface {
                 dib_bits: bits_ptr as *mut u8,
                 dib_byte_len: (w as usize) * (h as usize) * 4,
                 sprite_bmp: None,
+                static_bg: None,
             })
         }
     }
@@ -282,6 +285,64 @@ impl LayeredSurface {
                 b: 0.0,
                 a: 0.0,
             }));
+        }
+    }
+
+    pub fn begin_draw_no_clear(&self) {
+        unsafe {
+            self.rt.BeginDraw();
+        }
+    }
+
+    /// Uploads an immutable PBGRA32 image once into a cached D2D bitmap (0 copy per frame thereafter).
+    pub fn upload_static_bg(&mut self, src_w: u32, src_h: u32, pbgra: &[u8]) {
+        if src_w == 0 || src_h == 0 || pbgra.len() < (src_w as usize * src_h as usize * 4) {
+            return;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            if let Ok(bmp) = self.rt.CreateBitmap(
+                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                    width: src_w,
+                    height: src_h,
+                },
+                Some(pbgra.as_ptr() as *const _),
+                src_w * 4,
+                &props,
+            ) {
+                self.static_bg = Some((src_w, src_h, bmp));
+            }
+        }
+    }
+
+    /// Blits only the sub-rectangle `(x, y, w, h)` of the cached static background (1:1 pixels).
+    pub fn draw_static_bg_rect(&self, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if let Some((_, _, ref bmp)) = self.static_bg {
+            let rc = D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+            unsafe {
+                self.rt.DrawBitmap(
+                    bmp,
+                    Some(&rc),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    Some(&rc),
+                );
+            }
         }
     }
 
@@ -815,10 +876,52 @@ impl LayeredSurface {
         }
     }
 
+    /// Finishes drawing and copies ONLY the dirty rectangle `(rx, ry, rw, rh)` from WIC into the GDI DIBSection.
+    pub fn end_draw_to_dib_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> Result<(), String> {
+        unsafe {
+            self.rt
+                .EndDraw(None, None)
+                .map_err(|e| format!("D2D EndDraw failed: {e}"))?;
+            let x0 = rx.clamp(0, self.width);
+            let y0 = ry.clamp(0, self.height);
+            let x1 = (rx + rw).clamp(x0, self.width);
+            let y1 = (ry + rh).clamp(y0, self.height);
+            let cw = x1 - x0;
+            let ch = y1 - y0;
+            if cw <= 0 || ch <= 0 {
+                return Ok(());
+            }
+            let rc = WICRect {
+                X: x0,
+                Y: y0,
+                Width: cw,
+                Height: ch,
+            };
+            let stride = (self.width * 4) as u32;
+            let start_off = ((y0 as usize) * (self.width as usize) + (x0 as usize)) * 4;
+            let remaining = self.dib_byte_len.saturating_sub(start_off);
+            let slice = std::slice::from_raw_parts_mut(self.dib_bits.add(start_off), remaining);
+            self.wic_bmp
+                .CopyPixels(&rc, stride, slice)
+                .map_err(|e| format!("WIC CopyPixels(rect) failed: {e}"))?;
+            Ok(())
+        }
+    }
+
     /// Copies the DIB to a normal window DC (used for Screenshot Editor WM_PAINT).
     pub fn blit_to_dc(&self, hdc: HDC) {
         unsafe {
             let _ = BitBlt(hdc, 0, 0, self.width, self.height, self.mem_dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    /// Copies only the invalidated sub-rectangle of the DIB to a normal window DC.
+    pub fn blit_rect_to_dc(&self, hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        unsafe {
+            let _ = BitBlt(hdc, x, y, w, h, self.mem_dc, x, y, SRCCOPY);
         }
     }
 

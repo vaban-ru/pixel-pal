@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
@@ -183,6 +183,11 @@ struct ShotState {
 
     ui_hits: Vec<UiHit>,
     custom_colors: [COLORREF; 16],
+
+    // Coalesced dirty-rect rendering (zero 25MB full-screen re-uploads during drag!)
+    full_dirty: bool,
+    dirty_rect: Option<[i32; 4]>,
+    last_overlay_bounds: Option<[i32; 4]>,
 }
 
 thread_local! {
@@ -206,7 +211,8 @@ pub fn open_editor(
     }
 
     let d2d = D2dContext::new()?;
-    let surface = LayeredSurface::new(&d2d, capture.width, capture.height)?;
+    let mut surface = LayeredSurface::new(&d2d, capture.width, capture.height)?;
+    surface.upload_static_bg(capture.width as u32, capture.height as u32, &capture.bgra);
     let init_ptr = (capture.cursor_x, capture.cursor_y);
 
     let initial_sel = if full_mode {
@@ -283,8 +289,11 @@ pub fn open_editor(
             typing_text: None,
             ui_hits: Vec::new(),
             custom_colors: [COLORREF(0x00FFFFFF); 16],
+            full_dirty: true,
+            dirty_rect: None,
+            last_overlay_bounds: None,
         });
-        st.redraw();
+        st.redraw_pending();
         SHOT_STATE.with(|cell| {
             *cell.borrow_mut() = Some(st);
         });
@@ -738,26 +747,130 @@ impl ShotState {
         [x0, y0, x1, y1]
     }
 
+    fn union_rect(a: Option<[i32; 4]>, b: [i32; 4]) -> [i32; 4] {
+        match a {
+            Some([ax0, ay0, ax1, ay1]) => [ax0.min(b[0]), ay0.min(b[1]), ax1.max(b[2]), ay1.max(b[3])],
+            None => b,
+        }
+    }
+
+    fn clamp_dirty(&self, r: [i32; 4]) -> [i32; 4] {
+        let x0 = r[0].clamp(0, self.capture.width);
+        let y0 = r[1].clamp(0, self.capture.height);
+        let x1 = r[2].clamp(x0, self.capture.width);
+        let y1 = r[3].clamp(y0, self.capture.height);
+        [x0, y0, x1, y1]
+    }
+
+    /// Estimates the bounding box of the current selection + handles + size badge + floating chrome.
+    fn estimate_overlay_bounds(&self) -> Option<[i32; 4]> {
+        let [x0, y0, x1, y1] = self.sel?;
+        let d = self.dpi_scale;
+        let sx0 = x0.min(x1);
+        let sy0 = y0.min(y1);
+        let sx1 = x0.max(x1);
+        let sy1 = y0.max(y1);
+        let pad = (16.0 * d).ceil() as i32;
+        let top_pad = (34.0 * d).ceil() as i32;
+        let mut bx0 = sx0 - pad;
+        let mut by0 = sy0 - top_pad;
+        let mut bx1 = sx1 + pad;
+        let mut by1 = sy1 + pad;
+
+        if self.drag_mode != DragMode::Selecting {
+            let tools_margin = (60.0 * d).ceil() as i32;
+            let tools_h = (420.0 * d).ceil() as i32;
+            let act_margin = (60.0 * d).ceil() as i32;
+            let pop_margin = if self.palette_open || self.sizes_open {
+                (170.0 * d).ceil() as i32
+            } else {
+                0
+            };
+            bx0 -= tools_margin + pop_margin;
+            bx1 += tools_margin + pop_margin;
+            by0 -= act_margin;
+            by1 = (sy1 + act_margin).max(sy0 + tools_h + pad);
+        }
+        Some(self.clamp_dirty([bx0, by0, bx1, by1]))
+    }
+
+    /// Schedules a coalesced WM_PAINT repaint covering `dirty` (never redraws synchronously in WM_MOUSEMOVE!).
+    fn schedule_repaint(&mut self, full: bool) {
+        if full || self.last_overlay_bounds.is_none() || self.sel.is_none() {
+            self.full_dirty = true;
+            self.dirty_rect = None;
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            return;
+        }
+        let mut region = self.last_overlay_bounds;
+        if let Some(cur) = self.estimate_overlay_bounds() {
+            region = Some(Self::union_rect(region, cur));
+        }
+        if let Some(r) = region {
+            let clamped = self.clamp_dirty(r);
+            self.dirty_rect = Some(Self::union_rect(self.dirty_rect, clamped));
+            let win_rc = RECT {
+                left: clamped[0],
+                top: clamped[1],
+                right: clamped[2],
+                bottom: clamped[3],
+            };
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, Some(&win_rc), false);
+            }
+        }
+    }
+
+    fn redraw_pending(&mut self) {
+        if self.full_dirty {
+            self.full_dirty = false;
+            self.dirty_rect = None;
+            self.redraw_region([0, 0, self.capture.width, self.capture.height]);
+        } else if let Some(r) = self.dirty_rect.take() {
+            let merged = match self.last_overlay_bounds {
+                Some(prev) => Self::union_rect(Some(r), prev),
+                None => r,
+            };
+            self.redraw_region(self.clamp_dirty(merged));
+        }
+    }
+
     fn redraw(&mut self) {
+        self.full_dirty = false;
+        self.dirty_rect = None;
+        self.redraw_region([0, 0, self.capture.width, self.capture.height]);
+    }
+
+    fn redraw_region(&mut self, dirty: [i32; 4]) {
+        let dx0 = dirty[0].clamp(0, self.capture.width);
+        let dy0 = dirty[1].clamp(0, self.capture.height);
+        let dx1 = dirty[2].clamp(dx0, self.capture.width);
+        let dy1 = dirty[3].clamp(dy0, self.capture.height);
+        let dw = dx1 - dx0;
+        let dh = dy1 - dy0;
+        if dw <= 0 || dh <= 0 {
+            return;
+        }
+
         self.ui_hits.clear();
         let d = self.dpi_scale;
         let w = self.capture.width as f32;
         let h = self.capture.height as f32;
+        let full_screen = dx0 == 0 && dy0 == 0 && dx1 == self.capture.width && dy1 == self.capture.height;
 
-        self.surface.begin_draw();
-        // 1. Frozen desktop background
-        self.surface.draw_pbgra_nearest(
-            self.capture.width as u32,
-            self.capture.height as u32,
-            &self.capture.bgra,
-            0.0,
-            0.0,
-            w,
-            h,
-            1.0,
-        );
+        self.surface.begin_draw_no_clear();
+        if !full_screen {
+            self.surface.push_clip(dx0 as f32, dy0 as f32, dw as f32, dh as f32);
+        }
+
+        // 1. Frozen desktop background (cached static bitmap, 0 bytes uploaded per frame!)
+        self.surface.draw_static_bg_rect(dx0 as f32, dy0 as f32, dw as f32, dh as f32);
 
         let dim = ColorF::rgba(0, 0, 0, 115); // rgba(0, 0, 0, 0.45)
+        let mut cur_bounds: Option<[i32; 4]> = None;
+
         if let Some([x0, y0, x1, y1]) = self.sel {
             let sx0 = x0.min(x1) as f32;
             let sy0 = y0.min(y1) as f32;
@@ -765,6 +878,13 @@ impl ShotState {
             let sy1 = y0.max(y1) as f32;
             let sw = (sx1 - sx0).max(1.0);
             let sh = (sy1 - sy0).max(1.0);
+            let hpad = (10.0 * d).ceil() as i32;
+            cur_bounds = Some([
+                sx0 as i32 - hpad,
+                sy0 as i32 - hpad,
+                sx1 as i32 + hpad,
+                sy1 as i32 + hpad,
+            ]);
 
             // 4 dim strips around selection
             self.surface.fill_rect(0.0, 0.0, w, sy0, dim);
@@ -773,49 +893,50 @@ impl ShotState {
             self.surface.fill_rect(sx1, sy0, w - sx1, sh, dim);
 
             // Annotations strictly clipped inside selection rect (exact ctx.clip() in screenshot.ts!)
-            self.surface.push_clip(sx0, sy0, sw, sh);
-            let annots = self.annotations.clone();
-            let active = self.active_annot.clone();
-            for a in &annots {
-                draw_annotation_on(&self.d2d, &self.capture, &mut self.surface, a, 0.0, 0.0);
-            }
-            if let Some(ref a) = active {
-                draw_annotation_on(&self.d2d, &self.capture, &mut self.surface, a, 0.0, 0.0);
-            }
-            if let Some(ref te) = self.typing_text {
-                let preview = Annotation::Text {
-                    x: te.x,
-                    y: te.y,
-                    text: format!("{}|", te.text),
-                    color: te.color,
-                    size: te.size,
-                };
-                draw_annotation_on(&self.d2d, &self.capture, &mut self.surface, &preview, 0.0, 0.0);
-                // Subtle dashed edit box matching .shot-text-input
-                if let Ok(fmt) = self.d2d.make_text_format("Segoe UI", te.size, true, false, TextAlign::Left, false, false) {
-                    let lines: Vec<&str> = te.text.split('\n').collect();
-                    let mut mw = te.size * 2.0;
-                    for l in &lines {
-                        let tw = self.d2d.measure_text(l, &fmt, 4000.0, te.size * 2.0).0;
-                        if tw + te.size > mw {
-                            mw = tw + te.size;
-                        }
-                    }
-                    let th = (lines.len() as f32) * te.size * 1.2 + 2.0 * d;
-                    self.surface.draw_dashed_rect(
-                        &self.d2d,
-                        te.x - 1.0,
-                        te.y - 1.0,
-                        mw + 2.0,
-                        th + 2.0,
-                        1.0 * d,
-                        4.0 * d,
-                        3.0 * d,
-                        ColorF::rgba(255, 255, 255, 178),
-                    );
+            if !self.annotations.is_empty() || self.active_annot.is_some() || self.typing_text.is_some() {
+                self.surface.push_clip(sx0, sy0, sw, sh);
+                let annots = self.annotations.clone();
+                let active = self.active_annot.clone();
+                for a in &annots {
+                    draw_annotation_on(&self.d2d, &self.capture, &mut self.surface, a, 0.0, 0.0);
                 }
+                if let Some(ref a) = active {
+                    draw_annotation_on(&self.d2d, &self.capture, &mut self.surface, a, 0.0, 0.0);
+                }
+                if let Some(ref te) = self.typing_text {
+                    let preview = Annotation::Text {
+                        x: te.x,
+                        y: te.y,
+                        text: format!("{}|", te.text),
+                        color: te.color,
+                        size: te.size,
+                    };
+                    draw_annotation_on(&self.d2d, &self.capture, &mut self.surface, &preview, 0.0, 0.0);
+                    if let Ok(fmt) = self.d2d.make_text_format("Segoe UI", te.size, true, false, TextAlign::Left, false, false) {
+                        let lines: Vec<&str> = te.text.split('\n').collect();
+                        let mut mw = te.size * 2.0;
+                        for l in &lines {
+                            let tw = self.d2d.measure_text(l, &fmt, 4000.0, te.size * 2.0).0;
+                            if tw + te.size > mw {
+                                mw = tw + te.size;
+                            }
+                        }
+                        let th = (lines.len() as f32) * te.size * 1.2 + 2.0 * d;
+                        self.surface.draw_dashed_rect(
+                            &self.d2d,
+                            te.x - 1.0,
+                            te.y - 1.0,
+                            mw + 2.0,
+                            th + 2.0,
+                            1.0 * d,
+                            4.0 * d,
+                            3.0 * d,
+                            ColorF::rgba(255, 255, 255, 178),
+                        );
+                    }
+                }
+                self.surface.pop_clip();
             }
-            self.surface.pop_clip();
 
             // Exact dashed #38bdf8 selection outline + 8 cyan #38bdf8 7x7 handles with #07101f stroke!
             self.surface.draw_dashed_rect(
@@ -850,7 +971,6 @@ impl ShotState {
                 }
             }
 
-            // Monitor containing selection center
             let mon = monitor_at_pt(&self.capture, ((sx0 + sx1) * 0.5) as i32, ((sy0 + sy1) * 0.5) as i32);
 
             // Size badge (.shot-size: sharp 0px, rgba(15,23,42,0.92), 1px #334155, Consolas Bold 12px)
@@ -868,15 +988,32 @@ impl ShotState {
                 self.surface.fill_rect(bx, by, bw, bh, ColorF::rgba(15, 23, 42, 235));
                 self.surface.stroke_rect(bx, by, bw, bh, (1.0 * d).max(1.0), ColorF::rgb(51, 65, 85));
                 self.surface.draw_text(&dim_label, &fmt, bx, by, bw, bh, ColorF::rgb(241, 245, 249));
+                cur_bounds = Some(Self::union_rect(
+                    cur_bounds,
+                    [bx as i32 - 2, by as i32 - 2, (bx + bw) as i32 + 2, (by + bh) as i32 + 2],
+                ));
             }
 
             // Floating vertical Tools bar + horizontal Actions bar (when not actively dragging initial selection)
             if self.drag_mode != DragMode::Selecting {
                 self.draw_chrome(sx0, sy0, sx1, sy1, mon);
+                let sh_pad = (6.0 * d).ceil() as i32;
+                for hit in &self.ui_hits {
+                    if matches!(hit.action, UiAction::BarBg) {
+                        cur_bounds = Some(Self::union_rect(
+                            cur_bounds,
+                            [
+                                hit.x as i32 - sh_pad,
+                                hit.y as i32 - sh_pad,
+                                (hit.x + hit.w) as i32 + sh_pad,
+                                (hit.y + hit.h) as i32 + sh_pad,
+                            ],
+                        ));
+                    }
+                }
             }
         } else {
             self.surface.fill_rect(0.0, 0.0, w, h, dim);
-            // Exact .shot-hint: sharp 0px, #0f172a, 2px #38bdf8, 3px shadow, Consolas Bold 13px
             let hint = i18n::tr(
                 self.lang,
                 "Выдели область · щелчок — весь монитор · Esc — выход",
@@ -898,7 +1035,11 @@ impl ShotState {
             }
         }
 
-        let _ = self.surface.end_draw_to_dib();
+        if !full_screen {
+            self.surface.pop_clip();
+        }
+        self.last_overlay_bounds = cur_bounds.map(|b| self.clamp_dirty(b));
+        let _ = self.surface.end_draw_to_dib_rect(dx0, dy0, dw, dh);
     }
 
     /// Draws the exact v1.8.2 floating chrome:
@@ -1431,8 +1572,17 @@ unsafe extern "system" fn shot_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    st.surface.blit_to_dc(hdc);
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.redraw_pending();
+                    let rx = ps.rcPaint.left;
+                    let ry = ps.rcPaint.top;
+                    let rw = ps.rcPaint.right - ps.rcPaint.left;
+                    let rh = ps.rcPaint.bottom - ps.rcPaint.top;
+                    if rw > 0 && rh > 0 {
+                        st.surface.blit_rect_to_dc(hdc, rx, ry, rw, rh);
+                    } else {
+                        st.surface.blit_to_dc(hdc);
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -1505,20 +1655,19 @@ unsafe extern "system" fn shot_wnd_proc(
                         UiAction::Save => do_save = true,
                         UiAction::Close => do_close = true,
                     }
-                    st.redraw();
-                    let _ = InvalidateRect(hwnd, None, false);
+                    st.schedule_repaint(false);
                     return;
                 }
 
                 // Clicked outside chrome -> close open popups
+                let had_popup = st.palette_open || st.sizes_open;
                 st.palette_open = false;
                 st.sizes_open = false;
 
                 if st.typing_text.is_some() {
                     st.commit_typing();
                     if st.tool == ShotTool::Text {
-                        st.redraw();
-                        let _ = InvalidateRect(hwnd, None, false);
+                        st.schedule_repaint(false);
                         return;
                     }
                 }
@@ -1530,10 +1679,12 @@ unsafe extern "system" fn shot_wnd_proc(
                         st.drag_start = (x, y);
                         st.sel_origin = sel;
                         let _ = SetCapture(hwnd);
+                        if had_popup {
+                            st.schedule_repaint(false);
+                        }
                         return;
                     }
                     if x >= sel[0] && x <= sel[2] && y >= sel[1] && y <= sel[3] {
-                        // Moving or re-editing existing text annotation
                         if matches!(st.tool, ShotTool::None | ShotTool::Text) {
                             if let Some(idx) = st.text_hit_at(x as f32, y as f32) {
                                 if let Annotation::Text { x: tx, y: ty, .. } = st.annotations[idx] {
@@ -1545,6 +1696,9 @@ unsafe extern "system" fn shot_wnd_proc(
                                     };
                                     st.drag_start = (x, y);
                                     let _ = SetCapture(hwnd);
+                                    if had_popup {
+                                        st.schedule_repaint(false);
+                                    }
                                     return;
                                 }
                             }
@@ -1558,8 +1712,7 @@ unsafe extern "system" fn shot_wnd_proc(
                                 color: st.color,
                                 size: st.text_size(),
                             });
-                            st.redraw();
-                            let _ = InvalidateRect(hwnd, None, false);
+                            st.schedule_repaint(false);
                             return;
                         }
 
@@ -1568,6 +1721,9 @@ unsafe extern "system" fn shot_wnd_proc(
                             st.drag_start = (x, y);
                             st.sel_origin = sel;
                             let _ = SetCapture(hwnd);
+                            if had_popup {
+                                st.schedule_repaint(false);
+                            }
                             return;
                         }
 
@@ -1587,19 +1743,18 @@ unsafe extern "system" fn shot_wnd_proc(
                         st.drag_mode = DragMode::Drawing;
                         st.drag_start = (x, y);
                         let _ = SetCapture(hwnd);
-                        st.redraw();
-                        let _ = InvalidateRect(hwnd, None, false);
+                        st.schedule_repaint(false);
                         return;
                     }
                 }
 
                 // 3. Start new selection
+                let had_sel = st.sel.is_some();
                 st.drag_mode = DragMode::Selecting;
                 st.drag_start = (x, y);
                 st.sel = Some([x, y, x, y]);
                 let _ = SetCapture(hwnd);
-                st.redraw();
-                let _ = InvalidateRect(hwnd, None, false);
+                st.schedule_repaint(!had_sel);
             });
 
             if do_close {
@@ -1638,12 +1793,18 @@ unsafe extern "system" fn shot_wnd_proc(
 
                 match st.drag_mode {
                     DragMode::None => {
-                        // Redraw when no selection (hint follows monitor) or hovering chrome for crisp hover highlight
-                        let over_chrome = st.ui_hits.iter().any(|h| h.contains(x as f32, y as f32))
-                            || st.ui_hits.iter().any(|h| h.contains(prev_ptr.0 as f32, prev_ptr.1 as f32));
-                        if st.sel.is_none() || over_chrome {
-                            st.redraw();
-                            let _ = InvalidateRect(hwnd, None, false);
+                        if st.sel.is_none() {
+                            let prev_m = monitor_at_pt(&st.capture, prev_ptr.0, prev_ptr.1);
+                            let cur_m = monitor_at_pt(&st.capture, x, y);
+                            if prev_m.x != cur_m.x || prev_m.y != cur_m.y {
+                                st.schedule_repaint(true);
+                            }
+                            return;
+                        }
+                        let prev_hit = st.ui_hits.iter().rev().find(|h| h.contains(prev_ptr.0 as f32, prev_ptr.1 as f32)).map(|h| h.action);
+                        let cur_hit = st.ui_hits.iter().rev().find(|h| h.contains(x as f32, y as f32)).map(|h| h.action);
+                        if prev_hit != cur_hit {
+                            st.schedule_repaint(false);
                         }
                         return;
                     }
@@ -1711,8 +1872,7 @@ unsafe extern "system" fn shot_wnd_proc(
                         }
                     }
                 }
-                st.redraw();
-                let _ = InvalidateRect(hwnd, None, false);
+                st.schedule_repaint(false);
             });
             return LRESULT(0);
         }
@@ -1773,8 +1933,7 @@ unsafe extern "system" fn shot_wnd_proc(
                     }
                     _ => {}
                 }
-                st.redraw();
-                let _ = InvalidateRect(hwnd, None, false);
+                st.schedule_repaint(false);
             });
             return LRESULT(0);
         }
@@ -1980,7 +2139,8 @@ mod tests {
             cursor_y: 340,
         };
         let d2d = D2dContext::new().expect("d2d");
-        let surface = LayeredSurface::new(&d2d, w, h).expect("surf");
+        let mut surface = LayeredSurface::new(&d2d, w, h).expect("surf");
+        surface.upload_static_bg(w as u32, h as u32, &capture.bgra);
         let (bus, _rx) = EventBus::new();
         let mut st = ShotState {
             hwnd: HWND::default(),
@@ -2025,9 +2185,33 @@ mod tests {
             typing_text: None,
             ui_hits: Vec::new(),
             custom_colors: [COLORREF(0x00FFFFFF); 16],
+            full_dirty: true,
+            dirty_rect: None,
+            last_overlay_bounds: None,
         };
         st.redraw();
         assert!(!st.ui_hits.is_empty(), "toolbar hits must be populated");
+
+        // Benchmark 60 dirty-rect selection drag frames
+        st.drag_mode = DragMode::Selecting;
+        st.palette_open = false;
+        let t0 = std::time::Instant::now();
+        for i in 0..60 {
+            let prev = st.last_overlay_bounds;
+            st.sel = Some([180 + i * 2, 120 + i, 580 + i * 3, 420 + i * 2]);
+            let cur = st.estimate_overlay_bounds().unwrap();
+            let dirty = ShotState::union_rect(prev, cur);
+            st.redraw_region(st.clamp_dirty(dirty));
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
+        println!("Dirty-rect drag avg frame time: {avg_ms:.2} ms");
+        assert!(avg_ms < 25.0, "drag frame too slow: {avg_ms:.2} ms");
+
+        // Restore demo state for optional PNG dump
+        st.drag_mode = DragMode::None;
+        st.sel = Some([180, 120, 740, 520]);
+        st.palette_open = true;
+        st.redraw();
 
         if let Ok(out_dir) = std::env::var("SHOT_VISUAL_DUMP") {
             let dump = |st: &ShotState, name: &str| {
