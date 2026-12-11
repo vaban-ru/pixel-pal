@@ -12,6 +12,7 @@ mod events;
 mod i18n;
 mod notifications;
 mod radial_menu;
+mod remote_display;
 mod screenshot;
 mod screenshot_ui;
 mod settings_ui;
@@ -68,6 +69,7 @@ use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDi
 use d2d::{D2dContext, LayeredSurface};
 use events::{AppEvent, EventBus, WM_APP_EVENT, WM_APP_TRAY};
 use radial_menu::RadialMenuState;
+use remote_display::{RemoteCommand, RemoteServerHandle};
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("PixelPalNativeMain");
 const HUD_CLASS: windows::core::PCWSTR = w!("PixelPalNativeHud");
@@ -84,6 +86,7 @@ const TRAY_CMD_RESET_TIMER: u32 = 1007;
 const TRAY_CMD_RESET_POS: u32 = 1008;
 const TRAY_CMD_QUIT: u32 = 1009;
 const TRAY_CMD_AWAY_BREAK: u32 = 1010;
+const TRAY_CMD_REMOTE_DISPLAY: u32 = 1011;
 
 struct AppRuntime {
     main_hwnd: HWND,
@@ -104,6 +107,8 @@ struct AppRuntime {
     shared_settings: Arc<Mutex<storage::AppSettings>>,
     sys_preview_flag: Arc<AtomicBool>,
     sys_force_flag: Arc<AtomicBool>,
+    remote: RemoteServerHandle,
+    last_remote_hub_push: Instant,
     last_fs_check: Instant,
     mouse_tracked: bool,
     last_hovered_action: Option<HitAction>,
@@ -294,6 +299,10 @@ fn main() {
 
     let mut settings = storage::load_settings();
     settings.autostart = win_monitor::get_autostart();
+    if settings.remote_display_token.trim().is_empty() {
+        settings.remote_display_token = remote_display::generate_token();
+        let _ = storage::save_settings(&settings);
+    }
     if std::env::args().any(|a| a == "--show-hud") {
         settings.sys_monitor_enabled = true;
     }
@@ -417,6 +426,15 @@ fn main() {
             return;
         };
         let mut companion = CompanionState::new(bus.clone(), settings.clone(), achievements, dpi_scale);
+        let remote = RemoteServerHandle::start(
+            bus.clone(),
+            settings.remote_display_enabled,
+            settings.remote_display_port,
+            settings.remote_display_token.clone(),
+            companion.compiled_skin.skin.name.clone(),
+        );
+        companion.remote_handle = Some(remote.clone());
+        companion.remote_hidden = settings.remote_display_mode == "phone_only";
 
         // Initial position (clamped to current monitor work area so pet & overlays never start off-screen)
         let wa = win_monitor::get_monitor_work_area_for_hwnd(main_hwnd);
@@ -478,6 +496,8 @@ fn main() {
             shared_settings: shared_settings.clone(),
             sys_preview_flag: sys_preview_flag.clone(),
             sys_force_flag: sys_force_flag.clone(),
+            remote: remote.clone(),
+            last_remote_hub_push: Instant::now() - Duration::from_secs(10),
             last_fs_check: Instant::now(),
             mouse_tracked: false,
             last_hovered_action: None,
@@ -485,12 +505,15 @@ fn main() {
         };
         runtime.present_main();
         runtime.update_hud();
+        let init_visible = !runtime.companion.is_desktop_hidden();
 
         APP.with(|cell| {
             *cell.borrow_mut() = Some(runtime);
         });
 
-        let _ = ShowWindow(main_hwnd, SW_SHOWNOACTIVATE);
+        if init_visible {
+            let _ = ShowWindow(main_hwnd, SW_SHOWNOACTIVATE);
+        }
         let _ = SetTimer(main_hwnd, ANIM_TIMER_ID, 40, None);
 
         // Spawn lightweight background monitors
@@ -606,7 +629,19 @@ fn remove_tray_icon(hwnd: HWND) {
 
 impl AppRuntime {
     fn present_main(&mut self) {
-        if self.companion.user_hidden || self.companion.hidden_for_fs {
+        if self.companion.is_desktop_hidden() {
+            if self.remote.is_connected() {
+                let is_asleep = self.companion.render_skin_stage();
+                self.remote.push_frame(
+                    &self.companion.skin_stage.pixels,
+                    skin_engine::STAGE_W as u16,
+                    skin_engine::STAGE_H as u16,
+                    is_asleep,
+                );
+                self.remote
+                    .push_state_json(self.companion.build_remote_state_json(), false);
+            }
+            self.companion.needs_redraw = false;
             return;
         }
         // Invariant: NEVER leave the owned topmost PC Monitor HUD visible on top of any bubble, Hub, or Mini-Player!
@@ -636,6 +671,51 @@ impl AppRuntime {
             self.companion.win_y,
             alpha,
         );
+        if self.remote.is_connected() {
+            let is_asleep = self.companion.sleeping || self.companion.settings.dnd;
+            self.remote.push_frame(
+                &self.companion.skin_stage.pixels,
+                skin_engine::STAGE_W as u16,
+                skin_engine::STAGE_H as u16,
+                is_asleep,
+            );
+            self.remote
+                .push_state_json(self.companion.build_remote_state_json(), false);
+        }
+    }
+
+    fn sync_remote_visibility(&mut self) {
+        let should_hide = match self.companion.settings.remote_display_mode.as_str() {
+            "phone_only" => true,
+            "both" => false,
+            _ => self.remote.is_connected(),
+        };
+        if self.companion.remote_hidden != should_hide {
+            self.companion.remote_hidden = should_hide;
+            self.sync_visibility();
+        }
+    }
+
+    fn push_remote_snapshot(&mut self, force_state: bool, force_hub: bool) {
+        if !self.remote.is_connected() {
+            return;
+        }
+        if self.companion.is_desktop_hidden() {
+            let is_asleep = self.companion.render_skin_stage();
+            self.remote.push_frame(
+                &self.companion.skin_stage.pixels,
+                skin_engine::STAGE_W as u16,
+                skin_engine::STAGE_H as u16,
+                is_asleep,
+            );
+        }
+        self.remote
+            .push_state_json(self.companion.build_remote_state_json(), force_state);
+        if force_hub || self.last_remote_hub_push.elapsed() >= Duration::from_secs(2) {
+            self.last_remote_hub_push = Instant::now();
+            self.remote
+                .push_hub_json(self.companion.build_remote_hub_json());
+        }
     }
 
     fn update_hud(&mut self) {
@@ -694,9 +774,7 @@ impl AppRuntime {
     }
 
     fn update_radial(&mut self) {
-        let visible_now = !self.companion.user_hidden
-            && !self.companion.hidden_for_fs
-            && self.radial.progress > 0.001;
+        let visible_now = !self.companion.is_desktop_hidden() && self.radial.progress > 0.001;
         if !visible_now {
             if self.radial_visible {
                 unsafe {
@@ -743,7 +821,7 @@ impl AppRuntime {
     }
 
     fn sync_visibility(&mut self) {
-        let visible = !self.companion.user_hidden && !self.companion.hidden_for_fs;
+        let visible = !self.companion.is_desktop_hidden();
         unsafe {
             let _ = ShowWindow(
                 self.main_hwnd,
@@ -800,7 +878,7 @@ impl AppRuntime {
             return;
         }
         self.hide_radial_immediate();
-        let was_visible = !self.companion.user_hidden && !self.companion.hidden_for_fs;
+        let was_visible = !self.companion.is_desktop_hidden();
         unsafe {
             if was_visible {
                 let _ = ShowWindow(self.main_hwnd, SW_HIDE);
@@ -895,6 +973,9 @@ impl AppRuntime {
                 self.present_main();
                 self.update_hud();
             }
+            TRAY_CMD_REMOTE_DISPLAY => {
+                self.open_settings(Some("remote"));
+            }
             TRAY_CMD_QUIT => unsafe {
                 PostQuitMessage(0);
             },
@@ -909,6 +990,7 @@ impl AppRuntime {
             self.shared_settings.clone(),
             self.sys_preview_flag.clone(),
             self.sys_force_flag.clone(),
+            self.remote.clone(),
             self.companion.achievements.clone(),
             self.companion.last_sys_metrics.clone(),
             tab,
@@ -961,8 +1043,91 @@ impl AppRuntime {
                         };
                         settings_ui::push_toast(msg);
                     }
+                    self.remote.set_enabled(s.remote_display_enabled);
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
+                    self.sync_remote_visibility();
+                    self.push_remote_snapshot(true, true);
+                }
+                AppEvent::RemoteCommand(cmd) => {
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    match cmd {
+                        RemoteCommand::ClientConnected { .. } => {
+                            self.sync_remote_visibility();
+                            if self.companion.settings.sys_monitor_enabled {
+                                self.sys_force_flag.store(true, Ordering::Relaxed);
+                            }
+                            self.push_remote_snapshot(true, true);
+                            settings_ui::notify_remote_changed();
+                        }
+                        RemoteCommand::ClientDisconnected => {
+                            self.sync_remote_visibility();
+                            settings_ui::notify_remote_changed();
+                        }
+                        RemoteCommand::PetTap => {
+                            self.companion.on_pet_poke(wa);
+                            self.companion.needs_redraw = true;
+                        }
+                        RemoteCommand::PetShake => {
+                            self.companion.trigger_remote_shake();
+                            self.companion.needs_redraw = true;
+                        }
+                        RemoteCommand::BubbleClose(idx) => {
+                            self.companion.handle_hit_action(HitAction::BubbleClose(idx));
+                        }
+                        RemoteCommand::BubbleCopy(idx) => {
+                            self.companion.handle_hit_action(HitAction::BubbleCopy(idx));
+                        }
+                        RemoteCommand::BubbleBodyClick(idx) => {
+                            self.companion.handle_hit_action(HitAction::BubbleBodyClick(idx));
+                        }
+                        RemoteCommand::BubbleAction(idx, action_id) => {
+                            self.companion
+                                .handle_hit_action(HitAction::BubbleAction(idx, action_id));
+                        }
+                        RemoteCommand::MediaControl(mcmd) => {
+                            let _ = crate::activity::control_media(&mcmd);
+                        }
+                        RemoteCommand::HubRequest => {
+                            self.push_remote_snapshot(false, true);
+                        }
+                        RemoteCommand::HubClear(tab) => {
+                            match tab.as_str() {
+                                "notifs" => self.companion.notif_history.clear(),
+                                "clip" => self.companion.clip_history.clear(),
+                                _ => {}
+                            }
+                            self.companion.needs_redraw = true;
+                            self.push_remote_snapshot(true, true);
+                        }
+                        RemoteCommand::HubNotifClick(idx) => {
+                            self.companion.handle_hit_action(HitAction::HubNotifClick(idx));
+                        }
+                        RemoteCommand::HubNotifCopy(idx) => {
+                            self.companion.handle_hit_action(HitAction::HubNotifCopy(idx));
+                            self.push_remote_snapshot(false, true);
+                        }
+                        RemoteCommand::HubClipCopy(idx) => {
+                            self.companion.handle_hit_action(HitAction::HubClipClick(idx));
+                            self.push_remote_snapshot(false, true);
+                        }
+                        RemoteCommand::ToggleDnd => {
+                            self.handle_tray_cmd(TRAY_CMD_DND);
+                            self.push_remote_snapshot(true, false);
+                        }
+                        RemoteCommand::ToggleAway => {
+                            self.handle_tray_cmd(TRAY_CMD_AWAY_BREAK);
+                            self.push_remote_snapshot(true, false);
+                        }
+                        RemoteCommand::ResetBreak => {
+                            self.handle_tray_cmd(TRAY_CMD_RESET_TIMER);
+                            self.push_remote_snapshot(true, false);
+                        }
+                        RemoteCommand::ToggleSysMonitor => {
+                            self.handle_tray_cmd(TRAY_CMD_SYS_MONITOR);
+                            self.push_remote_snapshot(true, false);
+                        }
+                    }
                 }
                 AppEvent::SkinsUpdated => {
                     settings_ui::reload_skins();
@@ -999,6 +1164,9 @@ impl AppRuntime {
         if self.companion.hud_needs_redraw {
             self.update_hud();
         }
+        if self.remote.is_connected() {
+            self.push_remote_snapshot(false, false);
+        }
     }
 }
 
@@ -1013,11 +1181,12 @@ fn show_tray_menu_safe(hwnd: HWND) {
                     app.companion.settings.dnd,
                     app.companion.user_hidden,
                     app.companion.away_started_at.is_some(),
+                    app.remote.is_connected(),
                 )
             })
         })
     });
-    let Some((lang, sys_mon_enabled, dnd, user_hidden, away_active)) = menu_state else {
+    let Some((lang, sys_mon_enabled, dnd, user_hidden, away_active, remote_connected)) = menu_state else {
         return;
     };
 
@@ -1061,6 +1230,12 @@ fn show_tray_menu_safe(hwnd: HWND) {
             i18n::tr(lang, "Сбросить таймер перерыва", "Reset break timer"),
             None,
         );
+        let remote_lbl = if remote_connected {
+            i18n::tr(lang, "Внешний экран (подключён)", "External Display (connected)")
+        } else {
+            i18n::tr(lang, "Внешний экран (Android)...", "External Display (Android)...")
+        };
+        add_item(TRAY_CMD_REMOTE_DISPLAY, remote_lbl, Some(remote_connected));
         let show_lbl = if user_hidden {
             i18n::tr(lang, "Показать", "Show")
         } else {
@@ -1358,6 +1533,9 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         if radial_busy || moved || radial_just_closed {
                             app.update_radial();
+                        }
+                        if app.remote.is_connected() {
+                            app.push_remote_snapshot(false, false);
                         }
                         app.adjust_timer_rate();
                         }

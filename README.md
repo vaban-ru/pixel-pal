@@ -9,6 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/vaban-ru/pixel-pal?style=flat-square&color=50a8eb)](https://github.com/vaban-ru/pixel-pal/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/vaban-ru/pixel-pal/total?style=flat-square&color=5fc97c)](https://github.com/vaban-ru/pixel-pal/releases)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/vaban-ru/pixel-pal/releases/latest)
+[![Android](https://img.shields.io/badge/Android-7.0%2B%20Display-3DDC84?style=flat-square&logo=android&logoColor=white)](#external-display-android)
 [![License](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](#license)
 
 <br />
@@ -64,6 +65,19 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ---
 
+## External Display (Android)
+
+Have an old Android phone or tablet sitting on your desk? Turn it into a dedicated screen for Pixel Pal over local Wi-Fi — your buddy moves off your PC monitor and lives on the phone stand instead.
+
+- **Quick pairing.** Open **Settings → External Display** on Windows, scan the QR code from the Android app (or pick your PC from the Wi-Fi list and enter the 6-digit PIN). After the first pair it reconnects automatically.
+- **Display & sound modes.** Auto-hide the pet on Windows while the phone is connected, or show it on both screens. Play 8-bit sound effects on the PC, on the phone, or both.
+- **Pixel-art desk UI.** Works in landscape and portrait with large touch buttons, a 5×7 pixel clock, PC Monitor HUD, Mini-Player, speech bubbles, and the Pixel Hub (notifications, clipboard history, stats, typing records). Tap the pet to poke it, or shake the phone to make it dizzy.
+- **Always-on ready.** True black AMOLED theme, pixel-shift burn-in protection, night dimming (23:00–07:00 and when the PC sleeps), and optional auto-sleep when the PC goes offline.
+
+Requires Android 7.0+ and the same Wi-Fi network as your PC.
+
+---
+
 ## Characters
 
 Pixel Pal comes with 5 characters: **Clawd**, **Robo-cube**, **Cyber Octopus**, **Friendly Ghost** and **Clippy**.
@@ -89,6 +103,7 @@ Go to the [Releases](https://github.com/vaban-ru/pixel-pal/releases/latest) page
 
 - **`Pixel-Pal_x.y.z_x64-setup.exe`**: a regular installer (recommended).
 - **`pixel-pal.exe`**: a portable version, no installation needed.
+- **`Pixel-Pal-Display_x.y.z.apk`**: optional Android companion app for using a phone or tablet as an external desk display (Android 7.0+).
 
 Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native Rust (Direct2D / Win32, no WebView2 or browser runtime) — using ~16 MB RAM and 0 MB GPU VRAM in idle.
 
@@ -97,6 +112,7 @@ Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native 
 ## Privacy
 
 - Everything stays on your computer. The only time Pixel Pal goes online is to check GitHub for updates.
+- The Android External Display connects directly to your PC over your local Wi-Fi network with PIN/token pairing — nothing goes through external servers.
 - For typing it only notices *that* a key was pressed, never *which* one. Nothing you type is recorded.
 - Screenshots go only where you send them: your clipboard or a file you choose.
 
@@ -112,6 +128,8 @@ cd pixel-pal
 cargo run --release     # run native release build
 cargo build --release   # build target/release/pixel-pal.exe
 ```
+
+To build the Android companion app (`android/`), open it in Android Studio or run Gradle with JDK 17+ and Android SDK 35 (`gradle assembleRelease`).
 
 ---
 

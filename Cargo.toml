@@ -1,6 +1,6 @@
 [package]
 name = "pixel-pal"
-version = "2.0.3"
+version = "2.1.0"
 description = "Personal desktop pixel companion — 100% pure native Rust on Windows"
 authors = ["User"]
 edition = "2021"
@@ -17,6 +17,9 @@ rfd = "0.15"
 png = "0.17"
 egui = { version = "0.34", default-features = false }
 egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+flate2 = "1"
+qrcode = { version = "0.14", default-features = false }
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "Win32_Foundation",

@@ -187,7 +187,8 @@ impl RadialMenuState {
         let origin_x = (pet_cx - self.win_x) as f32;
         let origin_y = (pet_cy - self.win_y) as f32;
 
-        // Half-circle angles (4 buttons symmetrically spaced 36 deg apart)
+        // Half-circle angles for Top/Bottom; compact 2x2 side cluster for Left/Right
+        // so buttons NEVER overlap the Mini-Player/Bubbles above the head OR the Windows taskbar below!
         let center_deg: f32 = match self.side {
             RadialSide::Top => -90.0,
             RadialSide::Bottom => 90.0,
@@ -196,7 +197,6 @@ impl RadialMenuState {
         };
         let offsets_deg: [f32; 4] = match self.side {
             RadialSide::Bottom => [54.0, 18.0, -18.0, -54.0], // Keep left-to-right order visually
-            RadialSide::Left => [54.0, 18.0, -18.0, -54.0],   // Top-to-bottom order
             _ => [-54.0, -18.0, 18.0, 54.0],
         };
         let actions = [
@@ -205,6 +205,16 @@ impl RadialMenuState {
             RadialAction::ToggleMonitor,
             RadialAction::ToggleDock,
         ];
+
+        // Compute work-area bounds in window-local coordinates so buttons never clip onto the taskbar
+        let min_local_x = ((wa.work.x - self.win_x) as f32 + btn_r_base + 6.0 * d)
+            .clamp(btn_r_base + 6.0 * d, sw as f32 - btn_r_base - 6.0 * d);
+        let max_local_x = (((wa.work.x + wa.work.w) - self.win_x) as f32 - btn_r_base - 6.0 * d)
+            .clamp(min_local_x, sw as f32 - btn_r_base - 6.0 * d);
+        let min_local_y = ((wa.work.y - self.win_y) as f32 + btn_r_base + 6.0 * d)
+            .clamp(btn_r_base + 6.0 * d, sh as f32 - btn_r_base - 6.0 * d);
+        let max_local_y = (((wa.work.y + wa.work.h) - self.win_y) as f32 - btn_r_base - 6.0 * d)
+            .clamp(min_local_y, sh as f32 - btn_r_base - 6.0 * d);
 
         let mut hovered_tip: Option<(f32, f32, String)> = None;
 
@@ -220,10 +230,31 @@ impl RadialMenuState {
             let ease = (1.0 + 1.45 * inv * inv * inv + 0.45 * inv * inv).clamp(0.0, 1.06);
             let alpha = t.sqrt().clamp(0.0, 1.0);
 
-            let angle = (center_deg + offsets_deg[i]).to_radians();
-            let cur_orbit = orbit_r * (0.35 + 0.65 * ease);
-            let bx = (origin_x + angle.cos() * cur_orbit).clamp(btn_r_base + 6.0 * d, sw as f32 - btn_r_base - 6.0 * d);
-            let by = (origin_y + angle.sin() * cur_orbit).clamp(btn_r_base + 6.0 * d, sh as f32 - btn_r_base - 6.0 * d);
+            let (target_x, target_y) = match self.side {
+                RadialSide::Left | RadialSide::Right => {
+                    let dir = if self.side == RadialSide::Left { -1.0f32 } else { 1.0f32 };
+                    let near_x = origin_x + dir * (pet_half_w + btn_r_base + 14.0 * d);
+                    let col_step = btn_r_base * 2.0 + 10.0 * d;
+                    let row_half = btn_r_base + 5.0 * d;
+                    // Clamp vertical center so top row stays below pet head (clears Mini-Player)
+                    // and bottom row stays above taskbar!
+                    let safe_cy = (origin_y + 6.0 * d)
+                        .clamp(min_local_y + row_half, (max_local_y - row_half).max(min_local_y + row_half));
+                    let col = i / 2; // 0 = near pet, 1 = outer column
+                    let row = i % 2; // 0 = top, 1 = bottom
+                    let tx = near_x + dir * (col as f32 * col_step);
+                    let ty = safe_cy + if row == 0 { -row_half } else { row_half };
+                    (tx, ty)
+                }
+                RadialSide::Top | RadialSide::Bottom => {
+                    let angle = (center_deg + offsets_deg[i]).to_radians();
+                    (origin_x + angle.cos() * orbit_r, origin_y + angle.sin() * orbit_r)
+                }
+            };
+
+            let pop = 0.35 + 0.65 * ease;
+            let bx = (origin_x + (target_x - origin_x) * pop).clamp(min_local_x, max_local_x);
+            let by = (origin_y + (target_y - origin_y) * pop).clamp(min_local_y, max_local_y);
 
             let is_hov = self.hovered_action == Some(action);
             let r = btn_r_base * (0.65 + 0.35 * ease) * if is_hov { 1.11 } else { 1.0 };

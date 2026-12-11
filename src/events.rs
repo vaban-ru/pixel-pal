@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::activity::{ActivityPayload, TypingSession};
 use crate::audio_beat::AudioBeatPayload;
 use crate::notifications::WinNotification;
+use crate::remote_display::RemoteCommand;
 use crate::storage::{AchievementsData, AppSettings};
 use crate::sys_monitor::SysMetricsPayload;
 use crate::updater::UpdateInfo;
@@ -44,6 +45,7 @@ pub enum AppEvent {
     ScreenshotDone { saved: bool },
     FilesDropped(Vec<PathBuf>),
     UpdateAvailable(UpdateInfo),
+    RemoteCommand(RemoteCommand),
     Quit,
 }
 
