@@ -714,7 +714,7 @@ pub fn eat_cursor(mouth_x: i32, mouth_y: i32, spit_dx: i32, duration_ms: u64) {
     });
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MonitorRect {
     pub x: i32,
     pub y: i32,
@@ -722,7 +722,7 @@ pub struct MonitorRect {
     pub h: i32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MonitorWorkArea {
     pub monitor: MonitorRect,
     pub work: MonitorRect,

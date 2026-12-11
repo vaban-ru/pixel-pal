@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use crate::achievements::evaluate_achievements;
 use crate::activity::{ActivityPayload, TypingSession};
 use crate::d2d::{ColorF, D2dContext, LayeredSurface, TextAlign};
-use crate::daily_stats::{avg_cpm, format_duration, local_hour_min, DailyStatsStore};
+use crate::daily_stats::{
+    avg_cpm, format_day_label, format_duration, format_epoch_ms_short, local_hour_min,
+    DailyStatsStore,
+};
 use crate::events::{AppEvent, EventBus};
 use crate::i18n::{self, Lang};
 use crate::notifications::WinNotification;
@@ -27,10 +30,20 @@ use crate::watcher::{
 };
 use crate::win_monitor::MonitorWorkArea;
 
-pub const BASE_MAIN_W: f32 = 340.0;
+pub const BASE_MAIN_W: f32 = 480.0;
 pub const BASE_MAIN_H: f32 = 460.0;
 pub const PET_BASE_W: f32 = 176.0;
 pub const PET_BASE_H: f32 = 152.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubResizeDir {
+    N,
+    W,
+    E,
+    NW,
+    NE,
+    SW,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct UiRect {
@@ -46,18 +59,23 @@ impl UiRect {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitAction {
+    BubbleArea,
     BubbleClose,
     BubbleCopy,
     BubbleBodyClick,
     BubbleAction(String),
+    HubArea,
     HubTab(HubTab),
     HubClear,
     HubSettings,
     HubClose,
     HubNotifClick(usize),
+    HubNotifCopy(usize),
     HubClipClick(usize),
+    HubResize(HubResizeDir),
+    MiniPlayerArea,
     MiniPlayerPrev,
     MiniPlayerPlayPause,
     MiniPlayerNext,
@@ -84,6 +102,12 @@ pub struct NotifHistoryItem {
     pub primary_id: String,
     pub title: String,
     pub body: String,
+    pub time_str: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipHistoryItem {
+    pub text: String,
     pub time_str: String,
 }
 
@@ -131,12 +155,19 @@ pub struct CompanionState {
     // Live interaction & physics
     pub hovered_pet: bool,
     pub hovered_ui: bool,
+    pub hover_leave_at: Option<Instant>,
+    pub bubble_hovered: bool,
+    pub bubble_paused_rem: Option<Duration>,
+    pub cursor_local: Option<(f32, f32)>,
+    pub last_wa: MonitorWorkArea,
     pub dragging: bool,
     pub drag_start_cursor: (i32, i32),
     pub drag_start_win: (i32, i32),
     pub drag_moved: bool,
     pub drag_samples: VecDeque<(Instant, i32, i32)>,
     pub shake_accum: f32,
+    pub drag_dizzy_triggered: bool,
+    pub last_drag_remark: Instant,
     pub fly_vx: f32,
     pub fly_vy: f32,
     pub flying: bool,
@@ -145,11 +176,7 @@ pub struct CompanionState {
     pub prefer_left: bool,
     pub temp_scale: Option<f64>,
 
-    // Petting & poking
-    pub rub_distance: f32,
-    pub last_rub_pos: Option<(f32, f32)>,
-    pub petting_level: f32,
-    pub last_pet_bubble: Instant,
+    // Poking & punishments (no hover-petting, matching v1.8.2)
     pub poke_times: VecDeque<Instant>,
     pub angry_until: Option<Instant>,
     pub strike_until: Option<Instant>,
@@ -216,11 +243,19 @@ pub struct CompanionState {
 
     // Bubble & Pixel Hub
     pub bubble: Option<BubbleState>,
+    pub copied_bubble_until: Option<Instant>,
     pub hub_open: bool,
     pub hub_tab: HubTab,
     pub hub_scroll: f32,
+    pub hub_max_scroll: f32,
+    pub hub_rect: Option<UiRect>,
+    pub hub_resizing: Option<HubResizeDir>,
+    pub hub_resize_start_cursor: (i32, i32),
+    pub hub_resize_start_size: (u32, u32),
+    pub copied_notif: Option<(usize, Instant)>,
+    pub copied_clip: Option<(usize, Instant)>,
     pub notif_history: VecDeque<NotifHistoryItem>,
-    pub clip_history: VecDeque<String>,
+    pub clip_history: VecDeque<ClipHistoryItem>,
     pub hit_zones: Vec<HitZone>,
     pub needs_redraw: bool,
     pub hud_needs_redraw: bool,
@@ -249,12 +284,19 @@ impl CompanionState {
             hidden_for_fs: false,
             hovered_pet: false,
             hovered_ui: false,
+            hover_leave_at: None,
+            bubble_hovered: false,
+            bubble_paused_rem: None,
+            cursor_local: None,
+            last_wa: MonitorWorkArea::default(),
             dragging: false,
             drag_start_cursor: (0, 0),
             drag_start_win: (0, 0),
             drag_moved: false,
             drag_samples: VecDeque::new(),
             shake_accum: 0.0,
+            drag_dizzy_triggered: false,
+            last_drag_remark: now - Duration::from_secs(60),
             fly_vx: 0.0,
             fly_vy: 0.0,
             flying: false,
@@ -262,10 +304,6 @@ impl CompanionState {
             drop_vy: 0.0,
             prefer_left: false,
             temp_scale: None,
-            rub_distance: 0.0,
-            last_rub_pos: None,
-            petting_level: 0.0,
-            last_pet_bubble: now - Duration::from_secs(30),
             poke_times: VecDeque::new(),
             angry_until: None,
             strike_until: None,
@@ -339,9 +377,17 @@ impl CompanionState {
             notif_group_count: 0,
             notif_group_at: now - Duration::from_secs(60),
             bubble: None,
+            copied_bubble_until: None,
             hub_open: false,
             hub_tab: HubTab::Notifs,
             hub_scroll: 0.0,
+            hub_max_scroll: 0.0,
+            hub_rect: None,
+            hub_resizing: None,
+            hub_resize_start_cursor: (0, 0),
+            hub_resize_start_size: (270, 220),
+            copied_notif: None,
+            copied_clip: None,
             notif_history: VecDeque::new(),
             clip_history: VecDeque::new(),
             hit_zones: Vec::new(),
@@ -572,8 +618,16 @@ impl CompanionState {
                 }
             }
             AppEvent::ClipboardHistoryAdd(ch) => {
-                if self.clip_history.front().map(|s| s.as_str()) != Some(ch.text.as_str()) {
-                    self.clip_history.push_front(ch.text);
+                let text = ch.text.trim().to_string();
+                if !text.is_empty() {
+                    if let Some(pos) = self.clip_history.iter().position(|c| c.text == text) {
+                        self.clip_history.remove(pos);
+                    }
+                    let (hh, mm) = local_hour_min();
+                    self.clip_history.push_front(ClipHistoryItem {
+                        text,
+                        time_str: format!("{hh:02}:{mm:02}"),
+                    });
                     while self.clip_history.len() > 40 {
                         self.clip_history.pop_back();
                     }
@@ -1463,12 +1517,48 @@ impl CompanionState {
     pub fn tick(&mut self, wa: MonitorWorkArea, cursor_pos: (i32, i32), idle_ms: u64) -> bool {
         let now = Instant::now();
         let mut pos_changed = false;
+        self.last_wa = wa;
 
-        // 1. Check bubble expiration
-        if let Some(ref b) = self.bubble {
-            if let Some(exp) = b.expires_at {
-                if now >= exp {
-                    self.clear_bubble();
+        // 0. Hover leave grace timer (180ms matching companion.ts hoverLeaveTimer)
+        if let Some(leave_at) = self.hover_leave_at {
+            if now >= leave_at {
+                self.hover_leave_at = None;
+                self.hovered_pet = false;
+                self.hovered_ui = false;
+                self.needs_redraw = true;
+                self.hud_needs_redraw = true;
+            }
+        }
+
+        // 0b. Copy-feedback timers (bubble copy check, hub notif copy check, hub clip green flash -> close)
+        if let Some(until) = self.copied_bubble_until {
+            if now >= until {
+                self.copied_bubble_until = None;
+                self.needs_redraw = true;
+            }
+        }
+        if let Some((_, until)) = self.copied_notif {
+            if now >= until {
+                self.copied_notif = None;
+                self.needs_redraw = true;
+            }
+        }
+        if let Some((_, until)) = self.copied_clip {
+            if now >= until {
+                self.copied_clip = None;
+                self.hub_open = false;
+                self.needs_redraw = true;
+                self.hud_needs_redraw = true;
+            }
+        }
+
+        // 1. Check bubble expiration (paused while cursor hovers over bubble, matching companion.ts)
+        if !self.bubble_hovered {
+            if let Some(ref b) = self.bubble {
+                if let Some(exp) = b.expires_at {
+                    if now >= exp {
+                        self.clear_bubble();
+                    }
                 }
             }
         }
@@ -1586,16 +1676,12 @@ impl CompanionState {
             self.needs_redraw = true;
         }
 
-        // 7. Audio beat bounce decay & petting decay
+        // 7. Audio beat bounce decay
         if self.beat_bounce > 0.05 {
             self.beat_bounce *= 0.78;
             self.needs_redraw = true;
         } else {
             self.beat_bounce = 0.0;
-        }
-        if self.petting_level > 0.01 {
-            self.petting_level = (self.petting_level - 0.015).max(0.0);
-            self.needs_redraw = true;
         }
 
         // 8. Bobbing & shake & idle mini-scenes
@@ -1922,14 +2008,21 @@ impl CompanionState {
         let _ = storage::save_settings(&self.settings);
     }
 
-    /// Handles left-click poke on the pet body (when not dragged).
+    /// Handles left-click poke on the pet body (when not dragged), matching v1.8.2 companion.ts.
     pub fn on_pet_poke(&mut self, wa: MonitorWorkArea) {
         let now = Instant::now();
+        if self.strike_until.map(|u| now < u).unwrap_or(false)
+            || self.eating_cursor_until.map(|u| now < u).unwrap_or(false)
+            || self.glitch_until.map(|u| now < u).unwrap_or(false)
+        {
+            return;
+        }
         let lang = self.lang();
+        self.idle_scene = IdleSceneKind::None;
         self.play_sfx(SoundKind::Click);
         self.poke_times.push_back(now);
         while let Some(&front) = self.poke_times.front() {
-            if now.duration_since(front) > Duration::from_secs(5) {
+            if now.duration_since(front) > Duration::from_secs(8) {
                 self.poke_times.pop_front();
             } else {
                 break;
@@ -1937,35 +2030,38 @@ impl CompanionState {
         }
         let streak = self.poke_times.len();
 
-        if streak >= 8 {
+        if streak >= 8 && !self.break_reminded {
             self.poke_times.clear();
             self.trigger_punishment(wa);
             return;
         }
-        if streak >= 6 {
-            self.set_mood(CompanionMood::Angry, 3500);
+        let is_warning = streak >= 5;
+        let is_spam = streak >= 3;
+        let mood = if is_spam {
+            CompanionMood::Angry
+        } else {
+            let moods = [
+                CompanionMood::Angry,
+                CompanionMood::Suspicious,
+                CompanionMood::Bored,
+                CompanionMood::Smug,
+                CompanionMood::Angry,
+            ];
+            moods[(i18n::rand_u64() as usize) % moods.len()]
+        };
+        self.set_mood(mood, if is_spam { 3200 } else { 2400 });
+        if !self.break_reminded {
+            let text = if is_warning {
+                i18n::pick_lang(lang, i18n::POKE_WARN_RU, i18n::POKE_WARN_EN)
+            } else if is_spam {
+                i18n::pick_lang(lang, i18n::POKE_SPAM_RU, i18n::POKE_SPAM_EN)
+            } else {
+                i18n::pick_lang(lang, i18n::POKE_RU, i18n::POKE_EN)
+            };
             self.show_bubble(BubbleState {
-                badge: "💢".to_string(),
+                badge: String::new(),
                 title: String::new(),
-                text: i18n::pick_lang(lang, i18n::POKE_WARN_RU, i18n::POKE_WARN_EN).to_string(),
-                color_swatch: None,
-                accent_border: Some(ColorF::rgb(239, 68, 68)),
-                actions: Vec::new(),
-                copyable_text: None,
-                click_notif: None,
-                click_open_settings_tab: None,
-                click_open_hub_tab: None,
-                expires_at: Some(now + Duration::from_secs(4)),
-                is_break: false,
-            });
-            return;
-        }
-        if streak >= 4 {
-            self.set_mood(CompanionMood::Angry, 3000);
-            self.show_bubble(BubbleState {
-                badge: "😠".to_string(),
-                title: String::new(),
-                text: i18n::pick_lang(lang, i18n::POKE_SPAM_RU, i18n::POKE_SPAM_EN).to_string(),
+                text: text.to_string(),
                 color_swatch: None,
                 accent_border: None,
                 actions: Vec::new(),
@@ -1973,27 +2069,10 @@ impl CompanionState {
                 click_notif: None,
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
-                expires_at: Some(now + Duration::from_secs(4)),
+                expires_at: Some(now + Duration::from_secs(3)),
                 is_break: false,
             });
-            return;
         }
-
-        self.set_mood(CompanionMood::Surprised, 1800);
-        self.show_bubble(BubbleState {
-            badge: self.compiled_skin.skin.name.clone(),
-            title: String::new(),
-            text: i18n::pick_lang(lang, i18n::POKE_RU, i18n::POKE_EN).to_string(),
-            color_swatch: None,
-            accent_border: None,
-            actions: Vec::new(),
-            copyable_text: None,
-            click_notif: None,
-            click_open_settings_tab: None,
-            click_open_hub_tab: None,
-            expires_at: Some(now + Duration::from_secs(4)),
-            is_break: false,
-        });
     }
 
     fn trigger_punishment(&mut self, wa: MonitorWorkArea) {
@@ -2166,48 +2245,21 @@ impl CompanionState {
         self.needs_redraw = true;
     }
 
-    pub fn on_pet_mouse_move(&mut self, lx: f32, ly: f32) {
-        if self.dragging || self.sleeping {
+    pub fn set_bubble_hovered(&mut self, hovered: bool) {
+        if self.bubble_hovered == hovered {
             return;
         }
-        if let Some((px, py)) = self.last_rub_pos {
-            let d = (lx - px).hypot(ly - py);
-            if d < 80.0 {
-                self.rub_distance += d;
+        self.bubble_hovered = hovered;
+        let now = Instant::now();
+        if let Some(ref mut b) = self.bubble {
+            if hovered {
+                if let Some(exp) = b.expires_at.take() {
+                    self.bubble_paused_rem = Some(exp.saturating_duration_since(now));
+                }
+            } else if let Some(rem) = self.bubble_paused_rem.take() {
+                let resume = rem.min(Duration::from_millis(2200)).max(Duration::from_millis(400));
+                b.expires_at = Some(now + resume);
             }
-        }
-        self.last_rub_pos = Some((lx, ly));
-        if self.rub_distance > 190.0 {
-            self.rub_distance = 0.0;
-            self.petting_level = (self.petting_level + 0.45).min(1.0);
-            let was_angry = self.mood == CompanionMood::Angry || self.strike_until.is_some();
-            self.strike_until = None;
-            self.set_mood(CompanionMood::Heart, 3200);
-            let now = Instant::now();
-            if now.duration_since(self.last_pet_bubble) >= Duration::from_secs(8) && self.bubble.is_none() {
-                self.last_pet_bubble = now;
-                let lang = self.lang();
-                let text = if was_angry {
-                    i18n::pick_lang(lang, i18n::FORGIVE_RU, i18n::FORGIVE_EN)
-                } else {
-                    i18n::pick_lang(lang, i18n::PET_RU, i18n::PET_EN)
-                };
-                self.show_bubble(BubbleState {
-                    badge: i18n::tr(lang, "Мурр", "Purr").to_string(),
-                    title: String::new(),
-                    text: text.to_string(),
-                    color_swatch: None,
-                    accent_border: Some(ColorF::rgb(255, 92, 147)),
-                    actions: Vec::new(),
-                    copyable_text: None,
-                    click_notif: None,
-                    click_open_settings_tab: None,
-                    click_open_hub_tab: None,
-                    expires_at: Some(now + Duration::from_secs(4)),
-                    is_break: false,
-                });
-            }
-            self.needs_redraw = true;
         }
     }
 
@@ -2215,11 +2267,14 @@ impl CompanionState {
         let now = Instant::now();
         let lang = self.lang();
         match action {
+            HitAction::BubbleArea | HitAction::HubArea | HitAction::MiniPlayerArea | HitAction::HubResize(_) => {}
             HitAction::BubbleClose => self.clear_bubble(),
             HitAction::BubbleCopy => {
                 if let Some(ref b) = self.bubble {
                     if let Some(ref txt) = b.copyable_text {
                         let _ = crate::watcher::set_clipboard_text(txt);
+                        self.copied_bubble_until = Some(now + Duration::from_millis(1200));
+                        self.needs_redraw = true;
                     }
                 }
             }
@@ -2384,26 +2439,28 @@ impl CompanionState {
                     let _ = crate::win_monitor::activate_notification_app(&item.primary_id, &item.app_name);
                     self.hub_open = false;
                     self.needs_redraw = true;
+                    self.hud_needs_redraw = true;
+                }
+            }
+            HitAction::HubNotifCopy(idx) => {
+                if let Some(item) = self.notif_history.get(idx) {
+                    let text = if item.title.is_empty() {
+                        item.body.clone()
+                    } else if item.body.is_empty() {
+                        item.title.clone()
+                    } else {
+                        format!("{}: {}", item.title, item.body)
+                    };
+                    let _ = crate::watcher::set_clipboard_text(&text);
+                    self.copied_notif = Some((idx, now + Duration::from_millis(1000)));
+                    self.needs_redraw = true;
                 }
             }
             HitAction::HubClipClick(idx) => {
-                if let Some(txt) = self.clip_history.get(idx) {
-                    let _ = crate::watcher::set_clipboard_text(txt);
-                    self.hub_open = false;
-                    self.show_bubble(BubbleState {
-                        badge: i18n::tr(lang, "Буфер", "Clipboard").to_string(),
-                        title: String::new(),
-                        text: i18n::tr(lang, "Скопировано в буфер!", "Copied back to clipboard!").to_string(),
-                        color_swatch: None,
-                        accent_border: None,
-                        actions: Vec::new(),
-                        copyable_text: None,
-                        click_notif: None,
-                        click_open_settings_tab: None,
-                        click_open_hub_tab: None,
-                        expires_at: Some(now + Duration::from_secs(2)),
-                        is_break: false,
-                    });
+                if let Some(item) = self.clip_history.get(idx) {
+                    let _ = crate::watcher::set_clipboard_text(&item.text);
+                    self.copied_clip = Some((idx, now + Duration::from_millis(420)));
+                    self.needs_redraw = true;
                 }
             }
             HitAction::MiniPlayerPrev => {
@@ -2472,17 +2529,11 @@ impl CompanionState {
             scene_progress: scene_p,
             butterfly_pos: self.butterfly_pos,
             stroll_dir: self.walk_dir,
-            blush_alpha: if self.petting_level > 0.1 {
-                self.petting_level
-            } else if self.mood == CompanionMood::Heart {
-                0.8
-            } else {
-                0.0
-            },
+            blush_alpha: if self.mood == CompanionMood::Heart { 0.85 } else { 0.0 },
             glitch_intensity: glitch,
-            petting_level: self.petting_level,
+            petting_level: 0.0,
             vfx_time,
-            show_shadow: true,
+            show_shadow: !self.dragging,
             show_pillow: self.sleeping,
             docked_floor: self.settings.dock_to_taskbar && !self.dragging && !self.flying && !self.gravity_dropping,
             prefer_left: self.prefer_left,
@@ -2555,19 +2606,20 @@ impl CompanionState {
         // Exact companion.css pixel-art palette (#101624 bg, #38bdf8 cyan border, #070b13 outline)
         let card_bg = ColorF::rgb(16, 22, 36);
         let card_border = ColorF::rgb(56, 189, 248);
-        let card_shadow = ColorF::rgba(0, 0, 0, 148);
+        let card_shadow = ColorF::rgba(0, 0, 0, 158);
         let text_primary = ColorF::rgb(241, 245, 249);
         let text_muted = ColorF::rgb(148, 163, 184);
         let accent = ColorF::rgb(125, 211, 252);
 
-        // 2. Draw either Pixel Hub OR Speech Bubble above head
+        self.hub_rect = None;
+
+        // 2. Draw either Pixel Hub OR Speech Bubble OR Hover Mini-Player above head
         if self.hub_open {
             self.draw_pixel_hub(
                 ctx,
                 surf,
                 w,
                 head_top_px,
-                true,
                 card_bg,
                 card_border,
                 card_shadow,
@@ -2582,7 +2634,6 @@ impl CompanionState {
                 &b,
                 w,
                 head_top_px,
-                true,
                 card_bg,
                 b.accent_border.unwrap_or(card_border),
                 card_shadow,
@@ -2593,6 +2644,8 @@ impl CompanionState {
         } else if (self.hovered_pet || self.hovered_ui)
             && self.settings.mini_player_enabled
             && self.activity.has_media_session
+            && !self.sleeping
+            && !self.settings.dnd
             && !self.dragging
         {
             // Hover Mini-Player sits right above pet head just like companion.css
@@ -2601,16 +2654,49 @@ impl CompanionState {
                 surf,
                 w,
                 head_top_px,
-                true,
                 card_bg,
                 card_border,
                 card_shadow,
                 text_primary,
-                accent,
             );
         }
 
         self.needs_redraw = false;
+    }
+
+    fn is_hovered(&self, r: UiRect) -> bool {
+        self.cursor_local.map(|(cx, cy)| r.contains(cx, cy)).unwrap_or(false)
+    }
+
+    /// Computes horizontal shift & visible width limit so overlays NEVER clip off screen edges
+    /// (exact match to companion.ts `updateOverlayPlacement`).
+    fn overlay_x_and_max_w(&self, win_w: f32, box_w: f32) -> (f32, f32) {
+        let d = self.dpi_scale;
+        let margin = (10.0 * d).round();
+        let pad_win = (6.0 * d).round();
+        let mon_left = self.last_wa.work.x as f32;
+        let mon_right = if self.last_wa.work.w > 0 {
+            (self.last_wa.work.x + self.last_wa.work.w) as f32
+        } else {
+            self.win_x as f32 + win_w
+        };
+        let visible_left = (self.win_x as f32 + pad_win).max(mon_left + margin);
+        let visible_right = (self.win_x as f32 + win_w - pad_win).min(mon_right - margin);
+        let max_vis_w = (visible_right - visible_left).max(210.0 * d);
+
+        let w = box_w.min(win_w - pad_win * 2.0);
+        let centered_x = (win_w - w) * 0.5;
+        let screen_left = self.win_x as f32 + centered_x;
+        let screen_right = screen_left + w;
+        let mut shift = 0.0f32;
+        if screen_right > mon_right - margin {
+            shift = (mon_right - margin) - screen_right;
+        } else if screen_left < mon_left + margin {
+            shift = (mon_left + margin) - screen_left;
+        }
+        let max_shift = ((win_w - w) * 0.5 - pad_win).max(0.0);
+        shift = shift.clamp(-max_shift, max_shift);
+        ((centered_x + shift).round(), max_vis_w)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2621,7 +2707,6 @@ impl CompanionState {
         b: &BubbleState,
         win_w: f32,
         head_top_px: f32,
-        dark: bool,
         bg: ColorF,
         border: ColorF,
         shadow: ColorF,
@@ -2630,11 +2715,15 @@ impl CompanionState {
         accent: ColorF,
     ) {
         let d = self.dpi_scale;
-        let font_sz = (self.settings.bubble_font_size as f32) * 0.94 * d;
-        let badge_sz = (self.settings.bubble_font_size as f32) * 0.80 * d;
-        let pad_x = 11.0 * d;
-        let pad_y = 9.0 * d;
-        let card_w = (win_w - 20.0 * d).clamp(190.0 * d, 276.0 * d);
+        let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
+        let font_sz = base_fs * 0.94;
+        let badge_sz = base_fs * 0.82;
+        let btn_fs = base_fs * 0.88;
+        let pad_x = (11.0 * d).round();
+        let pad_t = (9.0 * d).round();
+        let pad_b = (10.0 * d).round();
+        let b2 = (2.0 * d).round();
+        let card_w = (win_w * 0.48).clamp(190.0 * d, win_w - 16.0 * d).round();
         let inner_w = card_w - pad_x * 2.0;
 
         let Ok(fmt_badge) = ctx.make_text_format("Consolas", badge_sz, true, false, TextAlign::Left, true, false) else {
@@ -2646,90 +2735,188 @@ impl CompanionState {
         let Ok(fmt_body) = ctx.make_text_format("Consolas", font_sz, false, true, TextAlign::Left, false, true) else {
             return;
         };
-        let Ok(fmt_btn) = ctx.make_text_format("Consolas", (self.settings.bubble_font_size as f32) * 0.86 * d, true, false, TextAlign::Center, true, false) else {
+        let Ok(fmt_btn) = ctx.make_text_format("Consolas", btn_fs, true, false, TextAlign::Center, true, false) else {
             return;
         };
 
-        let header_h = 24.0 * d;
+        let has_header = !b.badge.is_empty();
+        let btn_sz = (base_fs * 1.35).max(22.0 * d).round();
+        let header_h = if has_header { btn_sz.max(22.0 * d) } else { 0.0 };
+        let header_gap = if has_header { (6.0 * d).round() } else { 0.0 };
         let title_h = if b.title.is_empty() {
             0.0
         } else {
             ctx.measure_text(&b.title, &fmt_title, inner_w, 56.0 * d).1 + 4.0 * d
         };
-        let swatch_w = if b.color_swatch.is_some() { 28.0 * d } else { 0.0 };
+        let swatch_w = if b.color_swatch.is_some() { (31.0 * d).round() } else { 0.0 };
+        let line_h_est = font_sz * 1.32;
+        let max_body_h = (line_h_est * 4.2).max(48.0 * d);
         let body_h = ctx
-            .measure_text(&b.text, &fmt_body, (inner_w - swatch_w).max(60.0), 140.0 * d)
+            .measure_text(&b.text, &fmt_body, (inner_w - swatch_w).max(60.0), max_body_h)
             .1
-            .max(16.0 * d);
-        let actions_h = if b.actions.is_empty() { 0.0 } else { 32.0 * d };
-
-        let card_h = (pad_y + header_h + 4.0 * d + title_h + body_h + actions_h + pad_y)
-            .min((head_top_px - 16.0 * d).max(64.0 * d));
-        let card_x = ((win_w - card_w) * 0.5).round();
-        let card_y = (head_top_px - card_h - 10.0 * d).max(6.0).round();
-
-        surf.draw_pixel_card(card_x, card_y, card_w, card_h, bg, border, shadow, Some(win_w * 0.5), false);
-
-        // Header: boxed pixel badge + square pixel icon buttons (copy & close)
-        let mut cy = card_y + pad_y;
-        let badge_w = (ctx.measure_text(&b.badge, &fmt_badge, inner_w - 56.0 * d, 20.0 * d).0 + 14.0 * d)
-            .clamp(36.0 * d, inner_w - 54.0 * d);
-        let badge_h = 20.0 * d;
-        surf.fill_rect(card_x + pad_x, cy, badge_w, badge_h, ColorF::rgb(23, 37, 61));
-        surf.stroke_rect(card_x + pad_x, cy, badge_w, badge_h, 2.0, ColorF::rgba(56, 189, 248, 128));
-        surf.draw_text(&b.badge, &fmt_badge, card_x + pad_x + 6.0 * d, cy, badge_w - 10.0 * d, badge_h, accent);
-
-        let btn_sz = 20.0 * d;
-        let icon_bg = ColorF::rgb(30, 41, 59);
-        let icon_border = ColorF::rgb(51, 65, 85);
-        let close_rect = UiRect {
-            x: card_x + card_w - pad_x - btn_sz,
-            y: cy,
-            w: btn_sz,
-            h: btn_sz,
+            .min(max_body_h)
+            .max(line_h_est);
+        let actions_h = if b.actions.is_empty() {
+            0.0
+        } else {
+            (9.0 * d + btn_fs * 1.1 + 18.0 * d).round()
         };
-        surf.fill_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, icon_bg);
-        surf.stroke_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, 2.0, icon_border);
-        surf.draw_text("✕", &fmt_btn, close_rect.x, close_rect.y, close_rect.w, close_rect.h, text_muted);
+
+        let card_h = (pad_t + header_h + header_gap + title_h + body_h + actions_h + pad_b)
+            .min((head_top_px - 14.0 * d).max(52.0 * d))
+            .round();
+        let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
+        let card_y = (head_top_px - card_h - 6.0 * d).max(6.0 * d).round();
+        let card_rect = UiRect {
+            x: card_x,
+            y: card_y,
+            w: card_w,
+            h: card_h,
+        };
+
+        let clickable = b.click_notif.is_some()
+            || b.click_open_settings_tab.is_some()
+            || b.click_open_hub_tab.is_some();
+        let card_hovered = clickable && self.is_hovered(card_rect);
+        let eff_bg = if card_hovered { ColorF::rgb(21, 30, 48) } else { bg };
+        let eff_border = if card_hovered { ColorF::rgb(125, 211, 252) } else { border };
+
+        surf.draw_pixel_card(
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            eff_bg,
+            eff_border,
+            shadow,
+            Some(win_w * 0.5),
+            false,
+            d,
+        );
+
+        // Register base BubbleArea first so buttons pushed later take priority
         self.hit_zones.push(HitZone {
-            rect: close_rect,
-            action: HitAction::BubbleClose,
+            rect: card_rect,
+            action: if clickable {
+                HitAction::BubbleBodyClick
+            } else {
+                HitAction::BubbleArea
+            },
         });
 
-        if b.copyable_text.is_some() {
-            let copy_rect = UiRect {
-                x: close_rect.x - btn_sz - 5.0 * d,
-                y: close_rect.y,
+        let mut cy = card_y + pad_t;
+        if has_header {
+            let badge_max_w = (inner_w - btn_sz * 2.0 - 14.0 * d).max(40.0 * d);
+            let badge_tw = ctx.measure_text(&b.badge, &fmt_badge, badge_max_w, header_h).0;
+            let badge_w = (badge_tw + 14.0 * d).clamp(36.0 * d, badge_max_w).round();
+            let badge_h = (badge_sz + 8.0 * d).min(header_h).round();
+            let badge_y = cy + ((header_h - badge_h) * 0.5).floor();
+            surf.fill_rect(card_x + pad_x, badge_y, badge_w, badge_h, ColorF::rgb(23, 37, 61));
+            surf.stroke_rect(card_x + pad_x, badge_y, badge_w, badge_h, b2, ColorF::rgba(56, 189, 248, 115));
+            surf.draw_text(
+                &b.badge,
+                &fmt_badge,
+                card_x + pad_x + 7.0 * d,
+                badge_y,
+                (badge_w - 12.0 * d).max(8.0),
+                badge_h,
+                accent,
+            );
+
+            let close_rect = UiRect {
+                x: (card_x + card_w - pad_x - btn_sz).round(),
+                y: cy,
                 w: btn_sz,
                 h: btn_sz,
             };
-            surf.fill_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_bg);
-            surf.stroke_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, 2.0, icon_border);
-            // Crisp minimal pixel copy icon (two overlapping squares)
-            let ix = copy_rect.x + 5.0 * d;
-            let iy = copy_rect.y + 5.0 * d;
-            surf.stroke_rect(ix + 3.0 * d, iy, 7.0 * d, 7.0 * d, 1.5, text_muted);
-            surf.fill_rect(ix, iy + 3.0 * d, 7.0 * d, 7.0 * d, icon_bg);
-            surf.stroke_rect(ix, iy + 3.0 * d, 7.0 * d, 7.0 * d, 1.5, text_muted);
+            let close_hov = self.is_hovered(close_rect);
+            let icon_px = (10.0 * d).round();
+            surf.fill_rect(
+                close_rect.x,
+                close_rect.y,
+                close_rect.w,
+                close_rect.h,
+                if close_hov { ColorF::rgb(40, 54, 78) } else { ColorF::rgb(30, 41, 59) },
+            );
+            surf.fill_rect(
+                close_rect.x + b2,
+                close_rect.y + close_rect.h - b2 * 2.0,
+                close_rect.w - b2 * 2.0,
+                b2,
+                ColorF::rgba(0, 0, 0, 102),
+            );
+            surf.stroke_rect(
+                close_rect.x,
+                close_rect.y,
+                close_rect.w,
+                close_rect.h,
+                b2,
+                if close_hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(51, 65, 85) },
+            );
+            surf.draw_pixel_close_icon(
+                close_rect.x,
+                close_rect.y,
+                close_rect.w,
+                close_rect.h,
+                icon_px,
+                if close_hov { ColorF::rgb(255, 255, 255) } else { text_muted },
+            );
             self.hit_zones.push(HitZone {
-                rect: copy_rect,
-                action: HitAction::BubbleCopy,
+                rect: close_rect,
+                action: HitAction::BubbleClose,
             });
-        }
 
-        cy += header_h + 2.0 * d;
+            if b.copyable_text.is_some() {
+                let copy_rect = UiRect {
+                    x: (close_rect.x - btn_sz - 5.0 * d).round(),
+                    y: close_rect.y,
+                    w: btn_sz,
+                    h: btn_sz,
+                };
+                let copied = self.copied_bubble_until.map(|u| Instant::now() < u).unwrap_or(false);
+                let copy_hov = self.is_hovered(copy_rect);
+                let cbg = if copied {
+                    ColorF::rgb(20, 83, 45)
+                } else if copy_hov {
+                    ColorF::rgb(40, 54, 78)
+                } else {
+                    ColorF::rgb(30, 41, 59)
+                };
+                let cbdr = if copied {
+                    ColorF::rgb(74, 222, 128)
+                } else if copy_hov {
+                    ColorF::rgb(125, 211, 252)
+                } else {
+                    ColorF::rgb(51, 65, 85)
+                };
+                let cfg = if copied {
+                    ColorF::rgb(134, 239, 172)
+                } else if copy_hov {
+                    ColorF::rgb(255, 255, 255)
+                } else {
+                    text_muted
+                };
+                surf.fill_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, cbg);
+                surf.fill_rect(
+                    copy_rect.x + b2,
+                    copy_rect.y + copy_rect.h - b2 * 2.0,
+                    copy_rect.w - b2 * 2.0,
+                    b2,
+                    ColorF::rgba(0, 0, 0, 102),
+                );
+                surf.stroke_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, b2, cbdr);
+                if copied {
+                    surf.draw_pixel_check_icon(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_px, cfg);
+                } else {
+                    surf.draw_pixel_copy_icon(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_px, cfg);
+                }
+                self.hit_zones.push(HitZone {
+                    rect: copy_rect,
+                    action: HitAction::BubbleCopy,
+                });
+            }
 
-        // Clickable body zone (for notification focus / achievements / stats)
-        if b.click_notif.is_some() || b.click_open_settings_tab.is_some() || b.click_open_hub_tab.is_some() {
-            self.hit_zones.push(HitZone {
-                rect: UiRect {
-                    x: card_x + pad_x,
-                    y: cy,
-                    w: inner_w,
-                    h: (title_h + body_h).max(20.0),
-                },
-                action: HitAction::BubbleBodyClick,
-            });
+            cy += header_h + header_gap;
         }
 
         if !b.title.is_empty() {
@@ -2739,8 +2926,10 @@ impl CompanionState {
 
         if let Some(ref hex) = b.color_swatch {
             if let Some(sw) = ColorF::from_hex(hex) {
-                surf.fill_rect(card_x + pad_x, cy + 1.0 * d, 20.0 * d, 20.0 * d, sw);
-                surf.stroke_rect(card_x + pad_x, cy + 1.0 * d, 20.0 * d, 20.0 * d, 2.0, ColorF::rgb(241, 245, 249));
+                let sw_sz = (22.0 * d).round();
+                surf.fill_rect(card_x + pad_x - b2, cy - b2, sw_sz + b2 * 2.0, sw_sz + b2 * 2.0, ColorF::rgb(7, 11, 19));
+                surf.fill_rect(card_x + pad_x, cy, sw_sz, sw_sz, sw);
+                surf.stroke_rect(card_x + pad_x, cy, sw_sz, sw_sz, b2, ColorF::rgb(241, 245, 249));
             }
         }
         surf.draw_text(
@@ -2752,33 +2941,63 @@ impl CompanionState {
             body_h + 4.0,
             text_primary,
         );
-        cy += body_h + 8.0 * d;
+        cy += body_h + (9.0 * d).round();
 
         // Action buttons row (.btn-primary #38bdf8 / .btn-ghost #1e293b)
         if !b.actions.is_empty() {
-            let gap = 7.0 * d;
+            let gap = (7.0 * d).round();
             let count = b.actions.len() as f32;
-            let bw = (inner_w - gap * (count - 1.0)) / count;
-            let bh = 26.0 * d;
+            let bw = ((inner_w - gap * (count - 1.0)) / count).floor();
+            let bh = (btn_fs * 1.1 + 14.0 * d).round();
             for (i, act) in b.actions.iter().enumerate() {
                 let bx = card_x + pad_x + (i as f32) * (bw + gap);
+                let r = UiRect { x: bx, y: cy, w: bw, h: bh };
+                let hov = self.is_hovered(r);
                 if act.primary {
-                    surf.fill_rect(bx, cy, bw, bh, ColorF::rgb(56, 189, 248));
-                    surf.fill_rect(bx + 2.0, cy + bh - 4.0, (bw - 4.0).max(0.0), 2.0, ColorF::rgb(2, 132, 199));
-                    surf.stroke_rect(bx, cy, bw, bh, 2.0, ColorF::rgb(186, 230, 253));
+                    surf.fill_rect(
+                        bx,
+                        cy,
+                        bw,
+                        bh,
+                        if hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(56, 189, 248) },
+                    );
+                    surf.fill_rect(bx + b2, cy + bh - b2 * 2.0, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgb(2, 132, 199));
+                    surf.fill_rect(bx + b2, cy + b2, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgba(255, 255, 255, 90));
+                    surf.stroke_rect(
+                        bx,
+                        cy,
+                        bw,
+                        bh,
+                        b2,
+                        if hov { ColorF::rgb(224, 242, 254) } else { ColorF::rgb(186, 230, 253) },
+                    );
                     surf.draw_text(&act.label, &fmt_btn, bx, cy, bw, bh, ColorF::rgb(7, 16, 31));
                 } else {
-                    surf.fill_rect(bx, cy, bw, bh, ColorF::rgb(30, 41, 59));
-                    surf.stroke_rect(bx, cy, bw, bh, 2.0, ColorF::rgb(51, 65, 85));
+                    surf.fill_rect(
+                        bx,
+                        cy,
+                        bw,
+                        bh,
+                        if hov { ColorF::rgb(40, 54, 78) } else { ColorF::rgb(30, 41, 59) },
+                    );
+                    surf.fill_rect(bx + b2, cy + bh - b2 * 2.0, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgba(0, 0, 0, 115));
+                    surf.fill_rect(bx + b2, cy + b2, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgba(255, 255, 255, 20));
+                    surf.stroke_rect(
+                        bx,
+                        cy,
+                        bw,
+                        bh,
+                        b2,
+                        if hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(51, 65, 85) },
+                    );
                     surf.draw_text(&act.label, &fmt_btn, bx, cy, bw, bh, text_primary);
                 }
                 self.hit_zones.push(HitZone {
-                    rect: UiRect { x: bx, y: cy, w: bw, h: bh },
+                    rect: r,
                     action: HitAction::BubbleAction(act.id.clone()),
                 });
             }
         }
-        let _ = dark;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2788,7 +3007,6 @@ impl CompanionState {
         surf: &mut LayeredSurface,
         win_w: f32,
         head_top_px: f32,
-        dark: bool,
         bg: ColorF,
         border: ColorF,
         shadow: ColorF,
@@ -2798,247 +3016,949 @@ impl CompanionState {
     ) {
         let d = self.dpi_scale;
         let lang = self.lang();
-        let card_w = (win_w - 10.0 * d).clamp(240.0 * d, 326.0 * d);
-        let card_h = (head_top_px - 16.0 * d).clamp(165.0 * d, 255.0 * d);
-        let card_x = ((win_w - card_w) * 0.5).round();
-        let card_y = (head_top_px - card_h - 10.0 * d).max(4.0).round();
-        let pad = 8.0 * d;
+        let now = Instant::now();
+        let b2 = (2.0 * d).round();
+        let b1 = (1.0 * d).round();
+        let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
 
-        surf.draw_pixel_card(card_x, card_y, card_w, card_h, bg, border, shadow, Some(win_w * 0.5), false);
+        // Exact companion.ts default & saved Hub sizing
+        let scale_clamped = self.effective_scale().clamp(0.85, 1.45) as f32;
+        let default_w_css = (260.0 * scale_clamped).round();
+        let default_h_css = (215.0 * scale_clamped).round();
+        let desired_w = (self.settings.hub_width.map(|v| v as f32).unwrap_or(default_w_css)) * d;
+        let desired_h = (self.settings.hub_height.map(|v| v as f32).unwrap_or(default_h_css)) * d;
 
-        let Ok(fmt_tab) = ctx.make_text_format("Segoe UI", 10.5 * d, true, false, TextAlign::Center, true, false) else {
-            return;
+        let (_, max_vis_w) = self.overlay_x_and_max_w(win_w, desired_w);
+        let max_w = (win_w * 0.96).min(max_vis_w).max(210.0 * d);
+        let max_h = (head_top_px - 14.0 * d).max(130.0 * d);
+        let card_w = desired_w.clamp(210.0 * d, max_w).round();
+        let card_h = desired_h.clamp(130.0 * d, max_h).round();
+        let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
+        let card_y = (head_top_px - card_h - 6.0 * d).max(6.0 * d).round();
+
+        let card_rect = UiRect {
+            x: card_x,
+            y: card_y,
+            w: card_w,
+            h: card_h,
         };
-        let Ok(fmt_item) = ctx.make_text_format("Segoe UI", 11.0 * d, false, false, TextAlign::Left, false, true) else {
-            return;
-        };
-        let Ok(fmt_bold) = ctx.make_text_format("Segoe UI", 11.0 * d, true, false, TextAlign::Left, false, false) else {
-            return;
+        self.hub_rect = Some(card_rect);
+
+        let card_border = if self.hub_resizing.is_some() {
+            ColorF::rgb(125, 211, 252)
+        } else {
+            border
         };
 
-        // Tab bar (4 tabs + close)
-        let tabs = [
-            (HubTab::Notifs, i18n::tr(lang, "Уведы", "Alerts")),
-            (HubTab::Clip, i18n::tr(lang, "Буфер", "Clip")),
-            (HubTab::Stats, i18n::tr(lang, "Статы", "Stats")),
-            (HubTab::Typing, i18n::tr(lang, "Печать", "Typing")),
+        surf.draw_pixel_card(
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            bg,
+            card_border,
+            shadow,
+            Some(win_w * 0.5),
+            false,
+            d,
+        );
+
+        // Base HubArea zone so clicking empty padding inside Hub never drags the pet
+        self.hit_zones.push(HitZone {
+            rect: card_rect,
+            action: HitAction::HubArea,
+        });
+
+        let pad_x = (8.0 * d).round();
+        let pad_y = (7.0 * d).round();
+        let gap = (6.0 * d).round();
+        let inner_x = card_x + pad_x;
+        let inner_w = (card_w - pad_x * 2.0).max(120.0);
+
+        // Typography matching companion.css 1-to-1 (Consolas with exact calc(--bubble-font-size * factor))
+        let fs_tab = base_fs * 0.88;
+        let fs_meta = base_fs * 0.82;
+        let fs_text = base_fs * 0.94;
+        let fs_empty = base_fs * 0.92;
+        let fs_footer = base_fs * 0.84;
+        let fs_sec = base_fs * 0.80;
+        let fs_stat = base_fs * 0.88;
+
+        let Ok(fmt_tab) = ctx.make_text_format("Consolas", fs_tab, true, false, TextAlign::Center, true, false) else { return; };
+        let Ok(fmt_meta_l) = ctx.make_text_format("Consolas", fs_meta, true, false, TextAlign::Left, true, false) else { return; };
+        let Ok(fmt_meta_r) = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Right, true, false) else { return; };
+        let Ok(fmt_text) = ctx.make_text_format("Consolas", fs_text, false, false, TextAlign::Left, false, true) else { return; };
+        let Ok(fmt_empty) = ctx.make_text_format("Consolas", fs_empty, false, false, TextAlign::Center, false, true) else { return; };
+        let Ok(fmt_footer) = ctx.make_text_format("Consolas", fs_footer, true, false, TextAlign::Center, true, false) else { return; };
+        let Ok(fmt_sec) = ctx.make_text_format("Consolas", fs_sec, true, false, TextAlign::Left, true, false) else { return; };
+        let Ok(fmt_stat_l) = ctx.make_text_format("Consolas", fs_stat, false, false, TextAlign::Left, true, false) else { return; };
+        let Ok(fmt_stat_r) = ctx.make_text_format("Consolas", fs_stat, true, false, TextAlign::Right, true, false) else { return; };
+
+        // --- 1. Header: flex-wrap tabs + square pixel × button ---
+        let notifs_lbl = if self.notif_history.is_empty() {
+            i18n::tr(lang, "Уведы", "Alerts").to_string()
+        } else {
+            format!("{} ({})", i18n::tr(lang, "Уведы", "Alerts"), self.notif_history.len())
+        };
+        let clip_lbl = if self.clip_history.is_empty() {
+            i18n::tr(lang, "Буфер", "Clipboard").to_string()
+        } else {
+            format!("{} ({})", i18n::tr(lang, "Буфер", "Clipboard"), self.clip_history.len())
+        };
+        let stats_lbl = i18n::tr(lang, "Статистика", "Stats").to_string();
+        let typing_lbl = i18n::tr(lang, "Печать", "Typing").to_string();
+
+        let tab_specs = [
+            (HubTab::Notifs, notifs_lbl),
+            (HubTab::Clip, clip_lbl),
+            (HubTab::Stats, stats_lbl),
+            (HubTab::Typing, typing_lbl),
         ];
-        let close_w = 20.0 * d;
-        let tab_h = 22.0 * d;
-        let tab_w = (card_w - pad * 2.0 - close_w - 4.0 * d) / 4.0;
-        let ty = card_y + pad;
 
-        for (i, &(tab, label)) in tabs.iter().enumerate() {
-            let tx = card_x + pad + (i as f32) * tab_w;
-            let active = self.hub_tab == tab;
-            let tbg = if active {
-                ColorF::rgb(14, 165, 233)
-            } else if dark {
-                ColorF::rgb(26, 36, 54)
+        let close_sz = (base_fs * 1.35).max(22.0 * d).round();
+        let tabs_area_w = (inner_w - close_sz - gap).max(80.0);
+        let tab_gap = (4.0 * d).round();
+        let tab_pad_x = (6.0 * d).round();
+        let tab_h = (fs_tab * 1.2 + 8.0 * d + b2 * 2.0).max(close_sz).round();
+
+        // Measure natural width of each tab and flex-wrap into rows (exact CSS flex: 1 1 auto; flex-wrap: wrap)
+        let nat_ws: Vec<f32> = tab_specs
+            .iter()
+            .map(|(_, lbl)| (ctx.measure_text(lbl, &fmt_tab, tabs_area_w, tab_h).0 + tab_pad_x * 2.0 + b2 * 2.0).ceil())
+            .collect();
+
+        let mut tab_rows: Vec<Vec<usize>> = Vec::new();
+        let mut cur_row: Vec<usize> = Vec::new();
+        let mut cur_w = 0.0f32;
+        for (i, &nw) in nat_ws.iter().enumerate() {
+            let add_w = if cur_row.is_empty() { nw } else { tab_gap + nw };
+            if !cur_row.is_empty() && cur_w + add_w > tabs_area_w + 1.0 {
+                tab_rows.push(cur_row);
+                cur_row = vec![i];
+                cur_w = nw;
             } else {
-                ColorF::rgb(226, 232, 240)
-            };
-            let tfg = if active { ColorF::rgb(255, 255, 255) } else { text_muted };
-            surf.fill_rect(tx, ty, tab_w - 2.0 * d, tab_h, tbg);
-            surf.draw_text(label, &fmt_tab, tx, ty, tab_w - 2.0 * d, tab_h, tfg);
-            self.hit_zones.push(HitZone {
-                rect: UiRect { x: tx, y: ty, w: tab_w - 2.0 * d, h: tab_h },
-                action: HitAction::HubTab(tab),
-            });
+                cur_row.push(i);
+                cur_w += add_w;
+            }
+        }
+        if !cur_row.is_empty() {
+            tab_rows.push(cur_row);
         }
 
-        let close_r = UiRect {
-            x: card_x + card_w - pad - close_w,
-            y: ty,
-            w: close_w,
-            h: tab_h,
+        let header_y = card_y + pad_y;
+        let tabs_total_h = (tab_rows.len() as f32) * tab_h + ((tab_rows.len().saturating_sub(1)) as f32) * tab_gap;
+        let header_h = tabs_total_h.max(close_sz);
+
+        for (r_idx, row_indices) in tab_rows.iter().enumerate() {
+            let ry = header_y + (r_idx as f32) * (tab_h + tab_gap);
+            let sum_nat: f32 = row_indices.iter().map(|&i| nat_ws[i]).sum();
+            let total_gaps = tab_gap * (row_indices.len().saturating_sub(1) as f32);
+            let avail = (tabs_area_w - total_gaps).max(40.0);
+            let extra_each = if avail > sum_nat {
+                (avail - sum_nat) / (row_indices.len() as f32)
+            } else {
+                0.0
+            };
+            let shrink_scale = if sum_nat > avail && sum_nat > 0.0 {
+                avail / sum_nat
+            } else {
+                1.0
+            };
+            let mut tx = inner_x;
+            for (pos, &i) in row_indices.iter().enumerate() {
+                let is_last = pos + 1 == row_indices.len();
+                let tw = if is_last {
+                    (inner_x + tabs_area_w - tx).max(24.0)
+                } else {
+                    ((nat_ws[i] * shrink_scale) + extra_each).round()
+                };
+                let (tab, ref lbl) = tab_specs[i];
+                let rect = UiRect { x: tx, y: ry, w: tw, h: tab_h };
+                let active = self.hub_tab == tab;
+                let hov = self.is_hovered(rect);
+                if active {
+                    surf.fill_rect(tx, ry, tw, tab_h, ColorF::rgb(56, 189, 248));
+                    surf.fill_rect(tx + b2, ry + tab_h - b2 * 2.0, (tw - b2 * 2.0).max(0.0), b2, ColorF::rgb(2, 132, 199));
+                    surf.stroke_rect(tx, ry, tw, tab_h, b2, ColorF::rgb(186, 230, 253));
+                    surf.draw_text(lbl, &fmt_tab, tx + b2, ry, (tw - b2 * 2.0).max(4.0), tab_h, ColorF::rgb(7, 16, 31));
+                } else {
+                    surf.fill_rect(tx, ry, tw, tab_h, ColorF::rgb(26, 36, 56));
+                    surf.fill_rect(tx + b2, ry + tab_h - b2 * 2.0, (tw - b2 * 2.0).max(0.0), b2, ColorF::rgba(0, 0, 0, 90));
+                    surf.stroke_rect(
+                        tx,
+                        ry,
+                        tw,
+                        tab_h,
+                        b2,
+                        if hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(51, 65, 85) },
+                    );
+                    surf.draw_text(
+                        lbl,
+                        &fmt_tab,
+                        tx + b2,
+                        ry,
+                        (tw - b2 * 2.0).max(4.0),
+                        tab_h,
+                        if hov { text_primary } else { text_muted },
+                    );
+                }
+                self.hit_zones.push(HitZone {
+                    rect,
+                    action: HitAction::HubTab(tab),
+                });
+                tx += tw + tab_gap;
+            }
+        }
+
+        // Close button (vertically centered in .hub-header, exact .bubble-icon-btn)
+        let close_rect = UiRect {
+            x: (inner_x + inner_w - close_sz).round(),
+            y: (header_y + (header_h - close_sz) * 0.5).round(),
+            w: close_sz,
+            h: close_sz,
         };
-        surf.draw_text("✕", &fmt_tab, close_r.x, close_r.y, close_r.w, close_r.h, text_muted);
+        let close_hov = self.is_hovered(close_rect);
+        surf.fill_rect(
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            if close_hov { ColorF::rgb(40, 54, 78) } else { ColorF::rgb(30, 41, 59) },
+        );
+        surf.fill_rect(
+            close_rect.x + b2,
+            close_rect.y + close_rect.h - b2 * 2.0,
+            close_rect.w - b2 * 2.0,
+            b2,
+            ColorF::rgba(0, 0, 0, 102),
+        );
+        surf.stroke_rect(
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            b2,
+            if close_hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(51, 65, 85) },
+        );
+        surf.draw_pixel_close_icon(
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            (10.0 * d).round(),
+            if close_hov { ColorF::rgb(255, 255, 255) } else { text_muted },
+        );
         self.hit_zones.push(HitZone {
-            rect: close_r,
+            rect: close_rect,
             action: HitAction::HubClose,
         });
 
-        // Content area
-        let content_y = ty + tab_h + 6.0 * d;
-        let footer_h = 24.0 * d;
-        let content_h = (card_h - (content_y - card_y) - footer_h - pad).max(40.0);
-        let inner_w = card_w - pad * 2.0;
+        // --- 2. Footer geometry (.hub-footer: border-top 2px #1e293b, padding-top 2px) ---
+        let footer_btn_h = (fs_footer * 1.25 + 8.0 * d + b2 * 2.0).max(24.0 * d).round();
+        let footer_top_pad = (4.0 * d).round();
+        let footer_total_h = b2 + footer_top_pad + footer_btn_h;
+        let footer_line_y = (card_y + card_h - pad_y - footer_total_h).round();
+        let footer_btn_y = footer_line_y + b2 + footer_top_pad;
+
+        surf.fill_rect(inner_x, footer_line_y, inner_w, b2, ColorF::rgb(30, 41, 59));
+
+        let show_clear = match self.hub_tab {
+            HubTab::Notifs => !self.notif_history.is_empty(),
+            HubTab::Clip => !self.clip_history.is_empty(),
+            _ => false,
+        };
+        let clr_lbl = i18n::tr(lang, "Очистить", "Clear");
+        let clr_w = if show_clear {
+            (ctx.measure_text(clr_lbl, &fmt_footer, inner_w * 0.45, footer_btn_h).0 + 18.0 * d + b2 * 2.0).ceil()
+        } else {
+            0.0
+        };
+        let set_w = if show_clear {
+            (inner_w - clr_w - gap).max(60.0)
+        } else {
+            inner_w
+        };
+
+        let set_rect = UiRect {
+            x: inner_x,
+            y: footer_btn_y,
+            w: set_w,
+            h: footer_btn_h,
+        };
+        let set_hov = self.is_hovered(set_rect);
+        surf.fill_rect(
+            set_rect.x,
+            set_rect.y,
+            set_rect.w,
+            set_rect.h,
+            if set_hov { ColorF::rgb(40, 54, 78) } else { ColorF::rgb(30, 41, 59) },
+        );
+        surf.fill_rect(
+            set_rect.x + b2,
+            set_rect.y + set_rect.h - b2 * 2.0,
+            (set_rect.w - b2 * 2.0).max(0.0),
+            b2,
+            ColorF::rgba(0, 0, 0, 90),
+        );
+        surf.stroke_rect(
+            set_rect.x,
+            set_rect.y,
+            set_rect.w,
+            set_rect.h,
+            b2,
+            if set_hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(51, 65, 85) },
+        );
+        surf.draw_text(
+            i18n::tr(lang, "Настройки", "Settings"),
+            &fmt_footer,
+            set_rect.x,
+            set_rect.y,
+            set_rect.w,
+            set_rect.h,
+            if set_hov { ColorF::rgb(255, 255, 255) } else { ColorF::rgb(226, 232, 240) },
+        );
+        self.hit_zones.push(HitZone {
+            rect: set_rect,
+            action: HitAction::HubSettings,
+        });
+
+        if show_clear {
+            let clr_rect = UiRect {
+                x: (inner_x + set_w + gap).round(),
+                y: footer_btn_y,
+                w: clr_w,
+                h: footer_btn_h,
+            };
+            let clr_hov = self.is_hovered(clr_rect);
+            surf.fill_rect(clr_rect.x, clr_rect.y, clr_rect.w, clr_rect.h, ColorF::rgb(30, 41, 59));
+            surf.fill_rect(
+                clr_rect.x + b2,
+                clr_rect.y + clr_rect.h - b2 * 2.0,
+                (clr_rect.w - b2 * 2.0).max(0.0),
+                b2,
+                ColorF::rgba(0, 0, 0, 90),
+            );
+            surf.stroke_rect(
+                clr_rect.x,
+                clr_rect.y,
+                clr_rect.w,
+                clr_rect.h,
+                b2,
+                if clr_hov { ColorF::rgb(248, 113, 113) } else { ColorF::rgb(51, 65, 85) },
+            );
+            surf.draw_text(
+                clr_lbl,
+                &fmt_footer,
+                clr_rect.x,
+                clr_rect.y,
+                clr_rect.w,
+                clr_rect.h,
+                if clr_hov { ColorF::rgb(252, 165, 165) } else { text_muted },
+            );
+            self.hit_zones.push(HitZone {
+                rect: clr_rect,
+                action: HitAction::HubClear,
+            });
+        }
+
+        // --- 3. Clipped Scrollable List Area (.hub-list) ---
+        let list_y = (header_y + header_h + gap).round();
+        let list_h = (footer_line_y - gap - list_y).max(24.0).round();
+        let sb_w = (6.0 * d).round();
+        let sb_gap = (2.0 * d).round();
+        let item_gap = (5.0 * d).round();
+        let item_pad_x = (7.0 * d).round();
+        let item_pad_y = (5.0 * d).round();
+        let item_bg = ColorF::rgb(23, 33, 54);       // #172136
+        let item_bdr = ColorF::rgb(38, 53, 80);      // #263550
+        let item_bg_hov = ColorF::rgb(29, 42, 68);   // #1d2a44
+        let item_bdr_hov = ColorF::rgb(56, 189, 248); // #38bdf8
+
+        let meta_h = (fs_meta * 1.25).ceil();
+        let two_line_max = (fs_text * 1.28 * 2.15).ceil();
+        let copy_sz = (base_fs * 1.25).max(20.0 * d).round();
+        let stat_row_h = (fs_stat * 1.32).ceil();
+        let sec_h = (fs_sec * 1.3 + 4.0 * d).ceil();
+
+        // Pre-measure total content height for accurate scrollbar + scroll clamp
+        let list_w_full = inner_w;
+        let measure_list_w = inner_w - sb_w - sb_gap;
+        let total_content_h = match self.hub_tab {
+            HubTab::Notifs => {
+                if self.notif_history.is_empty() {
+                    0.0
+                } else {
+                    let body_w = (measure_list_w - item_pad_x * 2.0 - copy_sz - 6.0 * d - b2 * 2.0).max(40.0);
+                    let mut h = 0.0f32;
+                    for (i, item) in self.notif_history.iter().enumerate() {
+                        let line = notif_combined_text(item);
+                        let th = ctx.measure_text(&line, &fmt_text, body_w, two_line_max).1.min(two_line_max).max(fs_text * 1.2);
+                        let ch = (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil();
+                        h += ch + if i > 0 { item_gap } else { 0.0 };
+                    }
+                    h
+                }
+            }
+            HubTab::Clip => {
+                if self.clip_history.is_empty() {
+                    0.0
+                } else {
+                    let body_w = (measure_list_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
+                    let mut h = 0.0f32;
+                    for (i, item) in self.clip_history.iter().enumerate() {
+                        let th = ctx.measure_text(&item.text, &fmt_text, body_w, two_line_max).1.min(two_line_max).max(fs_text * 1.2);
+                        let ch = (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil();
+                        h += ch + if i > 0 { item_gap } else { 0.0 };
+                    }
+                    h
+                }
+            }
+            HubTab::Stats => {
+                let today = &self.daily_stats.data.today;
+                let has_bar = today.work_sec + today.rest_sec > 0;
+                let today_card_h = item_pad_y * 2.0 + stat_row_h * 3.0 + 4.0 * d + if has_bar { 9.0 * d } else { 0.0 } + b2 * 2.0;
+                let hist_count = self.daily_stats.data.history.len().min(7);
+                let hist_h = if hist_count == 0 {
+                    ctx.measure_text(
+                        i18n::tr(lang, "Истории пока нет: появится завтра.", "No history yet: it will show up tomorrow."),
+                        &fmt_empty,
+                        measure_list_w - 12.0 * d,
+                        80.0 * d,
+                    ).1 + 24.0 * d
+                } else {
+                    let row_card_h = item_pad_y * 2.0 + stat_row_h + b2 * 2.0;
+                    (hist_count as f32) * row_card_h + ((hist_count.saturating_sub(1)) as f32) * item_gap
+                };
+                let hint_h = ctx.measure_text(
+                    i18n::tr(
+                        lang,
+                        "Работа: ты за ПК (была активность за последнюю минуту). Отдых: простой при включённом ПК.",
+                        "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
+                    ),
+                    &fmt_empty,
+                    measure_list_w - 12.0 * d,
+                    120.0 * d,
+                ).1 + 24.0 * d;
+                sec_h + item_gap + today_card_h + item_gap + sec_h + item_gap + hist_h + item_gap + hint_h
+            }
+            HubTab::Typing => {
+                let today = &self.daily_stats.data.today;
+                if self.daily_stats.data.top_typing.is_empty() && today.typing_sessions == 0 {
+                    0.0
+                } else {
+                    let today_card_h = item_pad_y * 2.0 + stat_row_h * 3.0 + 4.0 * d + b2 * 2.0;
+                    let rec_count = self.daily_stats.data.top_typing.len().min(5);
+                    let rec_h = if rec_count == 0 {
+                        0.0
+                    } else {
+                        let row_card_h = item_pad_y * 2.0 + stat_row_h + b2 * 2.0;
+                        item_gap + sec_h + item_gap + (rec_count as f32) * row_card_h + ((rec_count.saturating_sub(1)) as f32) * item_gap
+                    };
+                    sec_h + item_gap + today_card_h + rec_h
+                }
+            }
+        };
+
+        let needs_sb = total_content_h > list_h + 1.0;
+        self.hub_max_scroll = (total_content_h - list_h).max(0.0);
+        self.hub_scroll = self.hub_scroll.clamp(0.0, self.hub_max_scroll);
+        let item_w = if needs_sb {
+            (list_w_full - sb_w - sb_gap).max(60.0)
+        } else {
+            list_w_full
+        };
+
+        // Push Direct2D clip rect for exact CSS overflow-y: auto clipping!
+        surf.push_clip(inner_x, list_y, item_w, list_h);
+        let mut cy = list_y - self.hub_scroll;
+        let list_bottom = list_y + list_h;
 
         match self.hub_tab {
             HubTab::Notifs => {
                 if self.notif_history.is_empty() {
                     surf.draw_text(
-                        i18n::tr(lang, "Пока тихо — уведомлений не было.", "All quiet — no notifications yet."),
-                        &fmt_item,
-                        card_x + pad,
-                        content_y + 12.0 * d,
-                        inner_w,
-                        content_h,
+                        i18n::tr(
+                            lang,
+                            "Пока тихо — перехваченных уведомлений ещё не было.",
+                            "All quiet — no intercepted notifications yet.",
+                        ),
+                        &fmt_empty,
+                        inner_x + 6.0 * d,
+                        list_y + 12.0 * d,
+                        (item_w - 12.0 * d).max(40.0),
+                        (list_h - 12.0 * d).max(20.0),
                         text_muted,
                     );
                 } else {
-                    let row_h = 34.0 * d;
-                    let start = (self.hub_scroll as usize).min(self.notif_history.len().saturating_sub(1));
-                    let max_rows = (content_h / row_h).floor().max(1.0) as usize;
-                    for (slot, idx) in (start..(start + max_rows).min(self.notif_history.len())).enumerate() {
+                    let body_w = (item_w - item_pad_x * 2.0 - copy_sz - 6.0 * d - b2 * 2.0).max(40.0);
+                    let time_w = (ctx.measure_text("00:00", &fmt_meta_r, 80.0 * d, meta_h).0 + 4.0 * d).ceil();
+                    for idx in 0..self.notif_history.len() {
                         let item = &self.notif_history[idx];
-                        let ry = content_y + (slot as f32) * row_h;
-                        let rbg = if dark { ColorF::rgba(30, 41, 59, 170) } else { ColorF::rgba(226, 232, 240, 170) };
-                        surf.fill_rect(card_x + pad, ry, inner_w, row_h - 3.0 * d, rbg);
-                        let hdr = format!("{}  {}", item.app_name, item.time_str);
-                        surf.draw_text(&hdr, &fmt_bold, card_x + pad + 4.0 * d, ry + 2.0 * d, inner_w - 8.0 * d, 14.0 * d, accent);
-                        let line = if item.title.is_empty() {
-                            item.body.clone()
-                        } else if item.body.is_empty() {
-                            item.title.clone()
-                        } else {
-                            format!("{}: {}", item.title, item.body)
-                        };
-                        surf.draw_text(&line, &fmt_item, card_x + pad + 4.0 * d, ry + 16.0 * d, inner_w - 8.0 * d, 15.0 * d, text_primary);
-                        self.hit_zones.push(HitZone {
-                            rect: UiRect { x: card_x + pad, y: ry, w: inner_w, h: row_h - 3.0 * d },
-                            action: HitAction::HubNotifClick(idx),
-                        });
+                        let line = notif_combined_text(item);
+                        let th = ctx.measure_text(&line, &fmt_text, body_w, two_line_max).1.min(two_line_max).max(fs_text * 1.2);
+                        let ch = (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil();
+
+                        if cy + ch >= list_y && cy <= list_bottom {
+                            let row_rect = UiRect { x: inner_x, y: cy, w: item_w, h: ch };
+                            let vis_top = row_rect.y.max(list_y);
+                            let vis_bot = (row_rect.y + row_rect.h).min(list_bottom);
+                            let vis_row_rect = UiRect {
+                                x: row_rect.x,
+                                y: vis_top,
+                                w: row_rect.w,
+                                h: (vis_bot - vis_top).max(0.0),
+                            };
+                            let copy_rect = UiRect {
+                                x: (inner_x + item_w - b2 - item_pad_x - copy_sz).round(),
+                                y: (cy + b2 + item_pad_y).round(),
+                                w: copy_sz,
+                                h: copy_sz,
+                            };
+                            let copy_hov = self.is_hovered(copy_rect) && copy_rect.y + copy_rect.h > list_y && copy_rect.y < list_bottom;
+                            let row_hov = self.is_hovered(vis_row_rect) && !copy_hov;
+
+                            surf.fill_rect(
+                                inner_x,
+                                cy,
+                                item_w,
+                                ch,
+                                if row_hov { item_bg_hov } else { item_bg },
+                            );
+                            surf.stroke_rect(
+                                inner_x,
+                                cy,
+                                item_w,
+                                ch,
+                                b2,
+                                if row_hov { item_bdr_hov } else { item_bdr },
+                            );
+
+                            let bx = inner_x + b2 + item_pad_x;
+                            let by = cy + b2 + item_pad_y;
+                            surf.draw_text(
+                                &item.app_name,
+                                &fmt_meta_l,
+                                bx,
+                                by,
+                                (body_w - time_w - 6.0 * d).max(24.0),
+                                meta_h,
+                                accent,
+                            );
+                            surf.draw_text(
+                                &item.time_str,
+                                &fmt_meta_r,
+                                bx + body_w - time_w,
+                                by,
+                                time_w,
+                                meta_h,
+                                ColorF::rgb(100, 116, 139), // #64748b
+                            );
+                            surf.draw_text(
+                                &line,
+                                &fmt_text,
+                                bx,
+                                by + meta_h + 2.0 * d,
+                                body_w,
+                                th + 2.0,
+                                ColorF::rgb(226, 232, 240), // #e2e8f0
+                            );
+
+                            // Right-side square pixel copy button (.hub-item-copy)
+                            let is_copied = self
+                                .copied_notif
+                                .map(|(ci, until)| ci == idx && now < until)
+                                .unwrap_or(false);
+                            let cbg = if is_copied {
+                                ColorF::rgb(20, 83, 45)
+                            } else {
+                                ColorF::rgb(30, 41, 59)
+                            };
+                            let cbdr = if is_copied {
+                                ColorF::rgb(74, 222, 128)
+                            } else if copy_hov {
+                                ColorF::rgb(125, 211, 252)
+                            } else {
+                                ColorF::rgb(51, 65, 85)
+                            };
+                            let cfg = if is_copied {
+                                ColorF::rgb(134, 239, 172)
+                            } else if copy_hov {
+                                ColorF::rgb(255, 255, 255)
+                            } else {
+                                text_muted
+                            };
+                            surf.fill_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, cbg);
+                            surf.stroke_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, b2, cbdr);
+                            let icon_px = (9.0 * d).round();
+                            if is_copied {
+                                surf.draw_pixel_check_icon(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_px, cfg);
+                            } else {
+                                surf.draw_pixel_copy_icon(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_px, cfg);
+                            }
+
+                            if vis_row_rect.h > 1.0 {
+                                self.hit_zones.push(HitZone {
+                                    rect: vis_row_rect,
+                                    action: HitAction::HubNotifClick(idx),
+                                });
+                            }
+                            let c_top = copy_rect.y.max(list_y);
+                            let c_bot = (copy_rect.y + copy_rect.h).min(list_bottom);
+                            if c_bot > c_top + 1.0 {
+                                self.hit_zones.push(HitZone {
+                                    rect: UiRect { x: copy_rect.x, y: c_top, w: copy_rect.w, h: c_bot - c_top },
+                                    action: HitAction::HubNotifCopy(idx),
+                                });
+                            }
+                        }
+                        cy += ch + item_gap;
                     }
                 }
             }
             HubTab::Clip => {
                 if self.clip_history.is_empty() {
                     surf.draw_text(
-                        i18n::tr(lang, "История буфера пуста — скопируй что-нибудь!", "Clipboard history is empty!"),
-                        &fmt_item,
-                        card_x + pad,
-                        content_y + 12.0 * d,
-                        inner_w,
-                        content_h,
+                        i18n::tr(
+                            lang,
+                            "История буфера пуста — скопируй что-нибудь!",
+                            "Clipboard history is empty — copy something!",
+                        ),
+                        &fmt_empty,
+                        inner_x + 6.0 * d,
+                        list_y + 12.0 * d,
+                        (item_w - 12.0 * d).max(40.0),
+                        (list_h - 12.0 * d).max(20.0),
                         text_muted,
                     );
                 } else {
-                    let row_h = 26.0 * d;
-                    let start = (self.hub_scroll as usize).min(self.clip_history.len().saturating_sub(1));
-                    let max_rows = (content_h / row_h).floor().max(1.0) as usize;
-                    for (slot, idx) in (start..(start + max_rows).min(self.clip_history.len())).enumerate() {
-                        let txt = &self.clip_history[idx];
-                        let ry = content_y + (slot as f32) * row_h;
-                        let rbg = if dark { ColorF::rgba(30, 41, 59, 170) } else { ColorF::rgba(226, 232, 240, 170) };
-                        surf.fill_rect(card_x + pad, ry, inner_w, row_h - 3.0 * d, rbg);
-                        let preview: String = txt.replace(['\r', '\n'], " ").chars().take(48).collect();
-                        surf.draw_text(&preview, &fmt_item, card_x + pad + 5.0 * d, ry + 4.0 * d, inner_w - 10.0 * d, 18.0 * d, text_primary);
-                        self.hit_zones.push(HitZone {
-                            rect: UiRect { x: card_x + pad, y: ry, w: inner_w, h: row_h - 3.0 * d },
-                            action: HitAction::HubClipClick(idx),
-                        });
+                    let body_w = (item_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
+                    let time_w = (ctx.measure_text("00:00", &fmt_meta_r, 80.0 * d, meta_h).0 + 4.0 * d).ceil();
+                    let clip_label = i18n::tr(lang, "Буфер", "Clipboard");
+                    for idx in 0..self.clip_history.len() {
+                        let item = &self.clip_history[idx];
+                        let th = ctx.measure_text(&item.text, &fmt_text, body_w, two_line_max).1.min(two_line_max).max(fs_text * 1.2);
+                        let ch = (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil();
+
+                        if cy + ch >= list_y && cy <= list_bottom {
+                            let vis_top = cy.max(list_y);
+                            let vis_bot = (cy + ch).min(list_bottom);
+                            let vis_rect = UiRect {
+                                x: inner_x,
+                                y: vis_top,
+                                w: item_w,
+                                h: (vis_bot - vis_top).max(0.0),
+                            };
+                            let is_copied = self
+                                .copied_clip
+                                .map(|(ci, until)| ci == idx && now < until)
+                                .unwrap_or(false);
+                            let hov = self.is_hovered(vis_rect);
+
+                            let rbg = if is_copied {
+                                ColorF::rgb(19, 53, 38) // #133526
+                            } else if hov {
+                                item_bg_hov
+                            } else {
+                                item_bg
+                            };
+                            let rbdr = if is_copied {
+                                ColorF::rgb(74, 222, 128) // #4ade80
+                            } else if hov {
+                                item_bdr_hov
+                            } else {
+                                item_bdr
+                            };
+                            surf.fill_rect(inner_x, cy, item_w, ch, rbg);
+                            surf.stroke_rect(inner_x, cy, item_w, ch, b2, rbdr);
+
+                            let bx = inner_x + b2 + item_pad_x;
+                            let by = cy + b2 + item_pad_y;
+                            surf.draw_text(
+                                clip_label,
+                                &fmt_meta_l,
+                                bx,
+                                by,
+                                (body_w - time_w - 6.0 * d).max(24.0),
+                                meta_h,
+                                accent,
+                            );
+                            surf.draw_text(
+                                &item.time_str,
+                                &fmt_meta_r,
+                                bx + body_w - time_w,
+                                by,
+                                time_w,
+                                meta_h,
+                                ColorF::rgb(100, 116, 139),
+                            );
+                            surf.draw_text(
+                                &item.text,
+                                &fmt_text,
+                                bx,
+                                by + meta_h + 2.0 * d,
+                                body_w,
+                                th + 2.0,
+                                ColorF::rgb(226, 232, 240),
+                            );
+                            if vis_rect.h > 1.0 {
+                                self.hit_zones.push(HitZone {
+                                    rect: vis_rect,
+                                    action: HitAction::HubClipClick(idx),
+                                });
+                            }
+                        }
+                        cy += ch + item_gap;
                     }
                 }
             }
             HubTab::Stats => {
-                let t = &self.daily_stats.data.today;
-                let work = format_duration(t.work_sec, lang.as_str());
-                let rest = format_duration(t.rest_sec, lang.as_str());
-                let lines = [
-                    format!("{}: {work}", i18n::tr(lang, "Работа сегодня", "Work today")),
-                    format!("{}: {rest}", i18n::tr(lang, "Отдых сегодня", "Rest today")),
-                    format!("{}: {}", i18n::tr(lang, "Перерывов", "Breaks"), t.breaks),
+                let today = self.daily_stats.data.today.clone();
+                let history: Vec<_> = self.daily_stats.data.history.iter().take(7).cloned().collect();
+                let body_w = (item_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
+
+                // Section: СЕГОДНЯ / TODAY
+                surf.draw_text(
+                    i18n::tr(lang, "СЕГОДНЯ", "TODAY"),
+                    &fmt_sec,
+                    inner_x + 2.0 * d,
+                    cy + 2.0 * d,
+                    item_w,
+                    sec_h,
+                    accent,
+                );
+                cy += sec_h + item_gap;
+
+                // Today static card
+                let total_sec = today.work_sec + today.rest_sec;
+                let has_bar = total_sec > 0;
+                let today_card_h = (item_pad_y * 2.0 + stat_row_h * 3.0 + 4.0 * d + if has_bar { 9.0 * d } else { 0.0 } + b2 * 2.0).ceil();
+                surf.fill_rect(inner_x, cy, item_w, today_card_h, item_bg);
+                surf.stroke_rect(inner_x, cy, item_w, today_card_h, b2, item_bdr);
+
+                let bx = inner_x + b2 + item_pad_x;
+                let mut ry = cy + b2 + item_pad_y;
+                let rows_today = [
+                    (i18n::tr(lang, "Работа", "Work"), format_duration(today.work_sec, lang.as_str())),
+                    (i18n::tr(lang, "Отдых", "Rest"), format_duration(today.rest_sec, lang.as_str())),
+                    (i18n::tr(lang, "Перерывов", "Breaks"), today.breaks.to_string()),
                 ];
-                for (i, line) in lines.iter().enumerate() {
-                    surf.draw_text(
-                        line,
-                        &fmt_bold,
-                        card_x + pad + 2.0 * d,
-                        content_y + (i as f32) * 18.0 * d,
-                        inner_w,
-                        18.0 * d,
-                        if i == 0 { accent } else { text_primary },
-                    );
+                for (lbl, val) in rows_today {
+                    surf.draw_text(lbl, &fmt_stat_l, bx, ry, body_w * 0.55, stat_row_h, ColorF::rgb(203, 213, 225));
+                    surf.draw_text(&val, &fmt_stat_r, bx + body_w * 0.45, ry, body_w * 0.55, stat_row_h, text_primary);
+                    ry += stat_row_h + 2.0 * d;
                 }
-                let mut hy = content_y + 60.0 * d;
-                for day in self.daily_stats.data.history.iter().take(4) {
-                    if hy + 15.0 * d > content_y + content_h {
-                        break;
+                if has_bar {
+                    let bar_y = ry + 1.0 * d;
+                    let bar_h = (6.0 * d).round();
+                    surf.fill_rect(bx, bar_y, body_w, bar_h, ColorF::rgb(15, 23, 42));
+                    let inner_bw = (body_w - b1 * 2.0).max(0.0);
+                    let work_w = (inner_bw * (today.work_sec as f32 / total_sec as f32)).round();
+                    let rest_w = (inner_bw - work_w).max(0.0);
+                    surf.fill_rect(bx + b1, bar_y + b1, work_w, (bar_h - b1 * 2.0).max(1.0), ColorF::rgb(56, 189, 248));
+                    surf.fill_rect(bx + b1 + work_w, bar_y + b1, rest_w, (bar_h - b1 * 2.0).max(1.0), ColorF::rgb(74, 222, 128));
+                    surf.stroke_rect(bx, bar_y, body_w, bar_h, b1, item_bdr);
+                }
+                cy += today_card_h + item_gap;
+
+                // Section: ПРОШЛЫЕ ДНИ / PREVIOUS DAYS
+                surf.draw_text(
+                    i18n::tr(lang, "ПРОШЛЫЕ ДНИ", "PREVIOUS DAYS"),
+                    &fmt_sec,
+                    inner_x + 2.0 * d,
+                    cy + 2.0 * d,
+                    item_w,
+                    sec_h,
+                    accent,
+                );
+                cy += sec_h + item_gap;
+
+                if history.is_empty() {
+                    let msg = i18n::tr(lang, "Истории пока нет: появится завтра.", "No history yet: it will show up tomorrow.");
+                    let mh = ctx.measure_text(msg, &fmt_empty, item_w - 12.0 * d, 80.0 * d).1 + 24.0 * d;
+                    surf.draw_text(msg, &fmt_empty, inner_x + 6.0 * d, cy + 10.0 * d, item_w - 12.0 * d, mh, text_muted);
+                    cy += mh + item_gap;
+                } else {
+                    let row_card_h = (item_pad_y * 2.0 + stat_row_h + b2 * 2.0).ceil();
+                    for day in &history {
+                        surf.fill_rect(inner_x, cy, item_w, row_card_h, item_bg);
+                        surf.stroke_rect(inner_x, cy, item_w, row_card_h, b2, item_bdr);
+                        let lbl = format_day_label(&day.date, lang.as_str());
+                        let val = format!(
+                            "{} / {}",
+                            format_duration(day.work_sec, lang.as_str()),
+                            format_duration(day.rest_sec, lang.as_str())
+                        );
+                        let ry = cy + b2 + item_pad_y;
+                        surf.draw_text(&lbl, &fmt_stat_l, bx, ry, body_w * 0.48, stat_row_h, ColorF::rgb(203, 213, 225));
+                        surf.draw_text(&val, &fmt_stat_r, bx + body_w * 0.42, ry, body_w * 0.58, stat_row_h, text_primary);
+                        cy += row_card_h + item_gap;
                     }
-                    let row = format!(
-                        "{}  {} / {}",
-                        day.date,
-                        format_duration(day.work_sec, lang.as_str()),
-                        format_duration(day.rest_sec, lang.as_str())
-                    );
-                    surf.draw_text(&row, &fmt_item, card_x + pad + 2.0 * d, hy, inner_w, 15.0 * d, text_muted);
-                    hy += 15.0 * d;
                 }
+
+                let hint = i18n::tr(
+                    lang,
+                    "Работа: ты за ПК (была активность за последнюю минуту). Отдых: простой при включённом ПК.",
+                    "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
+                );
+                let hh = ctx.measure_text(hint, &fmt_empty, item_w - 12.0 * d, 120.0 * d).1 + 16.0 * d;
+                surf.draw_text(hint, &fmt_empty, inner_x + 6.0 * d, cy + 8.0 * d, item_w - 12.0 * d, hh, text_muted);
             }
             HubTab::Typing => {
-                let t = &self.daily_stats.data.today;
+                let today = self.daily_stats.data.today.clone();
+                let top = self.daily_stats.data.top_typing.clone();
                 let unit = i18n::tr(lang, "зн/мин", "CPM");
-                let avg = avg_cpm(t);
-                let lines = [
-                    format!("{}: {avg} {unit}", i18n::tr(lang, "Средняя сегодня", "Today avg")),
-                    format!("{}: {} {unit}", i18n::tr(lang, "Лучшая сегодня", "Today best"), t.best_cpm),
-                    format!("{}: {}", i18n::tr(lang, "Сессий", "Sessions"), t.typing_sessions),
-                ];
-                for (i, line) in lines.iter().enumerate() {
+                let body_w = (item_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
+
+                if top.is_empty() && today.typing_sessions == 0 {
                     surf.draw_text(
-                        line,
-                        &fmt_bold,
-                        card_x + pad + 2.0 * d,
-                        content_y + (i as f32) * 18.0 * d,
-                        inner_w,
-                        18.0 * d,
-                        if i == 0 { accent } else { text_primary },
+                        i18n::tr(
+                            lang,
+                            "Пока нет замеров: печатай без пауз дольше 10 секунд.",
+                            "No measurements yet: type without pauses for over 10 seconds.",
+                        ),
+                        &fmt_empty,
+                        inner_x + 6.0 * d,
+                        list_y + 12.0 * d,
+                        (item_w - 12.0 * d).max(40.0),
+                        (list_h - 12.0 * d).max(20.0),
+                        text_muted,
                     );
-                }
-                let mut hy = content_y + 60.0 * d;
-                for (i, rec) in self.daily_stats.data.top_typing.iter().take(4).enumerate() {
-                    if hy + 15.0 * d > content_y + content_h {
-                        break;
+                } else {
+                    // Section: СЕГОДНЯ / TODAY
+                    surf.draw_text(
+                        i18n::tr(lang, "СЕГОДНЯ", "TODAY"),
+                        &fmt_sec,
+                        inner_x + 2.0 * d,
+                        cy + 2.0 * d,
+                        item_w,
+                        sec_h,
+                        accent,
+                    );
+                    cy += sec_h + item_gap;
+
+                    let today_card_h = (item_pad_y * 2.0 + stat_row_h * 3.0 + 4.0 * d + b2 * 2.0).ceil();
+                    surf.fill_rect(inner_x, cy, item_w, today_card_h, item_bg);
+                    surf.stroke_rect(inner_x, cy, item_w, today_card_h, b2, item_bdr);
+
+                    let bx = inner_x + b2 + item_pad_x;
+                    let mut ry = cy + b2 + item_pad_y;
+                    let avg_str = if today.typing_sessions > 0 {
+                        format!("{} {unit}", avg_cpm(&today))
+                    } else {
+                        "—".to_string()
+                    };
+                    let best_str = if today.best_cpm > 0 {
+                        format!("{} {unit}", today.best_cpm)
+                    } else {
+                        "—".to_string()
+                    };
+                    let rows_today = [
+                        (i18n::tr(lang, "Средняя скорость", "Average speed"), avg_str),
+                        (i18n::tr(lang, "Лучшая сессия", "Best session"), best_str),
+                        (i18n::tr(lang, "Сессий печати", "Typing sessions"), today.typing_sessions.to_string()),
+                    ];
+                    for (lbl, val) in rows_today {
+                        surf.draw_text(lbl, &fmt_stat_l, bx, ry, body_w * 0.62, stat_row_h, ColorF::rgb(203, 213, 225));
+                        surf.draw_text(&val, &fmt_stat_r, bx + body_w * 0.52, ry, body_w * 0.48, stat_row_h, text_primary);
+                        ry += stat_row_h + 2.0 * d;
                     }
-                    let row = format!("#{}  {} {unit} ({} keys)", i + 1, rec.cpm, rec.keys);
-                    surf.draw_text(&row, &fmt_item, card_x + pad + 2.0 * d, hy, inner_w, 15.0 * d, text_muted);
-                    hy += 15.0 * d;
+                    cy += today_card_h + item_gap;
+
+                    if !top.is_empty() {
+                        surf.draw_text(
+                            i18n::tr(lang, "РЕКОРДЫ", "RECORDS"),
+                            &fmt_sec,
+                            inner_x + 2.0 * d,
+                            cy + 2.0 * d,
+                            item_w,
+                            sec_h,
+                            accent,
+                        );
+                        cy += sec_h + item_gap;
+
+                        let row_card_h = (item_pad_y * 2.0 + stat_row_h + b2 * 2.0).ceil();
+                        for (idx, rec) in top.iter().take(5).enumerate() {
+                            surf.fill_rect(inner_x, cy, item_w, row_card_h, item_bg);
+                            surf.stroke_rect(inner_x, cy, item_w, row_card_h, b2, item_bdr);
+                            let when = format_epoch_ms_short(rec.at, lang.as_str());
+                            let prefix = if idx == 0 {
+                                "🏆".to_string()
+                            } else {
+                                format!("{}.", idx + 1)
+                            };
+                            let lbl = format!("{prefix} {when}");
+                            let val = format!("{} {unit}", rec.cpm);
+                            let ry = cy + b2 + item_pad_y;
+                            surf.draw_text(&lbl, &fmt_stat_l, bx, ry, body_w * 0.65, stat_row_h, ColorF::rgb(203, 213, 225));
+                            surf.draw_text(&val, &fmt_stat_r, bx + body_w * 0.55, ry, body_w * 0.45, stat_row_h, text_primary);
+                            cy += row_card_h + item_gap;
+                        }
+                    }
                 }
             }
         }
+        surf.pop_clip();
 
-        // Footer: Settings + Clear buttons
-        let fy = card_y + card_h - footer_h - pad * 0.6;
-        let btn_h = 20.0 * d;
-        let set_w = 100.0 * d;
-        let set_bg = if dark { ColorF::rgb(30, 41, 59) } else { ColorF::rgb(226, 232, 240) };
-        surf.fill_rect(card_x + pad, fy, set_w, btn_h, set_bg);
-        surf.stroke_rect(card_x + pad, fy, set_w, btn_h, 1.0, border);
-        surf.draw_text(
-            i18n::tr(lang, "⚙ Настройки", "⚙ Settings"),
-            &fmt_tab,
-            card_x + pad,
-            fy,
-            set_w,
-            btn_h,
-            text_primary,
-        );
-        self.hit_zones.push(HitZone {
-            rect: UiRect { x: card_x + pad, y: fy, w: set_w, h: btn_h },
-            action: HitAction::HubSettings,
-        });
-
-        if matches!(self.hub_tab, HubTab::Notifs | HubTab::Clip) {
-            let clr_w = 82.0 * d;
-            let clr_x = card_x + card_w - pad - clr_w;
-            surf.fill_rect(clr_x, fy, clr_w, btn_h, set_bg);
-            surf.stroke_rect(clr_x, fy, clr_w, btn_h, 1.0, border);
-            surf.draw_text(
-                i18n::tr(lang, "Очистить", "Clear"),
-                &fmt_tab,
-                clr_x,
-                fy,
-                clr_w,
-                btn_h,
-                text_muted,
-            );
-            self.hit_zones.push(HitZone {
-                rect: UiRect { x: clr_x, y: fy, w: clr_w, h: btn_h },
-                action: HitAction::HubClear,
-            });
+        // Crisp 6px pixel scrollbar (exact .hub-list::-webkit-scrollbar)
+        if needs_sb {
+            let sb_x = inner_x + inner_w - sb_w;
+            surf.fill_rect(sb_x, list_y, sb_w, list_h, ColorF::rgb(11, 17, 32)); // #0b1120
+            let thumb_h = ((list_h / total_content_h) * list_h).clamp(18.0 * d, list_h);
+            let frac = if self.hub_max_scroll > 0.0 {
+                self.hub_scroll / self.hub_max_scroll
+            } else {
+                0.0
+            };
+            let thumb_y = list_y + frac * (list_h - thumb_h);
+            surf.fill_rect(sb_x, thumb_y.round(), sb_w, thumb_h.round(), ColorF::rgb(51, 65, 85)); // #334155
         }
+
+        // --- 4. Bottom-left pixel L-grip (.hub-resize--sw::after) & all 6 resize handles ---
+        let sw_rect = UiRect {
+            x: card_x - 5.0 * d,
+            y: card_y + card_h - 11.0 * d,
+            w: 16.0 * d,
+            h: 16.0 * d,
+        };
+        let sw_hov = self.is_hovered(sw_rect) || self.hub_resizing == Some(HubResizeDir::SW);
+        let grip_col = if sw_hov {
+            ColorF::rgb(255, 255, 255)
+        } else {
+            ColorF::rgba(125, 211, 252, 199) // #7dd3fc @ 0.78
+        };
+        let grip_sz = (7.0 * d).round();
+        let gx = (card_x + 3.0 * d).round();
+        let gy = (card_y + card_h - 3.0 * d - grip_sz).round();
+        surf.fill_rect(gx, gy, b2, grip_sz, grip_col);
+        surf.fill_rect(gx, gy + grip_sz - b2, grip_sz, b2, grip_col);
+
+        // Push 6 resize edge/corner zones (topmost priority for edge dragging)
+        let edge_t = 9.0 * d;
+        let corner = 14.0 * d;
+        self.hit_zones.push(HitZone {
+            rect: UiRect { x: card_x + 10.0 * d, y: card_y - 5.0 * d, w: (card_w - 20.0 * d).max(10.0), h: edge_t },
+            action: HitAction::HubResize(HubResizeDir::N),
+        });
+        self.hit_zones.push(HitZone {
+            rect: UiRect { x: card_x - 5.0 * d, y: card_y + 10.0 * d, w: edge_t, h: (card_h - 20.0 * d).max(10.0) },
+            action: HitAction::HubResize(HubResizeDir::W),
+        });
+        self.hit_zones.push(HitZone {
+            rect: UiRect { x: card_x + card_w - 4.0 * d, y: card_y + 10.0 * d, w: edge_t, h: (card_h - 20.0 * d).max(10.0) },
+            action: HitAction::HubResize(HubResizeDir::E),
+        });
+        self.hit_zones.push(HitZone {
+            rect: UiRect { x: card_x - 5.0 * d, y: card_y - 5.0 * d, w: corner, h: corner },
+            action: HitAction::HubResize(HubResizeDir::NW),
+        });
+        self.hit_zones.push(HitZone {
+            rect: UiRect { x: card_x + card_w - 9.0 * d, y: card_y - 5.0 * d, w: corner, h: corner },
+            action: HitAction::HubResize(HubResizeDir::NE),
+        });
+        self.hit_zones.push(HitZone {
+            rect: sw_rect,
+            action: HitAction::HubResize(HubResizeDir::SW),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3048,25 +3968,27 @@ impl CompanionState {
         surf: &mut LayeredSurface,
         win_w: f32,
         head_top_px: f32,
-        _dark: bool,
         bg: ColorF,
         border: ColorF,
         shadow: ColorF,
         text_primary: ColorF,
-        _accent: ColorF,
     ) {
         let d = self.dpi_scale;
-        let mp_w = (224.0 * d).min(win_w - 18.0);
-        let mp_h = 64.0 * d;
-        let mp_x = ((win_w - mp_w) * 0.5).round();
-        let mp_y = (head_top_px - mp_h - 10.0 * d).max(6.0).round();
+        let b2 = (2.0 * d).round();
+        let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
+        let mp_w = (win_w * 0.48).clamp(190.0 * d, win_w - 16.0 * d).round();
+        let mp_h = (66.0 * d).round();
+        let (mp_x, _) = self.overlay_x_and_max_w(win_w, mp_w);
+        let mp_y = (head_top_px - mp_h - 6.0 * d).max(6.0 * d).round();
 
-        surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(win_w * 0.5), false);
+        surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(win_w * 0.5), false, d);
 
-        let Ok(fmt_title) = ctx.make_text_format("Consolas", 11.5 * d, true, false, TextAlign::Left, false, false) else {
-            return;
-        };
-        let Ok(fmt_btn) = ctx.make_text_format("Segoe UI", 12.5 * d, true, false, TextAlign::Center, true, false) else {
+        self.hit_zones.push(HitZone {
+            rect: UiRect { x: mp_x, y: mp_y, w: mp_w, h: mp_h },
+            action: HitAction::MiniPlayerArea,
+        });
+
+        let Ok(fmt_title) = ctx.make_text_format("Consolas", (base_fs * 0.88).clamp(10.0 * d, 14.0 * d), true, false, TextAlign::Left, true, false) else {
             return;
         };
 
@@ -3076,36 +3998,71 @@ impl CompanionState {
             format!("{} — {}", self.activity.media_artist, self.activity.media_title)
         };
         let title = if title.is_empty() { "Media".to_string() } else { title };
-        surf.draw_text("♪", &fmt_title, mp_x + 10.0 * d, mp_y + 8.0 * d, 14.0 * d, 16.0 * d, ColorF::rgb(56, 189, 248));
-        surf.draw_text(&title, &fmt_title, mp_x + 24.0 * d, mp_y + 8.0 * d, mp_w - 34.0 * d, 16.0 * d, text_primary);
+        surf.draw_pixel_note_icon(mp_x + 11.0 * d, mp_y + 10.0 * d, (11.0 * d).round(), ColorF::rgb(56, 189, 248));
+        surf.draw_text(
+            &title,
+            &fmt_title,
+            mp_x + 26.0 * d,
+            mp_y + 8.0 * d,
+            (mp_w - 37.0 * d).max(40.0),
+            16.0 * d,
+            text_primary,
+        );
 
-        let by = mp_y + 28.0 * d;
-        let bh = 27.0 * d;
-        let gap = 7.0 * d;
-        let inner = mp_w - 20.0 * d;
-        let side_w = (inner - gap * 2.0) * 0.29;
+        let by = mp_y + 30.0 * d;
+        let bh = (26.0 * d).round();
+        let gap = (6.0 * d).round();
+        let inner = mp_w - 22.0 * d;
+        let side_w = ((inner - gap * 2.0) / 3.35).floor();
         let main_w = (inner - gap * 2.0) - side_w * 2.0;
-        let play_icon = if self.activity.media_playing { "❚❚" } else { "▶" };
+        let play_kind = if self.activity.media_playing { "pause" } else { "play" };
         let specs = [
-            (mp_x + 10.0 * d, side_w, "⏮", false, HitAction::MiniPlayerPrev),
-            (mp_x + 10.0 * d + side_w + gap, main_w, play_icon, true, HitAction::MiniPlayerPlayPause),
-            (mp_x + 10.0 * d + side_w + main_w + gap * 2.0, side_w, "⏭", false, HitAction::MiniPlayerNext),
+            (mp_x + 11.0 * d, side_w, "prev", false, HitAction::MiniPlayerPrev),
+            (mp_x + 11.0 * d + side_w + gap, main_w, play_kind, true, HitAction::MiniPlayerPlayPause),
+            (mp_x + 11.0 * d + side_w + main_w + gap * 2.0, side_w, "next", false, HitAction::MiniPlayerNext),
         ];
-        for (bx, bw, lbl, is_main, act) in specs {
+        for (bx, bw, kind, is_main, act) in specs {
+            let r = UiRect { x: bx, y: by, w: bw, h: bh };
+            let hov = self.is_hovered(r);
             if is_main {
-                surf.fill_rect(bx, by, bw, bh, ColorF::rgb(56, 189, 248));
-                surf.fill_rect(bx + 2.0, by + bh - 4.0, (bw - 4.0).max(0.0), 2.0, ColorF::rgb(2, 132, 199));
-                surf.stroke_rect(bx, by, bw, bh, 2.0, ColorF::rgb(186, 230, 253));
-                surf.draw_text(lbl, &fmt_btn, bx, by, bw, bh, ColorF::rgb(7, 16, 31));
+                surf.fill_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    if hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(56, 189, 248) },
+                );
+                surf.fill_rect(bx + b2, by + bh - b2 * 2.0, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgb(2, 132, 199));
+                surf.fill_rect(bx + b2, by + b2, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgba(255, 255, 255, 90));
+                surf.stroke_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    b2,
+                    if hov { ColorF::rgb(224, 242, 254) } else { ColorF::rgb(186, 230, 253) },
+                );
+                surf.draw_pixel_media_icon(kind, bx, by, bw, bh, (12.0 * d).round(), ColorF::rgb(7, 16, 31));
             } else {
-                surf.fill_rect(bx, by, bw, bh, ColorF::rgb(30, 41, 59));
-                surf.stroke_rect(bx, by, bw, bh, 2.0, ColorF::rgb(51, 65, 85));
-                surf.draw_text(lbl, &fmt_btn, bx, by, bw, bh, text_primary);
+                surf.fill_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    if hov { ColorF::rgb(40, 54, 78) } else { ColorF::rgb(30, 41, 59) },
+                );
+                surf.fill_rect(bx + b2, by + bh - b2 * 2.0, (bw - b2 * 2.0).max(0.0), b2, ColorF::rgba(0, 0, 0, 115));
+                surf.stroke_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    b2,
+                    if hov { ColorF::rgb(125, 211, 252) } else { ColorF::rgb(51, 65, 85) },
+                );
+                surf.draw_pixel_media_icon(kind, bx, by, bw, bh, (12.0 * d).round(), text_primary);
             }
-            self.hit_zones.push(HitZone {
-                rect: UiRect { x: bx, y: by, w: bw, h: bh },
-                action: act,
-            });
+            self.hit_zones.push(HitZone { rect: r, action: act });
         }
     }
 
@@ -3126,13 +4083,19 @@ impl CompanionState {
             false,
         );
 
+        let sm_fs = ((self.settings.bubble_font_size as f32) * 0.84).clamp(10.0, 13.5) * d;
         let pad_x = (9.0 * d).round();
         let pad_y = (7.0 * d).round();
-        let row_h = (16.0 * d).round();
-        let card_w = (204.0 * d).round();
+        let row_gap = (4.0 * d).round();
+        let row_h = (sm_fs * 1.22).max(14.0 * d).round();
+        let win_w_est = BASE_MAIN_W * self.effective_scale() as f32 * d;
+        let card_w = (win_w_est * 0.48).clamp(196.0 * d, 270.0 * d).round();
         let content_rows = rows.len().max(1);
-        let card_h = (pad_y * 2.0 + (content_rows as f32) * row_h).round();
-        let margin = (8.0 * d).round();
+        let card_h = (pad_y * 2.0
+            + (content_rows as f32) * row_h
+            + ((content_rows.saturating_sub(1)) as f32) * row_gap)
+            .round();
+        let margin = (10.0 * d).round();
         let total_w = (card_w + margin * 2.0) as i32;
         let total_h = (card_h + margin * 2.0) as i32;
 
@@ -3144,36 +4107,38 @@ impl CompanionState {
         let border = ColorF::rgb(56, 189, 248);
         let shadow = ColorF::rgba(0, 0, 0, 148);
         let lbl_col = ColorF::rgb(125, 211, 252);
-        let val_col = ColorF::rgb(226, 232, 240);
         let seg_off = ColorF::rgb(30, 41, 59);
 
         let cx = margin;
         let cy = margin;
-        surf.draw_pixel_card(cx, cy, card_w, card_h, bg, border, shadow, Some(total_w as f32 * 0.5), below_pet);
+        surf.draw_pixel_card(cx, cy, card_w, card_h, bg, border, shadow, Some(total_w as f32 * 0.5), below_pet, d);
 
-        let fmt_lbl = ctx.make_text_format("Consolas", 10.5 * d, true, false, TextAlign::Left, true, false)?;
-        let fmt_val = ctx.make_text_format("Consolas", 10.5 * d, false, true, TextAlign::Right, true, false)?;
+        let fmt_lbl = ctx.make_text_format("Consolas", sm_fs, true, false, TextAlign::Left, true, false)?;
+        let fmt_val = ctx.make_text_format("Consolas", sm_fs, true, false, TextAlign::Right, true, false)?;
 
         if rows.is_empty() {
             let loading = i18n::tr(lang, "Сбор данных...", "Reading sensors...");
             surf.draw_text(loading, &fmt_lbl, cx + pad_x, cy + pad_y, card_w - pad_x * 2.0, row_h, lbl_col);
         } else {
-            let lbl_w = 30.0 * d;
-            let bar_x = cx + pad_x + lbl_w + 4.0 * d;
-            let seg_w = (5.0 * d).round();
+            let lbl_w = (30.0 * d).round();
+            let gap = (6.0 * d).round();
+            let val_min_w = (58.0 * d).round();
+            let bar_x = cx + pad_x + lbl_w + gap;
+            let bar_avail = (card_w - pad_x * 2.0 - lbl_w - gap * 2.0 - val_min_w).max(48.0 * d);
             let seg_gap = (2.0 * d).round();
-            let seg_h = (8.0 * d).round();
+            let seg_w = ((bar_avail - 7.0 * seg_gap) / 8.0).floor().max(4.0);
+            let seg_h = (7.0 * d).round();
             let bar_total_w = 8.0 * seg_w + 7.0 * seg_gap;
-            let val_x_bar = bar_x + bar_total_w + 6.0 * d;
-            let val_w_bar = (cx + card_w - pad_x - val_x_bar).max(36.0 * d);
+            let val_x_bar = bar_x + bar_total_w + gap;
+            let val_w_bar = (cx + card_w - pad_x - val_x_bar).max(val_min_w);
 
             for (i, row) in rows.iter().enumerate() {
-                let ry = cy + pad_y + (i as f32) * row_h;
-                let seg_on = match row.level {
-                    LevelClass::Crit => ColorF::rgb(239, 68, 68),
-                    LevelClass::Warn => ColorF::rgb(245, 158, 11),
-                    LevelClass::Good => ColorF::rgb(34, 197, 94),
-                    LevelClass::Ok => ColorF::rgb(56, 189, 248),
+                let ry = cy + pad_y + (i as f32) * (row_h + row_gap);
+                let (seg_on, val_col) = match row.level {
+                    LevelClass::Crit => (ColorF::rgb(248, 113, 113), ColorF::rgb(254, 202, 202)),
+                    LevelClass::Warn => (ColorF::rgb(251, 191, 36), ColorF::rgb(253, 230, 138)),
+                    LevelClass::Good => (ColorF::rgb(74, 222, 128), ColorF::rgb(187, 247, 208)),
+                    LevelClass::Ok => (ColorF::rgb(56, 189, 248), ColorF::rgb(226, 232, 240)),
                 };
 
                 surf.draw_text(&row.label, &fmt_lbl, cx + pad_x, ry, lbl_w, row_h, lbl_col);
@@ -3186,11 +4151,17 @@ impl CompanionState {
                     let sy = ry + ((row_h - seg_h) * 0.5).round();
                     for s in 0..8 {
                         let sx = bar_x + (s as f32) * (seg_w + seg_gap);
-                        surf.fill_rect(sx, sy, seg_w, seg_h, if s < filled { seg_on } else { seg_off });
+                        if s < filled {
+                            surf.fill_rect(sx, sy, seg_w, seg_h, seg_on);
+                            surf.fill_rect(sx, sy, seg_w, (1.0 * d).round(), ColorF::rgba(255, 255, 255, 90));
+                        } else {
+                            surf.fill_rect(sx, sy, seg_w, seg_h, seg_off);
+                            surf.fill_rect(sx, sy + seg_h - (1.0 * d).round(), seg_w, (1.0 * d).round(), ColorF::rgba(0, 0, 0, 115));
+                        }
                     }
                     surf.draw_text(&row.value, &fmt_val, val_x_bar, ry, val_w_bar, row_h, val_col);
                 } else {
-                    let vx = cx + pad_x + lbl_w + 4.0 * d;
+                    let vx = cx + pad_x + lbl_w + gap;
                     let vw = (cx + card_w - pad_x - vx).max(60.0 * d);
                     surf.draw_text(&row.value, &fmt_val, vx, ry, vw, row_h, val_col);
                 }
@@ -3238,4 +4209,14 @@ impl CompanionState {
 pub fn compute_main_window_size(scale: f64, dpi_scale: f32) -> (i32, i32) {
     let sc = scale.clamp(0.5, 2.5) as f32 * dpi_scale;
     ((BASE_MAIN_W * sc).round() as i32, (BASE_MAIN_H * sc).round() as i32)
+}
+
+fn notif_combined_text(item: &NotifHistoryItem) -> String {
+    if item.title.is_empty() {
+        item.body.clone()
+    } else if item.body.is_empty() {
+        item.title.clone()
+    } else {
+        format!("{}: {}", item.title, item.body)
+    }
 }

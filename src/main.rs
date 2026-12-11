@@ -39,7 +39,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL,
+    VK_CONTROL, VK_ESCAPE,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::{
@@ -49,16 +49,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_DBLCLKS, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY, WM_DROPFILES,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use companion::{compute_main_window_size, CompanionState, HitAction};
+use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir, HubTab};
 use d2d::{D2dContext, LayeredSurface};
 use events::{AppEvent, EventBus, WM_APP_EVENT, WM_APP_TRAY};
 
@@ -91,6 +91,7 @@ struct AppRuntime {
     sys_force_flag: Arc<AtomicBool>,
     last_fs_check: Instant,
     mouse_tracked: bool,
+    last_hovered_action: Option<HitAction>,
     timer_ms: u32,
 }
 
@@ -105,6 +106,23 @@ fn parse_cli_settings_arg() -> Option<Option<String>> {
         }
         if let Some(tab) = arg.strip_prefix("--settings=") {
             return Some(Some(tab.to_string()));
+        }
+    }
+    None
+}
+
+fn parse_cli_hub_arg() -> Option<HubTab> {
+    for arg in std::env::args().skip(1) {
+        if arg == "--open-hub" || arg == "--open-hub=notifs" {
+            return Some(HubTab::Notifs);
+        }
+        if let Some(tab) = arg.strip_prefix("--open-hub=") {
+            return Some(match tab {
+                "clip" => HubTab::Clip,
+                "stats" => HubTab::Stats,
+                "typing" => HubTab::Typing,
+                _ => HubTab::Notifs,
+            });
         }
     }
     None
@@ -165,7 +183,7 @@ fn main() {
             WS_POPUP,
             100,
             100,
-            340,
+            480,
             460,
             None,
             None,
@@ -210,6 +228,7 @@ fn main() {
 
         // Initial position
         let wa = win_monitor::get_monitor_work_area_for_hwnd(main_hwnd);
+        companion.last_wa = wa;
         if let (Some(px), Some(py)) = (settings.pos_x, settings.pos_y) {
             companion.win_x = px.clamp(wa.work.x - companion.win_w / 2, wa.work.x + wa.work.w - 40);
             companion.win_y = py.clamp(wa.work.y - companion.win_h / 2, wa.work.y + wa.work.h - 40);
@@ -219,6 +238,11 @@ fn main() {
         }
         if settings.dock_to_taskbar {
             companion.snap_to_taskbar(wa);
+        }
+        if let Some(tab) = parse_cli_hub_arg() {
+            companion.bubble = None;
+            companion.hub_open = true;
+            companion.hub_tab = tab;
         }
 
         let Ok(main_surf) = LayeredSurface::new(&d2d, companion.win_w, companion.win_h) else {
@@ -251,6 +275,7 @@ fn main() {
             sys_force_flag: sys_force_flag.clone(),
             last_fs_check: Instant::now(),
             mouse_tracked: false,
+            last_hovered_action: None,
             timer_ms: 40,
         };
         runtime.present_main();
@@ -804,6 +829,57 @@ unsafe extern "system" fn main_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        if app.companion.hub_open {
+                            app.companion.hub_open = false;
+                            app.present_main();
+                            app.update_hud();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+        }
+        WM_SETCURSOR => {
+            let mut handled = false;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref() {
+                    let cur_id = match &app.last_hovered_action {
+                        Some(HitAction::HubResize(HubResizeDir::N)) => IDC_SIZENS,
+                        Some(HitAction::HubResize(HubResizeDir::W | HubResizeDir::E)) => IDC_SIZEWE,
+                        Some(HitAction::HubResize(HubResizeDir::NW)) => IDC_SIZENWSE,
+                        Some(HitAction::HubResize(HubResizeDir::NE | HubResizeDir::SW)) => IDC_SIZENESW,
+                        Some(
+                            HitAction::BubbleClose
+                            | HitAction::BubbleCopy
+                            | HitAction::BubbleBodyClick
+                            | HitAction::BubbleAction(_)
+                            | HitAction::HubTab(_)
+                            | HitAction::HubClear
+                            | HitAction::HubSettings
+                            | HitAction::HubClose
+                            | HitAction::HubNotifClick(_)
+                            | HitAction::HubNotifCopy(_)
+                            | HitAction::HubClipClick(_)
+                            | HitAction::MiniPlayerPrev
+                            | HitAction::MiniPlayerPlayPause
+                            | HitAction::MiniPlayerNext,
+                        ) => IDC_HAND,
+                        _ => IDC_ARROW,
+                    };
+                    if let Ok(hcur) = LoadCursorW(None, cur_id) {
+                        SetCursor(hcur);
+                        handled = true;
+                    }
+                }
+            });
+            if handled {
+                return LRESULT(1);
+            }
+        }
         WM_LBUTTONDOWN => {
             let lx = loword_i16(lparam.0);
             let ly = hiword_i16(lparam.0);
@@ -812,34 +888,54 @@ unsafe extern "system" fn main_wnd_proc(
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
-                // Check non-pet UI hit zones first (topmost first)
+                // Check topmost hit zone first
                 let hit = app
                     .companion
                     .hit_zones
                     .iter()
                     .rev()
-                    .find(|z| !matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly))
+                    .find(|z| z.rect.contains(lx, ly))
                     .map(|z| z.action.clone());
 
-                if let Some(action) = hit {
-                    app.companion.handle_hit_action(action);
-                    app.present_main();
-                    app.update_hud();
-                    return;
+                match hit {
+                    Some(HitAction::HubResize(dir)) => {
+                        let cur = win_monitor::get_cursor_pos();
+                        let d = app.companion.dpi_scale.max(1.0);
+                        let (sw, sh) = app
+                            .companion
+                            .hub_rect
+                            .map(|r| ((r.w / d).round() as u32, (r.h / d).round() as u32))
+                            .unwrap_or((270, 220));
+                        app.companion.hub_resizing = Some(dir);
+                        app.companion.hub_resize_start_cursor = cur;
+                        app.companion.hub_resize_start_size = (sw, sh);
+                        let _ = SetCapture(hwnd);
+                        app.present_main();
+                        return;
+                    }
+                    Some(HitAction::PetBody) => {
+                        // Start dragging pet
+                        let cur = win_monitor::get_cursor_pos();
+                        app.companion.dragging = true;
+                        app.companion.drag_moved = false;
+                        app.companion.drag_dizzy_triggered = false;
+                        app.companion.flying = false;
+                        app.companion.gravity_dropping = false;
+                        app.companion.drag_start_cursor = cur;
+                        app.companion.drag_start_win = (app.companion.win_x, app.companion.win_y);
+                        app.companion.drag_samples.clear();
+                        app.companion.drag_samples.push_back((Instant::now(), cur.0, cur.1));
+                        app.companion.shake_accum = 0.0;
+                        let _ = SetCapture(hwnd);
+                    }
+                    Some(action) => {
+                        app.companion.handle_hit_action(action);
+                        app.present_main();
+                        app.update_hud();
+                        return;
+                    }
+                    None => {}
                 }
-
-                // Start dragging pet
-                let cur = win_monitor::get_cursor_pos();
-                app.companion.dragging = true;
-                app.companion.drag_moved = false;
-                app.companion.flying = false;
-                app.companion.gravity_dropping = false;
-                app.companion.drag_start_cursor = cur;
-                app.companion.drag_start_win = (app.companion.win_x, app.companion.win_y);
-                app.companion.drag_samples.clear();
-                app.companion.drag_samples.push_back((Instant::now(), cur.0, cur.1));
-                app.companion.shake_accum = 0.0;
-                let _ = SetCapture(hwnd);
             });
             return LRESULT(0);
         }
@@ -862,11 +958,45 @@ unsafe extern "system" fn main_wnd_proc(
                     app.mouse_tracked = true;
                 }
 
+                // Active Pixel Hub resize drag
+                if let Some(dir) = app.companion.hub_resizing {
+                    let cur = win_monitor::get_cursor_pos();
+                    let d = app.companion.dpi_scale.max(1.0);
+                    let dx = (cur.0 - app.companion.hub_resize_start_cursor.0) as f32 / d;
+                    let dy = (cur.1 - app.companion.hub_resize_start_cursor.1) as f32 / d;
+                    let (sw, sh) = app.companion.hub_resize_start_size;
+                    let mut next_w = sw as f32;
+                    let mut next_h = sh as f32;
+                    match dir {
+                        HubResizeDir::W => next_w -= dx,
+                        HubResizeDir::E => next_w += dx,
+                        HubResizeDir::N => next_h -= dy,
+                        HubResizeDir::NW => {
+                            next_w -= dx;
+                            next_h -= dy;
+                        }
+                        HubResizeDir::NE => {
+                            next_w += dx;
+                            next_h -= dy;
+                        }
+                        HubResizeDir::SW => {
+                            next_w -= dx;
+                            next_h += dy;
+                        }
+                    }
+                    let max_w = ((app.companion.win_w as f32 / d) * 0.96).floor().clamp(210.0, 680.0);
+                    let max_h = ((app.companion.win_h as f32 / d) * 0.66).floor().clamp(150.0, 480.0);
+                    app.companion.settings.hub_width = Some(next_w.round().clamp(210.0, max_w) as u32);
+                    app.companion.settings.hub_height = Some(next_h.round().clamp(130.0, max_h) as u32);
+                    app.present_main();
+                    return;
+                }
+
                 if app.companion.dragging {
                     let cur = win_monitor::get_cursor_pos();
                     let dx = cur.0 - app.companion.drag_start_cursor.0;
                     let dy = cur.1 - app.companion.drag_start_cursor.1;
-                    if dx.abs() > 4 || dy.abs() > 4 {
+                    if (dx as f32).hypot(dy as f32) > 4.0 {
                         app.companion.drag_moved = true;
                     }
                     app.companion.win_x = app.companion.drag_start_win.0 + dx;
@@ -880,6 +1010,7 @@ unsafe extern "system" fn main_wnd_proc(
                             app.companion.shake_accum += step_dx.abs();
                             if app.companion.shake_accum > 420.0 {
                                 app.companion.shake_accum = 0.0;
+                                app.companion.drag_dizzy_triggered = true;
                                 let lang = app.companion.lang();
                                 app.companion.set_mood(skin_engine::CompanionMood::Dizzy, 4000);
                                 app.companion.show_bubble(companion::BubbleState {
@@ -909,25 +1040,74 @@ unsafe extern "system" fn main_wnd_proc(
                     return;
                 }
 
+                // Pure v1.8.2 hover behavior: NO hover-petting!
+                // Hover ONLY: (1) shows Mini-Player on media session, (2) pauses Bubble auto-hide, (3) highlights interactive UI controls.
+                app.companion.cursor_local = Some((lx, ly));
+                let top_hit = app
+                    .companion
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.rect.contains(lx, ly))
+                    .map(|z| z.action.clone());
+
                 let over_pet = app
                     .companion
                     .hit_zones
                     .iter()
                     .any(|z| matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly));
-                let over_ui = app
+                let over_mp = app
                     .companion
                     .hit_zones
                     .iter()
-                    .any(|z| !matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly));
+                    .any(|z| {
+                        matches!(
+                            z.action,
+                            HitAction::MiniPlayerArea
+                                | HitAction::MiniPlayerPrev
+                                | HitAction::MiniPlayerPlayPause
+                                | HitAction::MiniPlayerNext
+                        ) && z.rect.contains(lx, ly)
+                    });
+                let over_bubble = app
+                    .companion
+                    .hit_zones
+                    .iter()
+                    .any(|z| {
+                        matches!(
+                            z.action,
+                            HitAction::BubbleArea
+                                | HitAction::BubbleBodyClick
+                                | HitAction::BubbleClose
+                                | HitAction::BubbleCopy
+                                | HitAction::BubbleAction(_)
+                        ) && z.rect.contains(lx, ly)
+                    });
 
-                let changed_hover =
-                    over_pet != app.companion.hovered_pet || over_ui != app.companion.hovered_ui;
-                app.companion.hovered_pet = over_pet;
-                app.companion.hovered_ui = over_ui;
-                if over_pet {
-                    app.companion.on_pet_mouse_move(lx, ly);
+                app.companion.set_bubble_hovered(over_bubble);
+
+                let prev_stage = app.companion.hovered_pet || app.companion.hovered_ui;
+                let now_stage = over_pet || over_mp;
+                if now_stage {
+                    app.companion.hover_leave_at = None;
+                    app.companion.hovered_pet = over_pet;
+                    app.companion.hovered_ui = over_mp;
+                } else if prev_stage && app.companion.hover_leave_at.is_none() {
+                    app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(180));
                 }
-                if changed_hover {
+
+                let action_changed = top_hit != app.last_hovered_action;
+                app.last_hovered_action = top_hit;
+                let stage_changed = (app.companion.hovered_pet || app.companion.hovered_ui) != prev_stage;
+
+                // Only redraw if hover visual state actually changed (zero wasted work over pet!)
+                if (stage_changed && app.companion.activity.has_media_session && app.companion.settings.mini_player_enabled)
+                    || (action_changed
+                        && (app.companion.hub_open
+                            || app.companion.bubble.is_some()
+                            || (app.companion.activity.has_media_session
+                                && app.companion.settings.mini_player_enabled)))
+                {
                     app.present_main();
                 }
             });
@@ -937,10 +1117,15 @@ unsafe extern "system" fn main_wnd_proc(
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.mouse_tracked = false;
-                    app.companion.hovered_pet = false;
-                    app.companion.hovered_ui = false;
-                    app.companion.last_rub_pos = None;
-                    app.present_main();
+                    app.companion.cursor_local = None;
+                    app.companion.set_bubble_hovered(false);
+                    if app.companion.hovered_pet || app.companion.hovered_ui {
+                        app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(180));
+                    }
+                    let had_action = app.last_hovered_action.take().is_some();
+                    if had_action && (app.companion.hub_open || app.companion.bubble.is_some()) {
+                        app.present_main();
+                    }
                 }
             });
             return LRESULT(0);
@@ -952,6 +1137,12 @@ unsafe extern "system" fn main_wnd_proc(
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
+                if app.companion.hub_resizing.take().is_some() {
+                    let _ = storage::save_settings(&app.companion.settings);
+                    *app.shared_settings.lock().unwrap() = app.companion.settings.clone();
+                    app.present_main();
+                    return;
+                }
                 if !app.companion.dragging {
                     return;
                 }
@@ -968,29 +1159,72 @@ unsafe extern "system" fn main_wnd_proc(
                     return;
                 }
 
-                // Compute release velocity for 2D throw-bounce physics
-                let mut vx = 0.0f32;
-                let mut vy = 0.0f32;
-                if app.companion.drag_samples.len() >= 2 {
-                    let first = app.companion.drag_samples.front().unwrap();
-                    let last = app.companion.drag_samples.back().unwrap();
-                    let dt = last.0.duration_since(first.0).as_secs_f32().max(0.016);
-                    if dt < 0.25 {
-                        vx = ((last.1 - first.1) as f32 / dt) * 0.016;
-                        vy = ((last.2 - first.2) as f32 / dt) * 0.016;
+                let moved_dist = ((app.companion.win_x - app.companion.drag_start_win.0) as f32)
+                    .hypot((app.companion.win_y - app.companion.drag_start_win.1) as f32);
+
+                if app.companion.settings.dock_to_taskbar {
+                    // 2D throw-bounce / gravity physics ONLY when docked to taskbar (matching v1.8.2!)
+                    let mut vx = 0.0f32;
+                    let mut vy = 0.0f32;
+                    if app.companion.drag_samples.len() >= 2 {
+                        let first = app.companion.drag_samples.front().unwrap();
+                        let last = app.companion.drag_samples.back().unwrap();
+                        let dt = last.0.duration_since(first.0).as_secs_f32().max(0.016);
+                        if dt < 0.25 {
+                            vx = ((last.1 - first.1) as f32 / dt) * 0.016;
+                            vy = ((last.2 - first.2) as f32 / dt) * 0.016;
+                        }
                     }
+                    let spd = vx.hypot(vy);
+                    if spd > 14.0 {
+                        app.companion.fly_vx = vx.clamp(-55.0, 55.0);
+                        app.companion.fly_vy = vy.clamp(-55.0, 55.0);
+                        app.companion.flying = true;
+                        let lang = app.companion.lang();
+                        app.companion.set_mood(skin_engine::CompanionMood::Surprised, 2800);
+                        app.companion.show_bubble(companion::BubbleState {
+                            badge: i18n::tr(lang, "Полёт!", "Wheee!").to_string(),
+                            title: String::new(),
+                            text: i18n::pick_lang(lang, i18n::THROW_RU, i18n::THROW_EN).to_string(),
+                            color_swatch: None,
+                            accent_border: None,
+                            actions: Vec::new(),
+                            copyable_text: None,
+                            click_notif: None,
+                            click_open_settings_tab: None,
+                            click_open_hub_tab: None,
+                            expires_at: Some(Instant::now() + Duration::from_secs(3)),
+                            is_break: false,
+                        });
+                    } else {
+                        let target_y = app.companion.taskbar_dock_y(wa);
+                        if app.companion.win_y < target_y - 4 {
+                            app.companion.gravity_dropping = true;
+                            app.companion.drop_vy = 1.5;
+                        } else {
+                            app.companion.snap_to_taskbar(wa);
+                            app.companion.save_position();
+                        }
+                    }
+                } else {
+                    app.companion.save_position();
                 }
-                let spd = vx.hypot(vy);
-                if spd > 14.0 {
-                    app.companion.fly_vx = vx.clamp(-55.0, 55.0);
-                    app.companion.fly_vy = vy.clamp(-55.0, 55.0);
-                    app.companion.flying = true;
+
+                // Occasional comment on relocating far across the screen without getting dizzy (matching v1.8.2)
+                let now = Instant::now();
+                if !app.companion.drag_dizzy_triggered
+                    && moved_dist > 180.0
+                    && !app.companion.flying
+                    && !app.companion.settings.dnd
+                    && now.duration_since(app.companion.last_drag_remark) >= Duration::from_secs(45)
+                {
+                    app.companion.last_drag_remark = now;
                     let lang = app.companion.lang();
-                    app.companion.set_mood(skin_engine::CompanionMood::Surprised, 2800);
+                    app.companion.set_mood(skin_engine::CompanionMood::Surprised, 1400);
                     app.companion.show_bubble(companion::BubbleState {
-                        badge: i18n::tr(lang, "Полёт!", "Wheee!").to_string(),
+                        badge: i18n::tr(lang, "Переезд", "Relocating").to_string(),
                         title: String::new(),
-                        text: i18n::pick_lang(lang, i18n::THROW_RU, i18n::THROW_EN).to_string(),
+                        text: i18n::pick_lang(lang, i18n::DRAG_RU, i18n::DRAG_EN).to_string(),
                         color_swatch: None,
                         accent_border: None,
                         actions: Vec::new(),
@@ -998,21 +1232,11 @@ unsafe extern "system" fn main_wnd_proc(
                         click_notif: None,
                         click_open_settings_tab: None,
                         click_open_hub_tab: None,
-                        expires_at: Some(Instant::now() + Duration::from_secs(3)),
+                        expires_at: Some(now + Duration::from_secs(3)),
                         is_break: false,
                     });
-                } else if app.companion.settings.dock_to_taskbar {
-                    let target_y = app.companion.taskbar_dock_y(wa);
-                    if app.companion.win_y < target_y - 4 {
-                        app.companion.gravity_dropping = true;
-                        app.companion.drop_vy = 1.5;
-                    } else {
-                        app.companion.snap_to_taskbar(wa);
-                        app.companion.save_position();
-                    }
-                } else {
-                    app.companion.save_position();
                 }
+
                 app.present_main();
                 app.update_hud();
             });
@@ -1023,7 +1247,9 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.companion.hub_open = !app.companion.hub_open;
                     if app.companion.hub_open {
-                        app.companion.bubble = None;
+                        if app.companion.bubble.as_ref().map(|b| !b.is_break).unwrap_or(false) {
+                            app.companion.bubble = None;
+                        }
                         app.companion.hub_scroll = 0.0;
                     }
                     app.present_main();
@@ -1063,8 +1289,10 @@ unsafe extern "system" fn main_wnd_proc(
                         app.update_hud();
                     }
                 } else if app.companion.hub_open {
-                    let dir = if delta > 0 { -1.0 } else { 1.0 };
-                    app.companion.hub_scroll = (app.companion.hub_scroll + dir).max(0.0);
+                    let step_px = 42.0 * app.companion.dpi_scale.max(1.0);
+                    let dir = if delta > 0 { -step_px } else { step_px };
+                    app.companion.hub_scroll =
+                        (app.companion.hub_scroll + dir).clamp(0.0, app.companion.hub_max_scroll);
                     app.present_main();
                 }
             });

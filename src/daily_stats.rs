@@ -228,3 +228,57 @@ pub fn format_duration(sec: u64, lang: &str) -> String {
         format!("{m} мин")
     }
 }
+
+/// Formats "YYYY-MM-DD" into short locale weekday + day + short month (matching JS toLocaleDateString).
+pub fn format_day_label(date_key: &str, lang: &str) -> String {
+    let parts: Vec<u32> = date_key.split('-').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() != 3 {
+        return date_key.to_string();
+    }
+    let (y, m, d) = (parts[0] as i32, parts[1] as i32, parts[2] as i32);
+    // Sakamoto's algorithm: 0=Sun..6=Sat
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let yy = if m < 3 { y - 1 } else { y };
+    let dow = ((yy + yy / 4 - yy / 100 + yy / 400 + t[(m.clamp(1, 12) - 1) as usize] + d) % 7) as usize;
+    let mi = (m.clamp(1, 12) - 1) as usize;
+    if lang == "en" {
+        const WDS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MOS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        format!("{}, {} {}", WDS[dow], MOS[mi], d)
+    } else {
+        const WDS: [&str; 7] = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+        const MOS: [&str; 12] = ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."];
+        format!("{}, {} {}", WDS[dow], d, MOS[mi])
+    }
+}
+
+/// Formats Unix epoch milliseconds into local short date + HH:MM (matching JS toLocaleString).
+pub fn format_epoch_ms_short(epoch_ms: u64, lang: &str) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+
+    // Windows FILETIME epoch is 1601-01-01; offset from 1970-01-01 is 11644473600 seconds
+    let ft_100ns = (epoch_ms.saturating_mul(10_000)).saturating_add(116_444_736_000_000_000);
+    let ft = FILETIME {
+        dwLowDateTime: (ft_100ns & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ft_100ns >> 32) as u32,
+    };
+    let mut local_ft = FILETIME::default();
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&ft, &mut local_ft).is_ok()
+            && FileTimeToSystemTime(&local_ft, &mut st).is_ok()
+        {
+            let mi = (st.wMonth.clamp(1, 12) - 1) as usize;
+            if lang == "en" {
+                const MOS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                return format!("{} {}, {:02}:{:02}", MOS[mi], st.wDay, st.wHour, st.wMinute);
+            } else {
+                const MOS: [&str; 12] = ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."];
+                return format!("{} {}, {:02}:{:02}", st.wDay, MOS[mi], st.wHour, st.wMinute);
+            }
+        }
+    }
+    "—".to_string()
+}
