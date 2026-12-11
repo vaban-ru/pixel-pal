@@ -792,6 +792,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == ANIM_TIMER_ID {
+                if screenshot_ui::is_open() {
+                    return LRESULT(0);
+                }
                 APP.with(|cell| {
                     if let Some(app) = cell.borrow_mut().as_mut() {
                         // Fullscreen check every 1.2s

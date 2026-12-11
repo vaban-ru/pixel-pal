@@ -28,9 +28,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiAlphaBlend,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
@@ -922,6 +922,31 @@ impl LayeredSurface {
         }
         unsafe {
             let _ = BitBlt(hdc, x, y, w, h, self.mem_dc, x, y, SRCCOPY);
+        }
+    }
+
+    /// Alpha-blends this premultiplied BGRA surface onto a target DC at `(dst_x, dst_y)` (for cached toolbars/popups).
+    pub fn alpha_blend_to_dc(&self, hdc: HDC, dst_x: i32, dst_y: i32) {
+        unsafe {
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = GdiAlphaBlend(
+                hdc,
+                dst_x,
+                dst_y,
+                self.width,
+                self.height,
+                self.mem_dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                bf,
+            );
         }
     }
 
