@@ -112,7 +112,7 @@ pub const BREAK_ESCALATED_RU: &[&str] = &[
     "Думаешь, если не смотреть на меня, перерыв отменится? Нет! Вставай!",
     "Остеохондроз уже стучится в чат. Встань и потянись немедленно!",
     "Я терпеливый пиксель, но даже у меня нервы сдают. Иди разомнись!",
-    "Кнопка «Я ушёл» не для красоты тут висит — сходи реально отдохни!",
+    "Кнопка «Перерыв» не для красоты тут висит — сходи реально отдохни!",
     "Ещё минута такого сидения, и мы с твоей спиной объявим забастовку!",
     "Вставай, герой клавиатуры! Монитор без тебя не заскучает.",
     "Напоминаю настойчиво: люди не созданы для 100% аптайма на стуле!",
@@ -129,7 +129,7 @@ pub const BREAK_ESCALATED_EN: &[&str] = &[
     "Pretending I'm not here won't cancel break time. Up you go!",
     "Back pain has entered the chat. Stand up and stretch right now!",
     "I'm a patient little pixel, but even I have limits. Go walk around!",
-    "That 'I'm away' button isn't just decoration — go actually rest!",
+    "That 'Break' button isn't just decoration — go actually rest!",
     "One more minute of slouching and your spine and I are going on strike!",
     "Stand up, keyboard warrior! Your monitor can survive two minutes alone.",
     "Friendly reminder: humans aren't built for 100% chair uptime!",
@@ -152,6 +152,13 @@ pub const RETURN_EN: &[&str] = &[
     "You survived stepping away! Hope you drank some water.",
 ];
 
+pub fn format_away_countdown(rem_sec: u64, lang: Lang) -> String {
+    match lang {
+        Lang::Ru => format!("Отсчёт отдыха через {rem_sec} сек… Заканчивай дела и отходи от ПК."),
+        Lang::En => format!("Break tracking starts in {rem_sec}s… Wrap up and step away."),
+    }
+}
+
 pub fn format_away_start(grace_sec: u32, lang: Lang) -> String {
     if grace_sec == 0 {
         return match lang {
@@ -159,20 +166,7 @@ pub fn format_away_start(grace_sec: u32, lang: Lang) -> String {
             Lang::En => "Got it! Break timer is running — I'll wait until your next input.".to_string(),
         };
     }
-    let ru = [
-        format!("Понял, жду! Через {grace_sec} сек начну отсчёт отдыха — доделывай дела и вставай."),
-        format!("Окей! У тебя {grace_sec} сек закончить клики, потом запущу таймер перерыва."),
-        format!("Засекаю через {grace_sec} сек! Успей доделать дела и реально отойти от ПК."),
-    ];
-    let en = [
-        format!("Got it! Break timer starts in {grace_sec}s — wrap up and step away."),
-        format!("Okay! You have {grace_sec}s to finish clicking, then I'll count your idle rest."),
-        format!("Starting break count in {grace_sec}s — finish up and step away from the PC!"),
-    ];
-    match lang {
-        Lang::Ru => ru[(rand_u64() as usize) % ru.len()].clone(),
-        Lang::En => en[(rand_u64() as usize) % en.len()].clone(),
-    }
+    format_away_countdown(grace_sec as u64, lang)
 }
 
 pub fn format_short_sec(sec: u64, lang: Lang) -> String {

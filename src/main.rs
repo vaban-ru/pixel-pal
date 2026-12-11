@@ -1053,7 +1053,7 @@ fn show_tray_menu_safe(hwnd: HWND) {
         );
         add_item(
             TRAY_CMD_AWAY_BREAK,
-            i18n::tr(lang, "Я ушёл", "I'm away"),
+            i18n::tr(lang, "Перерыв", "Break"),
             Some(away_active),
         );
         add_item(

@@ -2208,8 +2208,8 @@ impl SettingsWindow {
                     pal,
                     i18n::tr(
                         lang,
-                        "Задержка перед отсчётом «Я ушёл» (секунд)",
-                        "Delay before \"I'm away\" timer starts (seconds)",
+                        "Задержка перед отсчётом «Перерыв» (секунд)",
+                        "Delay before \"Break\" timer starts (seconds)",
                     ),
                     &mut self.settings.away_grace_sec,
                     0..=60,
@@ -2220,8 +2220,8 @@ impl SettingsWindow {
                     pal,
                     i18n::tr(
                         lang,
-                        "Мин. время отдыха для «Я ушёл» (минут)",
-                        "Min. rest duration for \"I'm away\" (minutes)",
+                        "Мин. время отдыха для «Перерыв» (минут)",
+                        "Min. rest duration for \"Break\" (minutes)",
                     ),
                     &mut self.settings.min_break_min,
                     1..=15,
@@ -2231,8 +2231,8 @@ impl SettingsWindow {
                     egui::Label::new(
                         RichText::new(i18n::tr(
                             lang,
-                            "После нажатия «Я ушёл» (в радиальном меню, напоминании или трее) через заданную задержку начинается отсчёт бездействия. Вернёшься раньше минимума — помощник поворчит и не сбросит таймер.",
-                            "After clicking \"I'm away\" (in the radial menu, reminder, or tray), idle tracking starts after the delay. Returning early makes Pal grumble without resetting the work timer.",
+                            "После нажатия «Перерыв» (в радиальном меню, напоминании или трее) через заданную задержку начинается отсчёт бездействия. Вернёшься раньше минимума — помощник поворчит и не сбросит таймер.",
+                            "After clicking \"Break\" (in the radial menu, reminder, or tray), idle tracking starts after the delay. Returning early makes Pal grumble without resetting the work timer.",
                         ))
                         .size(12.0)
                         .color(pal.ink_muted),
@@ -2318,7 +2318,7 @@ impl SettingsWindow {
                     if tg_capsule_btn(
                         ui,
                         pal,
-                        i18n::tr(lang, "Я ушёл", "I'm away"),
+                        i18n::tr(lang, "Перерыв", "Break"),
                         BtnKind::Primary,
                         true,
                     )

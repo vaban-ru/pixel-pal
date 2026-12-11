@@ -200,10 +200,10 @@ impl RadialMenuState {
             _ => [-54.0, -18.0, 18.0, 54.0],
         };
         let actions = [
+            RadialAction::AwayBreak,
             RadialAction::Screenshot,
             RadialAction::ToggleMonitor,
             RadialAction::ToggleDock,
-            RadialAction::AwayBreak,
         ];
 
         let mut hovered_tip: Option<(f32, f32, String)> = None;
@@ -318,9 +318,9 @@ impl RadialMenuState {
                     }
                     RadialAction::AwayBreak => {
                         if away_on {
-                            i18n::tr(lang, "Я ушёл: ВКЛ", "Away: ON").to_string()
+                            i18n::tr(lang, "Перерыв: ВКЛ", "Break: ON").to_string()
                         } else {
-                            i18n::tr(lang, "Я ушёл", "I'm away").to_string()
+                            i18n::tr(lang, "Перерыв", "Break").to_string()
                         }
                     }
                 };
@@ -403,25 +403,32 @@ fn draw_radial_icon(
             surf.draw_line_round(ctx, cx + s * 0.42, arrow_tip_y - s * 0.42, cx, arrow_tip_y, sw, col);
         }
         RadialAction::AwayBreak => {
-            // Crisp "step away / exit door + arrow out" icon
-            let dx_l = cx - s * 0.76;
-            let dx_r = cx + s * 0.04;
-            let dy_t = cy - s * 0.72;
-            let dy_b = cy + s * 0.72;
-            // Open doorframe (top, left, bottom)
-            let frame = [
-                (dx_r, dy_t),
-                (dx_l, dy_t),
-                (dx_l, dy_b),
-                (dx_r, dy_b),
-            ];
-            surf.draw_polyline_round(ctx, &frame, 0.0, 0.0, sw, col);
-            // Arrow pointing right out of door
-            let ax_l = cx - s * 0.20;
-            let ax_r = cx + s * 0.80;
-            surf.draw_line_round(ctx, ax_l, cy, ax_r, cy, sw, col);
-            surf.draw_line_round(ctx, ax_r - s * 0.36, cy - s * 0.36, ax_r, cy, sw, col);
-            surf.draw_line_round(ctx, ax_r - s * 0.36, cy + s * 0.36, ax_r, cy, sw, col);
+            // Crisp filled coffee cup + rounded handle + saucer (matching reference icon)
+            let cup_w = s * 1.12;
+            let cup_h = s * 0.92;
+            let cup_l = cx - s * 0.66;
+            let cup_t = cy - s * 0.48;
+            // Filled cup body (flat top, gently rounded bottom)
+            surf.fill_rounded_rect(cup_l, cup_t, cup_w, cup_h, 3.0 * dpi, col);
+            surf.fill_rect(cup_l, cup_t, cup_w, cup_h * 0.42, col);
+            // Rounded cup handle on the right
+            let h_w = s * 0.44;
+            let h_h = cup_h * 0.60;
+            surf.stroke_rounded_rect(
+                cup_l + cup_w - 1.5 * dpi,
+                cup_t + cup_h * 0.14,
+                h_w,
+                h_h,
+                h_h * 0.45,
+                sw * 0.95,
+                col,
+            );
+            // Clean saucer pill underneath
+            let saucer_w = s * 1.46;
+            let saucer_h = (2.1 * dpi).max(1.8);
+            let saucer_x = cx - saucer_w * 0.52;
+            let saucer_y = cup_t + cup_h + 2.2 * dpi;
+            surf.fill_rounded_rect(saucer_x, saucer_y, saucer_w, saucer_h, saucer_h * 0.5, col);
         }
     }
 }

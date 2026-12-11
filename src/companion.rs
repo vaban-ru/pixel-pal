@@ -151,6 +151,10 @@ pub struct BubbleState {
 }
 
 impl BubbleState {
+    pub fn is_away_countdown(&self) -> bool {
+        self.actions.iter().any(|a| a.id == "away_cancel")
+    }
+
     pub fn style(&self) -> BubbleStyle {
         if self.badge.contains("BSOD") {
             BubbleStyle::Bsod
@@ -991,7 +995,7 @@ impl CompanionState {
                 self.break_reminded_at = None;
                 self.snooze_until = None;
                 self.away_started_at = None;
-                self.bubbles.retain(|b| !b.is_break);
+                self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
                 self.set_mood(CompanionMood::Happy, 2500);
                 self.show_bubble(BubbleState {
                     badge: i18n::tr(lang, "Таймер", "Timer").to_string(),
@@ -1792,7 +1796,7 @@ impl CompanionState {
             actions: vec![
                 BubbleActionBtn {
                     id: "break_done".to_string(),
-                    label: i18n::tr(lang, "Я ушёл", "I'm away").to_string(),
+                    label: i18n::tr(lang, "Перерыв", "Break").to_string(),
                     primary: true,
                 },
                 BubbleActionBtn {
@@ -2428,30 +2432,55 @@ impl CompanionState {
     }
 
     /// Starts the manual "I'm away" break timer: waits `away_grace_sec` (N) seconds
-    /// so the user can wrap up clicks, then counts idle time until the next input
-    /// and validates against `min_break_min` (K).
+    /// with a live countdown bubble above the pet so the user can wrap up clicks,
+    /// then counts idle time until the next input and validates against `min_break_min` (K).
     pub fn start_away_break(&mut self) {
         let now = Instant::now();
         let lang = self.lang();
+        let grace = self.settings.away_grace_sec;
         self.hub_open = false;
-        self.bubbles.retain(|b| !b.is_break);
+        self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
         self.away_started_at = Some(now);
+        self.last_sec_tick = now;
         self.set_mood(CompanionMood::Happy, 2500);
         self.play_sfx(SoundKind::Click);
-        self.show_bubble(BubbleState {
-            badge: i18n::tr(lang, "Я ушёл", "I'm away").to_string(),
-            title: String::new(),
-            text: i18n::format_away_start(self.settings.away_grace_sec, lang),
-            color_swatch: None,
-            accent_border: Some(ColorF::rgb(74, 222, 128)),
-            actions: Vec::new(),
-            copyable_text: None,
-            click_notif: None,
-            click_open_settings_tab: None,
-            click_open_hub_tab: None,
-            expires_at: Some(now + Duration::from_secs(5)),
-            is_break: false,
-        });
+        if grace > 0 {
+            let mm = grace / 60;
+            let ss = grace % 60;
+            self.show_bubble(BubbleState {
+                badge: i18n::tr(lang, "Перерыв", "Break").to_string(),
+                title: format!("{mm:02}:{ss:02}"),
+                text: i18n::format_away_countdown(grace as u64, lang),
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(251, 191, 36)),
+                actions: vec![BubbleActionBtn {
+                    id: "away_cancel".to_string(),
+                    label: i18n::tr(lang, "Отмена", "Cancel").to_string(),
+                    primary: false,
+                }],
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: None,
+                is_break: false,
+            });
+        } else {
+            self.show_bubble(BubbleState {
+                badge: i18n::tr(lang, "Перерыв", "Break").to_string(),
+                title: String::new(),
+                text: i18n::format_away_start(0, lang),
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(74, 222, 128)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(3)),
+                is_break: false,
+            });
+        }
         self.needs_redraw = true;
         self.hud_needs_redraw = true;
     }
@@ -2462,6 +2491,11 @@ impl CompanionState {
         let lang = self.lang();
         if self.away_started_at.take().is_some() {
             self.hub_open = false;
+            self.bubbles.retain(|b| !b.is_away_countdown());
+            if self.break_reminded && !self.settings.dnd {
+                let esc = self.break_escalated;
+                self.show_break_bubble(esc);
+            }
             self.set_mood(CompanionMood::Neutral, 1500);
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Перерыв", "Break").to_string(),
@@ -2548,6 +2582,26 @@ impl CompanionState {
 
         if let Some(away_start) = self.away_started_at {
             let elapsed = now.duration_since(away_start).as_secs();
+            if elapsed < grace_sec {
+                // Live per-second countdown bubble while user finishes up before stepping away
+                let rem = grace_sec - elapsed;
+                let lang = self.lang();
+                let mm = rem / 60;
+                let ss = rem % 60;
+                if let Some(b) = self.bubbles.iter_mut().find(|b| b.is_away_countdown()) {
+                    b.title = format!("{mm:02}:{ss:02}");
+                    b.text = i18n::format_away_countdown(rem, lang);
+                    self.needs_redraw = true;
+                }
+            } else {
+                // Grace countdown finished -> remove countdown bubble and track real idle rest
+                let before_len = self.bubbles.len();
+                self.bubbles.retain(|b| !b.is_away_countdown());
+                if self.bubbles.len() != before_len {
+                    self.needs_redraw = true;
+                    self.hud_needs_redraw = true;
+                }
+            }
             // After N seconds grace period, idle break timer starts; check for first PC interaction
             if elapsed >= grace_sec && idle_ms < 1500 {
                 let away_idle_sec = elapsed.saturating_sub(grace_sec);
@@ -3105,6 +3159,9 @@ impl CompanionState {
                     // and then verifies real idle rest >= K minutes (grumbles if returned too early!).
                     self.clear_bubble_at(b_idx);
                     self.start_away_break();
+                }
+                "away_cancel" => {
+                    self.toggle_away_break();
                 }
                 "break_snooze" => {
                     self.break_reminded = false;
@@ -5376,11 +5433,23 @@ mod tests {
         comp.toggle_away_break();
         assert!(comp.away_started_at.is_some(), "Away mode must be active");
 
-        // 9a. Input during the N-second (20s) grace window does NOT interrupt break!
+        // 9a. Input during the N-second (20s) grace window does NOT interrupt break & updates live countdown!
+        assert!(comp.bubbles.iter().any(|b| b.is_away_countdown() && b.title == "00:20"));
+        comp.hovered_pet = false;
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_away_countdown.png"), &surf);
         comp.away_started_at = Some(Instant::now() - Duration::from_secs(15));
         comp.on_one_second_tick(100);
         assert!(comp.away_started_at.is_some(), "Input inside N-sec grace must not end away break");
+        assert!(comp.bubbles.iter().any(|b| b.is_away_countdown() && b.title == "00:05"), "Live countdown must tick down to 00:05");
         assert_eq!(comp.active_work_sec, 1800, "Work timer stays paused during away break");
+
+        // 9a2. Once N-sec finishes while user is idle, countdown bubble auto-clears and idle timer runs
+        comp.away_started_at = Some(Instant::now() - Duration::from_secs(21));
+        comp.on_one_second_tick(5000);
+        assert!(comp.away_started_at.is_some(), "Idle after grace keeps away break running");
+        assert!(!comp.bubbles.iter().any(|b| b.is_away_countdown()), "Countdown bubble clears once N-sec expires");
 
         // 9b. Returning after 20s grace + 45s idle (< 2 min minimum) -> grumble, work timer NOT reset!
         comp.away_started_at = Some(Instant::now() - Duration::from_secs(20 + 45));
