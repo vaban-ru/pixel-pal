@@ -3706,13 +3706,15 @@ unsafe extern "system" fn settings_wnd_proc(
             let nw = (lparam.0 & 0xFFFF) as usize;
             let nh = ((lparam.0 >> 16) & 0xFFFF) as usize;
             SETTINGS_WIN.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    if nw > 0 && nh > 0 {
-                        win.width = nw;
-                        win.height = nh;
-                        win.fb.resize(nw * nh, [39, 30, 21, 255]);
-                        win.dirty = true;
-                        let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        if nw > 0 && nh > 0 {
+                            win.width = nw;
+                            win.height = nh;
+                            win.fb.resize(nw * nh, [39, 30, 21, 255]);
+                            win.dirty = true;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -3721,10 +3723,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_TIMER => {
             if wparam.0 == SETTINGS_TIMER_ID {
                 SETTINGS_WIN.with(|c| {
-                    if let Some(win) = c.borrow_mut().as_mut() {
-                        if win.tab == SettingsTab::Skins || win.dirty || win.toast.is_some() {
-                            win.dirty = true;
-                            let _ = InvalidateRect(hwnd, None, false);
+                    if let Ok(mut guard) = c.try_borrow_mut() {
+                        if let Some(win) = guard.as_mut() {
+                            if win.tab == SettingsTab::Skins || win.dirty || win.toast.is_some() {
+                                win.dirty = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
                         }
                     }
                 });
@@ -3735,12 +3739,14 @@ unsafe extern "system" fn settings_wnd_proc(
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             SETTINGS_WIN.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.cursor_pos = pos;
-                    win.pending_events.push(Event::PointerMoved(pos));
-                    win.dirty = true;
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.cursor_pos = pos;
+                        win.pending_events.push(Event::PointerMoved(pos));
+                        win.dirty = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
             return LRESULT(0);
@@ -3878,36 +3884,38 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             SETTINGS_WIN.with(|cell| {
-                if let Some(win) = cell.borrow_mut().as_mut() {
-                    if win.dirty || !win.pending_events.is_empty() {
-                        win.render_frame();
-                    }
-                    let bmi = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: win.width as i32,
-                            biHeight: -(win.height as i32),
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: BI_RGB.0,
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        if win.dirty || !win.pending_events.is_empty() {
+                            win.render_frame();
+                        }
+                        let bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: win.width as i32,
+                                biHeight: -(win.height as i32),
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    let _ = SetDIBitsToDevice(
-                        hdc,
-                        0,
-                        0,
-                        win.width as u32,
-                        win.height as u32,
-                        0,
-                        0,
-                        0,
-                        win.height as u32,
-                        win.fb.as_ptr() as *const _,
-                        &bmi,
-                        DIB_RGB_COLORS,
-                    );
+                        };
+                        let _ = SetDIBitsToDevice(
+                            hdc,
+                            0,
+                            0,
+                            win.width as u32,
+                            win.height as u32,
+                            0,
+                            0,
+                            0,
+                            win.height as u32,
+                            win.fb.as_ptr() as *const _,
+                            &bmi,
+                            DIB_RGB_COLORS,
+                        );
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);

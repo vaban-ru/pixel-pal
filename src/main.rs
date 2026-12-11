@@ -54,13 +54,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY, WM_DROPFILES,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, IDC_ARROW, IDC_HAND, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY,
+    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir, HubTab};
@@ -705,120 +705,60 @@ impl AppRuntime {
         }
     }
 
-    fn show_tray_menu(&mut self) {
-        let lang = self.companion.lang();
-        unsafe {
-            let Ok(hmenu) = CreatePopupMenu() else {
-                return;
-            };
-            let add_item = |id: u32, text: &str, checked: Option<bool>| {
-                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-                let mut flags = MF_STRING;
-                if let Some(c) = checked {
-                    flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
-                }
-                let _ = AppendMenuW(hmenu, flags, id as usize, windows::core::PCWSTR(wide.as_ptr()));
-            };
-
-            // Exact v1.8.2 tray menu order & labels (main:src-tauri/src/lib.rs)
-            add_item(TRAY_CMD_SETTINGS, i18n::tr(lang, "Настройки...", "Settings..."), None);
-            add_item(
-                TRAY_CMD_SCREENSHOT,
-                i18n::tr(lang, "Сделать скриншот", "Take screenshot"),
-                None,
-            );
-            add_item(
-                TRAY_CMD_SYS_MONITOR,
-                i18n::tr(lang, "Мониторинг ПК", "PC Monitor"),
-                Some(self.companion.settings.sys_monitor_enabled),
-            );
-            add_item(
-                TRAY_CMD_DND,
-                i18n::tr(lang, "Режим «Не беспокоить»", "Do Not Disturb"),
-                Some(self.companion.settings.dnd),
-            );
-            add_item(
-                TRAY_CMD_RESET_TIMER,
-                i18n::tr(lang, "Сбросить таймер перерыва", "Reset break timer"),
-                None,
-            );
-            let show_lbl = if self.companion.user_hidden {
-                i18n::tr(lang, "Показать", "Show")
-            } else {
-                i18n::tr(lang, "Показать / Скрыть", "Show / Hide")
-            };
-            add_item(TRAY_CMD_SHOW, show_lbl, None);
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            add_item(TRAY_CMD_QUIT, i18n::tr(lang, "Выход", "Quit"), None);
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.main_hwnd);
-            let cmd = TrackPopupMenu(
-                hmenu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.main_hwnd,
-                None,
-            );
-            let _ = DestroyMenu(hmenu);
-
-            match cmd.0 as u32 {
-                TRAY_CMD_SHOW => {
-                    self.companion.user_hidden = !self.companion.user_hidden;
-                    self.sync_visibility();
-                }
-                TRAY_CMD_SETTINGS => {
-                    self.open_settings(None);
-                }
-                TRAY_CMD_SYS_MONITOR => {
-                    self.companion.settings.sys_monitor_enabled =
-                        !self.companion.settings.sys_monitor_enabled;
-                    let _ = storage::save_settings(&self.companion.settings);
-                    *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
-                    if self.companion.settings.sys_monitor_enabled {
-                        self.sys_force_flag.store(true, Ordering::Relaxed);
-                    }
-                    self.companion.hud_needs_redraw = true;
-                    self.update_hud();
-                }
-                TRAY_CMD_DND => {
-                    let prev_dnd = self.companion.settings.dnd;
-                    self.companion.settings.dnd = !prev_dnd;
-                    let _ = storage::save_settings(&self.companion.settings);
-                    *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
-                    settings_ui::push_dnd(self.companion.settings.dnd);
-                    self.companion.apply_dnd_transition(prev_dnd);
-                    self.present_main();
-                    self.update_hud();
-                    self.adjust_timer_rate();
-                }
-                TRAY_CMD_SCREENSHOT => {
-                    self.start_screenshot(false);
-                }
-                TRAY_CMD_TEST_BREAK => {
-                    self.companion.show_break_bubble(false);
-                    self.present_main();
-                    self.update_hud();
-                }
-                TRAY_CMD_RESET_TIMER => {
-                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
-                    self.companion.handle_event(AppEvent::ResetBreakTimer, wa);
-                    self.present_main();
-                }
-                TRAY_CMD_RESET_POS => {
-                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
-                    self.companion.handle_event(AppEvent::ResetWindowPosition, wa);
-                    self.present_main();
-                    self.update_hud();
-                }
-                TRAY_CMD_QUIT => {
-                    PostQuitMessage(0);
-                }
-                _ => {}
+    fn handle_tray_cmd(&mut self, cmd: u32) {
+        match cmd {
+            TRAY_CMD_SHOW => {
+                self.companion.user_hidden = !self.companion.user_hidden;
+                self.sync_visibility();
             }
+            TRAY_CMD_SETTINGS => {
+                self.open_settings(None);
+            }
+            TRAY_CMD_SYS_MONITOR => {
+                self.companion.settings.sys_monitor_enabled =
+                    !self.companion.settings.sys_monitor_enabled;
+                let _ = storage::save_settings(&self.companion.settings);
+                *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                if self.companion.settings.sys_monitor_enabled {
+                    self.sys_force_flag.store(true, Ordering::Relaxed);
+                }
+                self.companion.hud_needs_redraw = true;
+                self.update_hud();
+            }
+            TRAY_CMD_DND => {
+                let prev_dnd = self.companion.settings.dnd;
+                self.companion.settings.dnd = !prev_dnd;
+                let _ = storage::save_settings(&self.companion.settings);
+                *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                settings_ui::push_dnd(self.companion.settings.dnd);
+                self.companion.apply_dnd_transition(prev_dnd);
+                self.present_main();
+                self.update_hud();
+                self.adjust_timer_rate();
+            }
+            TRAY_CMD_SCREENSHOT => {
+                self.start_screenshot(false);
+            }
+            TRAY_CMD_TEST_BREAK => {
+                self.companion.show_break_bubble(false);
+                self.present_main();
+                self.update_hud();
+            }
+            TRAY_CMD_RESET_TIMER => {
+                let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                self.companion.handle_event(AppEvent::ResetBreakTimer, wa);
+                self.present_main();
+            }
+            TRAY_CMD_RESET_POS => {
+                let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                self.companion.handle_event(AppEvent::ResetWindowPosition, wa);
+                self.present_main();
+                self.update_hud();
+            }
+            TRAY_CMD_QUIT => unsafe {
+                PostQuitMessage(0);
+            },
+            _ => {}
         }
     }
 
@@ -903,6 +843,96 @@ impl AppRuntime {
     }
 }
 
+fn show_tray_menu_safe(hwnd: HWND) {
+    // Read menu state first and RELEASE APP RefCell borrow BEFORE TrackPopupMenu modal loop!
+    let menu_state = APP.with(|cell| {
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref().map(|app| {
+                (
+                    app.companion.lang(),
+                    app.companion.settings.sys_monitor_enabled,
+                    app.companion.settings.dnd,
+                    app.companion.user_hidden,
+                )
+            })
+        })
+    });
+    let Some((lang, sys_mon_enabled, dnd, user_hidden)) = menu_state else {
+        return;
+    };
+
+    let chosen_cmd = unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let add_item = |id: u32, text: &str, checked: Option<bool>| {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut flags = MF_STRING;
+            if let Some(c) = checked {
+                flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
+            }
+            let _ = AppendMenuW(hmenu, flags, id as usize, windows::core::PCWSTR(wide.as_ptr()));
+        };
+
+        // Exact v1.8.2 tray menu order & labels (main:src-tauri/src/lib.rs)
+        add_item(TRAY_CMD_SETTINGS, i18n::tr(lang, "Настройки...", "Settings..."), None);
+        add_item(
+            TRAY_CMD_SCREENSHOT,
+            i18n::tr(lang, "Сделать скриншот", "Take screenshot"),
+            None,
+        );
+        add_item(
+            TRAY_CMD_SYS_MONITOR,
+            i18n::tr(lang, "Мониторинг ПК", "PC Monitor"),
+            Some(sys_mon_enabled),
+        );
+        add_item(
+            TRAY_CMD_DND,
+            i18n::tr(lang, "Режим «Не беспокоить»", "Do Not Disturb"),
+            Some(dnd),
+        );
+        add_item(
+            TRAY_CMD_RESET_TIMER,
+            i18n::tr(lang, "Сбросить таймер перерыва", "Reset break timer"),
+            None,
+        );
+        let show_lbl = if user_hidden {
+            i18n::tr(lang, "Показать", "Show")
+        } else {
+            i18n::tr(lang, "Показать / Скрыть", "Show / Hide")
+        };
+        add_item(TRAY_CMD_SHOW, show_lbl, None);
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+        add_item(TRAY_CMD_QUIT, i18n::tr(lang, "Выход", "Quit"), None);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+        cmd.0 as u32
+    };
+
+    if chosen_cmd != 0 {
+        APP.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
+                    app.handle_tray_cmd(chosen_cmd);
+                }
+            }
+        });
+    }
+}
+
 fn loword_i16(l: isize) -> f32 {
     ((l as u16) as i16) as f32
 }
@@ -929,8 +959,10 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_APP_EVENT => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.drain_events();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.drain_events();
+                    }
                 }
             });
             return LRESULT(0);
@@ -938,15 +970,13 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_TRAY => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
             if mouse_msg == WM_RBUTTONUP {
-                APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.show_tray_menu();
-                    }
-                });
+                show_tray_menu_safe(hwnd);
             } else if mouse_msg == WM_LBUTTONDBLCLK {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.open_settings(None);
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.open_settings(None);
+                        }
                     }
                 });
             }
@@ -957,8 +987,10 @@ unsafe extern "system" fn main_wnd_proc(
             let full = id == screenshot::HOTKEY_ID_FULL;
             if id == screenshot::HOTKEY_ID_REGION || full {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.start_screenshot(full);
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.start_screenshot(full);
+                        }
                     }
                 });
             }
@@ -970,7 +1002,8 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
                         // Fullscreen check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
                             app.last_fs_check = Instant::now();
@@ -997,6 +1030,7 @@ unsafe extern "system" fn main_wnd_proc(
                             app.update_hud();
                         }
                         app.adjust_timer_rate();
+                        }
                     }
                 });
             }
@@ -1019,7 +1053,8 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SETCURSOR => {
             let mut handled = false;
             APP.with(|cell| {
-                if let Some(app) = cell.borrow().as_ref() {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(app) = guard.as_ref() {
                     let cur_id = match &app.last_hovered_action {
                         Some(HitAction::HubResize(HubResizeDir::N)) => IDC_SIZENS,
                         Some(HitAction::HubResize(HubResizeDir::W | HubResizeDir::E)) => IDC_SIZEWE,
@@ -1046,6 +1081,7 @@ unsafe extern "system" fn main_wnd_proc(
                     if let Ok(hcur) = LoadCursorW(None, cur_id) {
                         SetCursor(hcur);
                         handled = true;
+                    }
                     }
                 }
             });
