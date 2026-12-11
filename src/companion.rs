@@ -202,8 +202,13 @@ pub struct CompanionState {
     pub shake_accum: f32,
     pub drag_dizzy_triggered: bool,
     pub last_drag_remark: Instant,
+    pub fly_x: f32,
+    pub fly_y: f32,
     pub fly_vx: f32,
     pub fly_vy: f32,
+    pub fly_init_speed: f32,
+    pub fly_bounces: u32,
+    pub fly_impact_until: Option<Instant>,
     pub flying: bool,
     pub gravity_dropping: bool,
     pub drop_vy: f32,
@@ -353,8 +358,13 @@ impl CompanionState {
             shake_accum: 0.0,
             drag_dizzy_triggered: false,
             last_drag_remark: now - Duration::from_secs(60),
+            fly_x: 0.0,
+            fly_y: 0.0,
             fly_vx: 0.0,
             fly_vy: 0.0,
+            fly_init_speed: 0.0,
+            fly_bounces: 0,
+            fly_impact_until: None,
             flying: false,
             gravity_dropping: false,
             drop_vy: 0.0,
@@ -559,6 +569,17 @@ impl CompanionState {
         self.hud_needs_redraw = true;
     }
 
+    pub fn is_mini_player_visible(&self) -> bool {
+        !self.hub_open
+            && self.bubble.is_none()
+            && (self.hovered_pet || self.hovered_ui)
+            && self.settings.mini_player_enabled
+            && self.activity.has_media_session
+            && !self.sleeping
+            && !self.settings.dnd
+            && !self.dragging
+    }
+
     pub fn should_show_hud(&self) -> bool {
         self.settings.sys_monitor_enabled
             && !self.user_hidden
@@ -566,6 +587,7 @@ impl CompanionState {
             && !self.sleeping
             && self.bubble.is_none()
             && !self.hub_open
+            && !self.is_mini_player_visible()
             && has_any_enabled_metric(&self.settings.sys_monitor_metrics)
     }
 
@@ -640,6 +662,60 @@ impl CompanionState {
         }
     }
 
+    /// Launches exact v1.8.2 2D throw-bounce / gravity physics when docked to taskbar.
+    /// `init_vx` and `init_vy` are in physical pixels per second.
+    pub fn launch_throw_or_drop(&mut self, wa: MonitorWorkArea, init_vx: f32, init_vy: f32) {
+        if !self.settings.dock_to_taskbar {
+            self.flying = false;
+            self.gravity_dropping = false;
+            return;
+        }
+        let d = self.dpi_scale.max(1.0);
+        let min_x = wa.work.x - (self.win_w * 33 / 100);
+        let max_x = (wa.work.x + wa.work.w - (self.win_w * 67 / 100)).max(min_x);
+        let docked_y = self.taskbar_dock_y(wa);
+        let drop_dist = docked_y - self.win_y;
+        let init_speed = init_vx.hypot(init_vy);
+
+        if drop_dist > 10 || init_speed > 120.0 * d {
+            self.fly_x = self.win_x.clamp(min_x, max_x) as f32;
+            self.fly_y = self.win_y.min(docked_y) as f32;
+            self.fly_vx = init_vx.clamp(-3200.0 * d, 3200.0 * d);
+            self.fly_vy = init_vy.clamp(-2800.0 * d, 2800.0 * d);
+            self.fly_init_speed = init_speed;
+            self.fly_bounces = 0;
+            self.fly_impact_until = None;
+            self.flying = true;
+            self.gravity_dropping = false;
+            self.needs_redraw = true;
+
+            if init_speed > 650.0 * d && !self.settings.dnd {
+                let lang = self.lang();
+                self.set_mood(CompanionMood::Surprised, 2200);
+                self.show_bubble(BubbleState {
+                    badge: i18n::tr(lang, "Полёт!", "Wheee!").to_string(),
+                    title: String::new(),
+                    text: i18n::pick_lang(lang, i18n::THROW_RU, i18n::THROW_EN).to_string(),
+                    color_swatch: None,
+                    accent_border: None,
+                    actions: Vec::new(),
+                    copyable_text: None,
+                    click_notif: None,
+                    click_open_settings_tab: None,
+                    click_open_hub_tab: None,
+                    expires_at: Some(Instant::now() + Duration::from_secs(3)),
+                    is_break: false,
+                });
+            }
+        } else {
+            self.flying = false;
+            self.gravity_dropping = false;
+            self.win_x = self.win_x.clamp(min_x, max_x);
+            self.snap_to_taskbar(wa);
+            self.save_position();
+        }
+    }
+
     pub fn handle_event(&mut self, ev: AppEvent, wa: MonitorWorkArea) {
         let now = Instant::now();
         let lang = self.lang();
@@ -668,7 +744,9 @@ impl CompanionState {
                     self.win_x = self.win_x.clamp(min_x, max_x.max(min_x));
                     self.win_y = self.win_y.clamp(min_y, max_y.max(min_y));
                 }
-                if dock_turned_on || (self.settings.dock_to_taskbar && (scale_changed || skin_changed)) {
+                if dock_turned_on {
+                    self.launch_throw_or_drop(wa, 0.0, 0.0);
+                } else if self.settings.dock_to_taskbar && (scale_changed || skin_changed) {
                     self.snap_to_taskbar(wa);
                 }
                 self.apply_dnd_transition(prev_dnd);
@@ -1602,7 +1680,7 @@ impl CompanionState {
             actions: vec![
                 BubbleActionBtn {
                     id: "break_done".to_string(),
-                    label: i18n::tr(lang, "Отошёл", "Took a break").to_string(),
+                    label: i18n::tr(lang, "Уже отдохнул", "Took a break").to_string(),
                     primary: true,
                 },
                 BubbleActionBtn {
@@ -2111,59 +2189,115 @@ impl CompanionState {
             self.needs_redraw = true;
         }
 
-        // 9. Throw-bounce physics & gravity docking
+        // 9. Exact v1.8.2 dt-based 2D throw-bounce physics & gravity docking (smooth float coords + impact VFX)
         if self.flying {
-            self.win_x += self.fly_vx.round() as i32;
-            self.win_y += self.fly_vy.round() as i32;
-            self.fly_vy += 1.3; // gravity
-            self.fly_vx *= 0.985;
-            self.fly_vy *= 0.985;
-
-            let min_x = wa.work.x;
-            let max_x = (wa.work.x + wa.work.w - self.win_w).max(min_x);
-            let min_y = wa.work.y;
-            let floor_y = self.taskbar_dock_y(wa);
-            let max_y = if self.settings.dock_to_taskbar {
-                floor_y
+            if !self.settings.dock_to_taskbar {
+                self.flying = false;
+                self.fly_vx = 0.0;
+                self.fly_vy = 0.0;
+                self.fly_impact_until = None;
             } else {
-                (wa.work.y + wa.work.h - self.win_h).max(min_y)
-            };
+                let d = self.dpi_scale.max(1.0);
+                let phys_dt = dt.clamp(0.004, 0.04);
+                let min_x = (wa.work.x - (self.win_w * 33 / 100)) as f32;
+                let max_x = (wa.work.x + wa.work.w - (self.win_w * 67 / 100)).max(wa.work.x - (self.win_w * 33 / 100)) as f32;
+                let min_y = (wa.work.y - (self.win_h * 64 / 100)) as f32;
+                let floor_y = self.taskbar_dock_y(wa) as f32;
 
-            if self.win_x < min_x {
-                self.win_x = min_x;
-                self.fly_vx = self.fly_vx.abs() * 0.72;
-            } else if self.win_x > max_x {
-                self.win_x = max_x;
-                self.fly_vx = -self.fly_vx.abs() * 0.72;
-            }
-            if self.win_y < min_y {
-                self.win_y = min_y;
-                self.fly_vy = self.fly_vy.abs() * 0.72;
-            } else if self.win_y >= max_y {
-                self.win_y = max_y;
-                self.fly_vy = -self.fly_vy.abs() * 0.58;
-                self.fly_vx *= 0.82;
-                if self.fly_vy.abs() < 3.0 && self.fly_vx.abs() < 2.0 {
+                let gravity = 3800.0 * d;
+                let max_vy = 3400.0 * d;
+                self.fly_vy = (self.fly_vy + gravity * phys_dt).min(max_vy);
+                self.fly_vx *= 0.88_f32.powf(phys_dt);
+                self.fly_x += self.fly_vx * phys_dt;
+                self.fly_y += self.fly_vy * phys_dt;
+
+                // Left / right monitor wall bounce
+                if self.fly_x < min_x {
+                    self.fly_x = min_x;
+                    if self.fly_vx.abs() > 220.0 * d {
+                        self.fly_vx = self.fly_vx.abs() * 0.72;
+                        self.fly_bounces += 1;
+                        self.shake_until = Some(now + Duration::from_millis(180));
+                        self.fly_impact_until = Some(now + Duration::from_millis(260));
+                        self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
+                        if self.settings.sound_enabled && !self.settings.dnd && self.fly_bounces <= 3 {
+                            sound::play_sound(SoundKind::Click);
+                        }
+                    } else {
+                        self.fly_vx = 0.0;
+                    }
+                } else if self.fly_x > max_x {
+                    self.fly_x = max_x;
+                    if self.fly_vx.abs() > 220.0 * d {
+                        self.fly_vx = -self.fly_vx.abs() * 0.72;
+                        self.fly_bounces += 1;
+                        self.shake_until = Some(now + Duration::from_millis(180));
+                        self.fly_impact_until = Some(now + Duration::from_millis(260));
+                        self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
+                        if self.settings.sound_enabled && !self.settings.dnd && self.fly_bounces <= 3 {
+                            sound::play_sound(SoundKind::Click);
+                        }
+                    } else {
+                        self.fly_vx = 0.0;
+                    }
+                }
+
+                // Top ceiling bounce
+                if self.fly_y < min_y {
+                    self.fly_y = min_y;
+                    if self.fly_vy < -180.0 * d {
+                        self.fly_vy = self.fly_vy.abs() * 0.62;
+                        self.fly_bounces += 1;
+                        self.shake_until = Some(now + Duration::from_millis(160));
+                        self.fly_impact_until = Some(now + Duration::from_millis(240));
+                        self.spawn_particle("✦", ColorF::rgb(125, 211, 252));
+                    } else {
+                        self.fly_vy = 0.0;
+                    }
+                }
+
+                // Taskbar floor bounce + slide friction
+                let mut on_floor = false;
+                if self.fly_y >= floor_y {
+                    self.fly_y = floor_y;
+                    on_floor = true;
+                    if self.fly_vy.abs() > 240.0 * d {
+                        self.fly_vy = -self.fly_vy.abs() * 0.56;
+                        self.fly_vx *= 0.82;
+                        self.fly_bounces += 1;
+                        self.shake_until = Some(now + Duration::from_millis(150));
+                        self.fly_impact_until = Some(now + Duration::from_millis(220));
+                        self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
+                        if self.settings.sound_enabled
+                            && !self.settings.dnd
+                            && self.fly_bounces == 1
+                            && self.fly_init_speed > 500.0 * d
+                        {
+                            sound::play_sound(SoundKind::Click);
+                        }
+                    } else {
+                        self.fly_vy = 0.0;
+                        self.fly_vx *= 0.04_f32.powf(phys_dt);
+                    }
+                }
+
+                self.win_x = self.fly_x.round() as i32;
+                self.win_y = self.fly_y.round() as i32;
+
+                if on_floor && self.fly_vy.abs() < 1.0 && self.fly_vx.abs() < 18.0 * d {
                     self.flying = false;
                     self.fly_vx = 0.0;
                     self.fly_vy = 0.0;
+                    self.fly_impact_until = None;
+                    self.win_y = floor_y.round() as i32;
                     self.save_position();
                 }
+                pos_changed = true;
+                self.needs_redraw = true;
             }
-            pos_changed = true;
-            self.needs_redraw = true;
         } else if self.gravity_dropping && self.settings.dock_to_taskbar {
-            let target_y = self.taskbar_dock_y(wa);
-            self.drop_vy += 2.2;
-            self.win_y += self.drop_vy.round() as i32;
-            if self.win_y >= target_y {
-                self.win_y = target_y;
-                self.gravity_dropping = false;
-                self.drop_vy = 0.0;
-                self.save_position();
-            }
-            pos_changed = true;
-            self.needs_redraw = true;
+            self.gravity_dropping = false;
+            self.launch_throw_or_drop(wa, 0.0, 0.0);
         }
 
         // Update edge-aware side preference
@@ -2583,6 +2717,7 @@ impl CompanionState {
                     expires_at: Some(now + Duration::from_secs(5)),
                     is_break: false,
                 });
+                self.hud_needs_redraw = true;
             }
             _ => {
                 // meltdown
@@ -2658,6 +2793,7 @@ impl CompanionState {
                         self.hub_tab = htab;
                         self.hub_open = true;
                         self.hub_scroll = 0.0;
+                        self.hud_needs_redraw = true;
                     }
                 }
             }
@@ -2866,7 +3002,13 @@ impl CompanionState {
         };
 
         let is_asleep = self.sleeping || self.settings.dnd;
-        let eff_mood = if self.file_drag_over {
+        let eff_mood = if self.flying {
+            if self.fly_impact_until.map(|u| now < u).unwrap_or(false) {
+                CompanionMood::Dizzy
+            } else {
+                CompanionMood::Surprised
+            }
+        } else if self.file_drag_over {
             CompanionMood::Excited
         } else if self.break_reminded {
             self.mood
@@ -2937,7 +3079,8 @@ impl CompanionState {
             is_in_call: !is_asleep && self.activity.is_in_call,
             eating_cursor: self.eating_cursor_until.map(|u| now < u).unwrap_or(false),
             fly_vel: if self.flying {
-                Some([(self.fly_vx / 28.0).clamp(-1.0, 1.0), (self.fly_vy / 28.0).clamp(-1.0, 1.0)])
+                let norm_s = 1100.0 * self.dpi_scale.max(1.0);
+                Some([(self.fly_vx / norm_s).clamp(-1.0, 1.0), (self.fly_vy / norm_s).clamp(-1.0, 1.0)])
             } else {
                 None
             },
@@ -3430,11 +3573,21 @@ impl CompanionState {
         // Action buttons row (.btn-primary #38bdf8 / .btn-ghost #1e293b)
         if !b.actions.is_empty() {
             let gap = (7.0 * d).round();
-            let count = b.actions.len() as f32;
-            let bw = ((inner_w - gap * (count - 1.0)) / count).floor();
+            let total_avail = (inner_w - gap * ((b.actions.len().saturating_sub(1)) as f32)).max(40.0);
             let bh = (btn_fs * 1.1 + 14.0 * d).round();
+            let nat_ws: Vec<f32> = b
+                .actions
+                .iter()
+                .map(|act| ctx.measure_text(&act.label, &fmt_btn, inner_w, bh).0 + 14.0 * d)
+                .collect();
+            let nat_sum: f32 = nat_ws.iter().sum::<f32>().max(1.0);
+            let mut bx = card_x + pad_x;
             for (i, act) in b.actions.iter().enumerate() {
-                let bx = card_x + pad_x + (i as f32) * (bw + gap);
+                let bw = if b.actions.len() == 1 {
+                    total_avail
+                } else {
+                    (total_avail * (nat_ws[i] / nat_sum)).floor().max(48.0 * d)
+                };
                 let r = UiRect { x: bx, y: cy, w: bw, h: bh };
                 let hov = self.is_hovered(r);
                 if act.primary {
@@ -3480,6 +3633,7 @@ impl CompanionState {
                     rect: r,
                     action: HitAction::BubbleAction(act.id.clone()),
                 });
+                bx += bw + gap;
             }
         }
     }
@@ -4842,5 +4996,38 @@ mod tests {
             .filter(|px| px[3] > 20 && px[0] > px[2]) // B > R => cyan tint
             .count();
         assert!(cyan_pixels > 200, "Expected visible cyan drop-target glow, got {cyan_pixels} px");
+
+        // 4. HUD hides whenever bubble, hub, or mini-player is visible
+        comp.set_file_drag_over(false);
+        comp.settings.dnd = false;
+        comp.settings.sys_monitor_enabled = true;
+        comp.settings.sys_monitor_metrics.cpu = true;
+        comp.sleeping = false;
+        comp.hub_open = false;
+        comp.bubble = None;
+        assert!(comp.should_show_hud(), "HUD must show when idle");
+        comp.hovered_pet = true;
+        comp.activity.has_media_session = true;
+        assert!(!comp.should_show_hud(), "HUD must hide behind hover mini-player");
+        comp.hovered_pet = false;
+        assert!(comp.should_show_hud());
+
+        // 5. Smooth 2D throw-bounce physics reaches wall bounds & settles cleanly on taskbar
+        comp.settings.dock_to_taskbar = true;
+        let wa = comp.last_wa;
+        comp.win_x = 1000;
+        comp.win_y = 300;
+        comp.launch_throw_or_drop(wa, 2400.0, -1400.0);
+        assert!(comp.flying, "Throw must start flying physics");
+        for _ in 0..400 {
+            comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+            comp.tick(wa, (500, 500), 0);
+            if !comp.flying {
+                break;
+            }
+        }
+        assert!(!comp.flying, "Throw physics must settle cleanly on taskbar");
+        assert!(comp.fly_bounces >= 1, "Hard throw must bounce off wall/floor");
+        assert_eq!(comp.win_y, comp.taskbar_dock_y(wa), "Must settle cleanly at taskbar dock Y");
     }
 }

@@ -563,6 +563,14 @@ impl AppRuntime {
         if self.companion.user_hidden || self.companion.hidden_for_fs {
             return;
         }
+        // Invariant: NEVER leave the owned topmost PC Monitor HUD visible on top of any bubble, Hub, or Mini-Player!
+        if self.hud_visible && !self.companion.should_show_hud() {
+            unsafe {
+                let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
+            }
+            self.hud_visible = false;
+            self.companion.hud_needs_redraw = false;
+        }
         self.companion.last_wa = win_monitor::get_monitor_work_area_for_point(
             self.companion.win_x + self.companion.win_w / 2,
             self.companion.win_y + self.companion.win_h / 2,
@@ -642,8 +650,9 @@ impl AppRuntime {
     fn adjust_timer_rate(&mut self) {
         let glow_anim = self.companion.file_drag_over
             || (self.companion.drop_glow > 0.001 && self.companion.drop_glow < 0.999);
-        let desired_ms = if self.companion.dragging
-            || self.companion.flying
+        let desired_ms = if self.companion.flying {
+            10
+        } else if self.companion.dragging
             || self.companion.gravity_dropping
             || glow_anim
         {
@@ -690,8 +699,10 @@ impl AppRuntime {
             if was_visible {
                 let _ = ShowWindow(self.main_hwnd, SW_SHOWNOACTIVATE);
             }
-            if self.hud_visible {
+            if self.hud_visible && self.companion.should_show_hud() {
                 let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                self.hud_visible = false;
             }
         }
         if let Ok(capture) = cap {
@@ -748,6 +759,7 @@ impl AppRuntime {
                 let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                 self.companion.handle_event(AppEvent::ResetBreakTimer, wa);
                 self.present_main();
+                self.update_hud();
             }
             TRAY_CMD_RESET_POS => {
                 let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
@@ -1245,7 +1257,10 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                     app.companion.drag_samples.push_back((now, cur.0, cur.1));
-                    while app.companion.drag_samples.len() > 8 {
+                    while app.companion.drag_samples.len() > 2
+                        && now.duration_since(app.companion.drag_samples.front().unwrap().0)
+                            > Duration::from_millis(95)
+                    {
                         app.companion.drag_samples.pop_front();
                     }
 
@@ -1323,6 +1338,9 @@ unsafe extern "system" fn main_wnd_proc(
                                 && app.companion.settings.mini_player_enabled)))
                 {
                     app.present_main();
+                    if stage_changed {
+                        app.update_hud();
+                    }
                 }
             });
             return LRESULT(0);
@@ -1377,50 +1395,24 @@ unsafe extern "system" fn main_wnd_proc(
                     .hypot((app.companion.win_y - app.companion.drag_start_win.1) as f32);
 
                 if app.companion.settings.dock_to_taskbar {
-                    // 2D throw-bounce / gravity physics ONLY when docked to taskbar (matching v1.8.2!)
+                    // Exact v1.8.2 velocity calculation (physical px/sec over 95ms window)
+                    let now_up = Instant::now();
                     let mut vx = 0.0f32;
                     let mut vy = 0.0f32;
                     if app.companion.drag_samples.len() >= 2 {
                         let first = app.companion.drag_samples.front().unwrap();
                         let last = app.companion.drag_samples.back().unwrap();
-                        let dt = last.0.duration_since(first.0).as_secs_f32().max(0.016);
-                        if dt < 0.25 {
-                            vx = ((last.1 - first.1) as f32 / dt) * 0.016;
-                            vy = ((last.2 - first.2) as f32 / dt) * 0.016;
+                        let dt_sec = last.0.duration_since(first.0).as_secs_f32();
+                        let stale_ms = now_up.duration_since(last.0).as_millis();
+                        if stale_ms <= 80 && dt_sec >= 0.008 {
+                            vx = (last.1 - first.1) as f32 / dt_sec;
+                            vy = (last.2 - first.2) as f32 / dt_sec;
                         }
                     }
-                    let spd = vx.hypot(vy);
-                    if spd > 14.0 {
-                        app.companion.fly_vx = vx.clamp(-55.0, 55.0);
-                        app.companion.fly_vy = vy.clamp(-55.0, 55.0);
-                        app.companion.flying = true;
-                        let lang = app.companion.lang();
-                        app.companion.set_mood(skin_engine::CompanionMood::Surprised, 2800);
-                        app.companion.show_bubble(companion::BubbleState {
-                            badge: i18n::tr(lang, "Полёт!", "Wheee!").to_string(),
-                            title: String::new(),
-                            text: i18n::pick_lang(lang, i18n::THROW_RU, i18n::THROW_EN).to_string(),
-                            color_swatch: None,
-                            accent_border: None,
-                            actions: Vec::new(),
-                            copyable_text: None,
-                            click_notif: None,
-                            click_open_settings_tab: None,
-                            click_open_hub_tab: None,
-                            expires_at: Some(Instant::now() + Duration::from_secs(3)),
-                            is_break: false,
-                        });
-                    } else {
-                        let target_y = app.companion.taskbar_dock_y(wa);
-                        if app.companion.win_y < target_y - 4 {
-                            app.companion.gravity_dropping = true;
-                            app.companion.drop_vy = 1.5;
-                        } else {
-                            app.companion.snap_to_taskbar(wa);
-                            app.companion.save_position();
-                        }
-                    }
+                    app.companion.drag_samples.clear();
+                    app.companion.launch_throw_or_drop(wa, vx, vy);
                 } else {
+                    app.companion.drag_samples.clear();
                     app.companion.save_position();
                 }
 
@@ -1451,6 +1443,7 @@ unsafe extern "system" fn main_wnd_proc(
                     });
                 }
 
+                app.adjust_timer_rate();
                 app.present_main();
                 app.update_hud();
             });
