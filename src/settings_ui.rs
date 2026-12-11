@@ -913,13 +913,90 @@ impl SettingsWindow {
             return;
         };
         let t = self.start_time.elapsed().as_secs_f32();
+        let now_ms = (t * 1000.0) as u64;
         let mut st = RenderState::default();
         st.mood = self.studio_mood;
         st.vfx_time = t;
-        st.bob_y = (t * 2.5).sin() * 2.0;
+
+        // 3-stage natural blink cycle (~3.4s period, matching settings.ts)
+        let blink_mod = now_ms % 3400;
+        st.blink_stage = if self.studio_mood == CompanionMood::Sleepy {
+            0
+        } else if blink_mod < 55 || (blink_mod >= 155 && blink_mod < 210) {
+            1
+        } else if blink_mod >= 55 && blink_mod < 155 {
+            2
+        } else {
+            0
+        };
+
+        let mut gx = (t * 1.15).sin() * 0.7;
+        let mut gy = (t * 0.85).cos() * 0.35;
+        let mut bob_y = ((t * if self.studio_mood == CompanionMood::Sleepy { 1.8 } else { 2.8 }).sin() * 2.0).round();
+        let mut shake_x = 0.0f32;
+        let mut body_frame: &'static str = if (now_ms / 520) % 2 == 0 { "base" } else { "idle2" };
+        let mut pupil_size: &'static str = "M";
+        let mut blush_alpha = 0.0f32;
+        let mut idle_scene = crate::skin_engine::IdleSceneKind::None;
+        let mut butterfly_pos: Option<[i32; 2]> = None;
+        let mut show_pillow = false;
+
+        match self.studio_mood {
+            CompanionMood::Happy => {
+                bob_y = -((t * 4.8).sin().abs() * 3.0).round();
+                body_frame = if (now_ms / 340) % 2 == 0 { "happy" } else { "base" };
+                pupil_size = "L";
+                blush_alpha = 0.45;
+                idle_scene = crate::skin_engine::IdleSceneKind::WaveHello;
+            }
+            CompanionMood::Excited => {
+                bob_y = -((t * 6.0).sin().abs() * 5.0).round();
+                body_frame = if (now_ms / 260) % 2 == 0 { "bounce" } else { "happy" };
+                pupil_size = "L";
+                idle_scene = crate::skin_engine::IdleSceneKind::Juggling;
+                gx = (t * 4.5).sin() * 0.65;
+                gy = -0.7;
+            }
+            CompanionMood::Surprised => {
+                pupil_size = "L";
+                idle_scene = crate::skin_engine::IdleSceneKind::ButterflyChase;
+                let sp = (t * 0.18).fract();
+                let bx = (28.0 + 124.0 * sp + (sp * std::f32::consts::PI * 3.0).sin() * 12.0).round() as i32;
+                let by = (24.0 + (sp * std::f32::consts::PI * 2.5).sin() * 12.0).round() as i32;
+                butterfly_pos = Some([bx, by]);
+                gx = ((bx - 90) as f32 / 48.0).clamp(-1.0, 1.0);
+                gy = ((by - 78) as f32 / 48.0).clamp(-1.0, 1.0);
+                body_frame = if (now_ms / 320) % 2 == 0 { "base" } else { "idle2" };
+            }
+            CompanionMood::Angry => {
+                shake_x = ((t * 32.0).sin() * 2.0).round();
+                bob_y = -((t * 5.5).sin().abs() * 3.0).round();
+                body_frame = if (now_ms / 200) % 2 == 0 { "angry" } else { "bounce" };
+                pupil_size = "S";
+            }
+            CompanionMood::Sleepy => {
+                bob_y = ((t * 1.8).sin() * 1.0).round();
+                body_frame = "sleep";
+                show_pillow = true;
+            }
+            _ => {}
+        }
+
+        st.gaze_x = gx;
+        st.gaze_y = gy;
+        st.bob_y = bob_y;
+        st.shake_x = shake_x;
+        st.body_frame = body_frame;
+        st.pupil_size = pupil_size;
+        st.blush_alpha = blush_alpha;
+        st.idle_scene = idle_scene;
+        st.scene_progress = (t * 0.2).fract();
+        st.butterfly_pos = butterfly_pos;
+        st.show_pillow = show_pillow;
+
         render_skin(&mut self.studio_stage, comp, &st);
-        let rgba = self.studio_stage.to_rgba_scaled(180, 158);
-        let img = ColorImage::from_rgba_unmultiplied([180, 158], &rgba);
+        let rgba = self.studio_stage.to_rgba_scaled(200, 184);
+        let img = ColorImage::from_rgba_unmultiplied([200, 184], &rgba);
         match self.studio_tex {
             Some(ref mut h) => h.set(img, TextureOptions::NEAREST),
             None => {
@@ -1109,7 +1186,7 @@ impl SettingsWindow {
                         }
                     });
 
-                // Sidebar footer (border-top 1px, DND pill switch, Theme, Language)
+                // Sidebar footer (border-top 1px, top-to-bottom: Language -> Theme -> DND, matching settings.html 1-to-1)
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     egui::Frame::NONE
                         .inner_margin(Margin {
@@ -1119,35 +1196,7 @@ impl SettingsWindow {
                             bottom: 14,
                         })
                         .show(ui, |ui| {
-                            // Language row
-                            let lang_lbl = i18n::tr(lang, "Язык: Русский", "Language: English");
-                            if sidebar_footer_btn(ui, pal, NavIcon::Lang, lang_lbl) {
-                                self.settings.language = if self.settings.language == "en" {
-                                    "ru".to_string()
-                                } else {
-                                    "en".to_string()
-                                };
-                                self.commit_settings();
-                            }
-                            ui.add_space(4.0);
-
-                            // Theme row
-                            let theme_lbl = match self.settings.theme.as_str() {
-                                "dark" => i18n::tr(lang, "Тема: тёмная", "Theme: Dark"),
-                                "light" => i18n::tr(lang, "Тема: светлая", "Theme: Light"),
-                                _ => i18n::tr(lang, "Тема: как в системе", "Theme: System"),
-                            };
-                            if sidebar_footer_btn(ui, pal, NavIcon::Theme, theme_lbl) {
-                                self.settings.theme = match self.settings.theme.as_str() {
-                                    "system" => "dark".to_string(),
-                                    "dark" => "light".to_string(),
-                                    _ => "system".to_string(),
-                                };
-                                self.commit_settings();
-                            }
-                            ui.add_space(6.0);
-
-                            // DND compact switch row
+                            // Bottom item: DND compact switch row
                             let mut dnd = self.settings.dnd;
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
@@ -1164,6 +1213,34 @@ impl SettingsWindow {
                                     }
                                 });
                             });
+                            ui.add_space(6.0);
+
+                            // Middle item: Theme row
+                            let theme_lbl = match self.settings.theme.as_str() {
+                                "dark" => i18n::tr(lang, "Тема: тёмная", "Theme: Dark"),
+                                "light" => i18n::tr(lang, "Тема: светлая", "Theme: Light"),
+                                _ => i18n::tr(lang, "Тема: как в системе", "Theme: System"),
+                            };
+                            if sidebar_footer_btn(ui, pal, NavIcon::Theme, theme_lbl) {
+                                self.settings.theme = match self.settings.theme.as_str() {
+                                    "system" => "dark".to_string(),
+                                    "dark" => "light".to_string(),
+                                    _ => "system".to_string(),
+                                };
+                                self.commit_settings();
+                            }
+                            ui.add_space(4.0);
+
+                            // Top item: Language row
+                            let lang_lbl = i18n::tr(lang, "Язык: Русский", "Language: English");
+                            if sidebar_footer_btn(ui, pal, NavIcon::Lang, lang_lbl) {
+                                self.settings.language = if self.settings.language == "en" {
+                                    "ru".to_string()
+                                } else {
+                                    "en".to_string()
+                                };
+                                self.commit_settings();
+                            }
                             ui.add_space(10.0);
 
                             let (sep_r, _) =
@@ -1527,20 +1604,20 @@ impl SettingsWindow {
                 let editor_w = (total_w - preview_w - 16.0).max(200.0);
 
                 ui.horizontal_top(|ui| {
-                    // Left: JSON editor + validation + save button
+                    // Left: JSON editor + validation (exact .studio-editor)
                     ui.allocate_ui_with_layout(
                         Vec2::new(editor_w, 0.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             let resp = ui.add(
                                 egui::TextEdit::multiline(&mut self.studio_json)
-                                    .desired_rows(10)
+                                    .desired_rows(13)
                                     .desired_width(editor_w)
                                     .font(egui::TextStyle::Monospace)
                                     .hint_text(i18n::tr(
                                         lang,
-                                        "Вставь сюда JSON скина (companion-skin/1)...",
-                                        "Paste skin JSON here (companion-skin/1)...",
+                                        "Вставь сюда JSON скина (поддерживаются companion-skin/1 и chip-skin/1)...",
+                                        "Paste skin JSON here (supports companion-skin/1 and chip-skin/1)...",
                                     )),
                             );
                             if resp.changed() {
@@ -1563,7 +1640,6 @@ impl SettingsWindow {
                                             );
                                         }
                                     });
-                                ui.add_space(8.0);
                             } else if !self.studio_json.trim().is_empty() {
                                 egui::Frame::NONE
                                     .fill(pal.success_soft)
@@ -1581,98 +1657,114 @@ impl SettingsWindow {
                                             .size(12.0),
                                         );
                                     });
-                                ui.add_space(8.0);
-                            }
-
-                            let can_save = !self.studio_json.trim().is_empty()
-                                && self.studio_errors.is_empty();
-                            if tg_capsule_btn(
-                                ui,
-                                pal,
-                                i18n::tr(lang, "Сохранить и применить", "Save & Apply"),
-                                BtnKind::Primary,
-                                can_save,
-                            )
-                            .clicked()
-                            {
-                                do_save_skin = true;
                             }
                         },
                     );
 
                     ui.add_space(16.0);
 
-                    // Right: Sunken Preview Box + circular mood pills
+                    // Right: Sunken Preview Box 1-to-1 with .studio-preview (200x184 canvas + 6 circular 30x30 mood buttons + full-width Save button)
                     egui::Frame::NONE
                         .fill(pal.surface_sunken)
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
-                            ui.set_width(preview_w - 24.0);
-                            ui.vertical_centered(|ui| {
-                                egui::Frame::NONE
-                                    .fill(pal.bg)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        if let Some(ref tex) = self.studio_tex {
-                                            ui.image((tex.id(), Vec2::new(176.0, 154.0)));
-                                        }
-                                    });
+                            let inner_w = preview_w - 24.0;
+                            ui.set_width(inner_w);
+                            ui.vertical(|ui| {
+                                // 200x184 preview canvas matching #preview-canvas
+                                let (canvas_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, 184.0),
+                                    Sense::hover(),
+                                );
+                                let cp = ui.painter();
+                                cp.rect_filled(canvas_r, CornerRadius::same(10), pal.bg);
+                                if let Some(ref tex) = self.studio_tex {
+                                    cp.image(
+                                        tex.id(),
+                                        canvas_r,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+
                                 ui.add_space(10.0);
+
+                                // Exact 6 circular 30x30 mood buttons in 1 row (gap: 4px, matching .preview-moods)
                                 let moods = [
-                                    (i18n::tr(lang, "Обыч", "Norm"), CompanionMood::Neutral),
-                                    (i18n::tr(lang, "Рад", "Joy"), CompanionMood::Happy),
-                                    (i18n::tr(lang, "Вау", "Wow"), CompanionMood::Excited),
-                                    (i18n::tr(lang, "Злой", "Mad"), CompanionMood::Angry),
-                                    (i18n::tr(lang, "Сон", "Zzz"), CompanionMood::Sleepy),
-                                    ("♥", CompanionMood::Heart),
+                                    (CompanionMood::Neutral, "Neutral"),
+                                    (CompanionMood::Happy, "Happy"),
+                                    (CompanionMood::Excited, "Excited"),
+                                    (CompanionMood::Surprised, "Surprised"),
+                                    (CompanionMood::Angry, "Angry"),
+                                    (CompanionMood::Sleepy, "Sleepy"),
                                 ];
-                                egui::Grid::new("studio_mood_grid")
-                                    .num_columns(3)
-                                    .spacing([6.0, 6.0])
-                                    .show(ui, |ui| {
-                                        for (i, &(lbl, m)) in moods.iter().enumerate() {
-                                            let sel = self.studio_mood == m;
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                Vec2::new(56.0, 26.0),
-                                                Sense::click(),
-                                            );
-                                            let p = ui.painter();
-                                            p.rect_filled(
-                                                r,
-                                                CornerRadius::same(13),
-                                                if sel {
-                                                    pal.accent_soft
-                                                } else if resp.hovered() {
-                                                    pal.field_bg_hover
-                                                } else {
-                                                    pal.field_bg
-                                                },
-                                            );
-                                            if sel {
-                                                p.rect_stroke(
-                                                    r,
-                                                    CornerRadius::same(13),
-                                                    Stroke::new(1.5, pal.accent),
-                                                    StrokeKind::Inside,
-                                                );
-                                            }
-                                            p.text(
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(m, tip) in &moods {
+                                        let sel = self.studio_mood == m;
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(30.0, 30.0),
+                                            Sense::click(),
+                                        );
+                                        let resp = resp.on_hover_text(tip);
+                                        let p = ui.painter();
+                                        let bg = if sel {
+                                            pal.accent_soft
+                                        } else if resp.hovered() {
+                                            pal.field_bg_hover
+                                        } else {
+                                            pal.field_bg
+                                        };
+                                        p.circle_filled(r.center(), 15.0, bg);
+                                        if sel {
+                                            p.circle_stroke(
                                                 r.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                lbl,
-                                                egui::FontId::proportional(11.5),
-                                                if sel { pal.accent } else { pal.ink_secondary },
+                                                14.25,
+                                                Stroke::new(1.5, pal.accent),
                                             );
-                                            if resp.clicked() {
-                                                self.studio_mood = m;
-                                            }
-                                            if (i + 1) % 3 == 0 {
-                                                ui.end_row();
-                                            }
                                         }
-                                    });
+                                        draw_mood_emoji(p, r.center(), m);
+                                        if resp.clicked() {
+                                            self.studio_mood = m;
+                                            self.dirty = true;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                // Full-width Save & Apply button inside .studio-preview (matching settings.html!)
+                                let can_save = !self.studio_json.trim().is_empty()
+                                    && self.studio_errors.is_empty();
+                                let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, 34.0),
+                                    if can_save { Sense::click() } else { Sense::hover() },
+                                );
+                                let fill = if !can_save {
+                                    pal.primary.gamma_multiply(0.45)
+                                } else if btn_resp.hovered() {
+                                    pal.primary_hover
+                                } else {
+                                    pal.primary
+                                };
+                                let fg = if can_save {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::WHITE.gamma_multiply(0.55)
+                                };
+                                let bp = ui.painter();
+                                bp.rect_filled(btn_r, CornerRadius::same(17), fill);
+                                bp.text(
+                                    btn_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    i18n::tr(lang, "Сохранить и применить", "Save & Apply"),
+                                    egui::FontId::proportional(13.5),
+                                    fg,
+                                );
+                                if can_save && btn_resp.clicked() {
+                                    do_save_skin = true;
+                                }
                             });
                         });
                 });
@@ -2108,7 +2200,7 @@ impl SettingsWindow {
                         } else if self.settings.screenshot_hotkey.is_empty() {
                             i18n::tr(lang, "Не задано", "Not set").to_string()
                         } else {
-                            self.settings.screenshot_hotkey.clone()
+                            format_hotkey_display(&self.settings.screenshot_hotkey)
                         };
                         if tg_capsule_btn(
                             ui,
@@ -2158,7 +2250,7 @@ impl SettingsWindow {
                         } else if self.settings.screenshot_full_hotkey.is_empty() {
                             i18n::tr(lang, "Не задано", "Not set").to_string()
                         } else {
-                            self.settings.screenshot_full_hotkey.clone()
+                            format_hotkey_display(&self.settings.screenshot_full_hotkey)
                         };
                         if tg_capsule_btn(
                             ui,
@@ -2181,6 +2273,19 @@ impl SettingsWindow {
                             lang,
                             "Нажми на кнопку и затем нужное сочетание. Esc отменяет запись, Backspace отключает клавишу.",
                             "Click the button, then press the combination. Esc cancels, Backspace disables the hotkey.",
+                        ))
+                        .size(12.0)
+                        .color(pal.ink_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::tr(
+                            lang,
+                            "Чтобы назначить PrtSc, выключи его в Windows (Параметры → Специальные возможности → Клавиатура).",
+                            "To bind PrintScreen, disable it in Windows (Settings → Accessibility → Keyboard).",
                         ))
                         .size(12.0)
                         .color(pal.ink_muted),
@@ -2469,18 +2574,26 @@ impl SettingsWindow {
                                     Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
                                     StrokeKind::Inside,
                                 );
-                                // Pixel tail
+                                // Crisp 45° diamond pixel tail matching .monitor-preview-hud::after
                                 let cx = card_r.center().x;
                                 let by = card_r.bottom();
-                                p.rect_filled(
-                                    Rect::from_min_size(Pos2::new(cx - 4.0, by - 2.0), Vec2::new(8.0, 4.0)),
-                                    0.0,
+                                let tail_pts = vec![
+                                    Pos2::new(cx - 7.0, by - 1.0),
+                                    Pos2::new(cx + 7.0, by - 1.0),
+                                    Pos2::new(cx, by + 6.0),
+                                ];
+                                p.add(egui::Shape::convex_polygon(
+                                    tail_pts,
                                     Color32::from_rgb(16, 22, 36),
+                                    Stroke::NONE,
+                                ));
+                                p.line_segment(
+                                    [Pos2::new(cx - 6.0, by), Pos2::new(cx, by + 6.0)],
+                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
                                 );
-                                p.rect_filled(
-                                    Rect::from_min_size(Pos2::new(cx - 2.0, by + 2.0), Vec2::new(4.0, 2.0)),
-                                    0.0,
-                                    Color32::from_rgb(56, 189, 248),
+                                p.line_segment(
+                                    [Pos2::new(cx, by + 6.0), Pos2::new(cx + 6.0, by)],
+                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
                                 );
 
                                 if rows.is_empty() {
@@ -2501,13 +2614,25 @@ impl SettingsWindow {
                                             egui::FontId::monospace(11.0),
                                             Color32::from_rgb(125, 211, 252),
                                         );
+                                        let (seg_col, val_col) = match row.level {
+                                            LevelClass::Crit => (
+                                                Color32::from_rgb(248, 113, 113),
+                                                Color32::from_rgb(254, 202, 202),
+                                            ),
+                                            LevelClass::Warn => (
+                                                Color32::from_rgb(251, 191, 36),
+                                                Color32::from_rgb(253, 230, 138),
+                                            ),
+                                            LevelClass::Good => (
+                                                Color32::from_rgb(74, 222, 128),
+                                                Color32::from_rgb(187, 247, 208),
+                                            ),
+                                            LevelClass::Ok => (
+                                                Color32::from_rgb(56, 189, 248),
+                                                Color32::from_rgb(226, 232, 240),
+                                            ),
+                                        };
                                         if row.is_bar {
-                                            let seg_col = match row.level {
-                                                LevelClass::Crit => Color32::from_rgb(248, 113, 113),
-                                                LevelClass::Warn => Color32::from_rgb(251, 191, 36),
-                                                LevelClass::Good => Color32::from_rgb(74, 222, 128),
-                                                LevelClass::Ok => Color32::from_rgb(56, 189, 248),
-                                            };
                                             let filled = row
                                                 .pct
                                                 .map(|v| ((v.clamp(0.0, 100.0) / 100.0) * 8.0).round() as usize)
@@ -2533,7 +2658,7 @@ impl SettingsWindow {
                                             egui::Align2::RIGHT_CENTER,
                                             &row.value,
                                             egui::FontId::monospace(11.0),
-                                            Color32::from_rgb(226, 232, 240),
+                                            val_col,
                                         );
                                     }
                                 }
@@ -2550,43 +2675,105 @@ impl SettingsWindow {
             "",
             |_| {},
             |ui| {
-                let m = &mut self.settings.sys_monitor_metrics;
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Процессор (CPU)", "Processor (CPU)"),
-                    i18n::tr(lang, "Общая загрузка процессора в процентах", "Total CPU utilization percentage"),
-                    &mut m.cpu, false,
+                // Exact 2-column metric grid matching .monitor-metrics-grid in settings.css (flush, no grid extra gap)
+                let col_w = ((ui.available_width() - 16.0) * 0.5).max(160.0);
+                let mut m = self.settings.sys_monitor_metrics.clone();
+                let mut row_pair = |ui: &mut egui::Ui,
+                                    a: (&str, &str, &mut bool),
+                                    b: Option<(&str, &str, &mut bool)>,
+                                    sep: bool| {
+                    if sep {
+                        let (sr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                        ui.painter().rect_filled(sr, 0.0, pal.border);
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_width(col_w);
+                            changed |= tg_switch_row(ui, pal, a.0, a.1, a.2, false);
+                        });
+                        ui.add_space(16.0);
+                        if let Some(b) = b {
+                            ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                                ui.set_width(col_w);
+                                changed |= tg_switch_row(ui, pal, b.0, b.1, b.2, false);
+                            });
+                        }
+                    });
+                };
+
+                row_pair(
+                    ui,
+                    (
+                        i18n::tr(lang, "Процессор (CPU)", "Processor (CPU)"),
+                        i18n::tr(lang, "Общая загрузка процессора в процентах", "Total CPU utilization percentage"),
+                        &mut m.cpu,
+                    ),
+                    Some((
+                        i18n::tr(lang, "Память (RAM)", "Memory (RAM)"),
+                        i18n::tr(lang, "Занято / всего ГБ и процент загрузки", "Used / total GB and load percentage"),
+                        &mut m.ram,
+                    )),
+                    false,
                 );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Память (RAM)", "Memory (RAM)"),
-                    i18n::tr(lang, "Занято / всего ГБ и процент загрузки", "Used / total GB and load percentage"),
-                    &mut m.ram, true,
+                row_pair(
+                    ui,
+                    (
+                        i18n::tr(lang, "Видеокарта (GPU)", "Graphics (GPU)"),
+                        i18n::tr(lang, "Загрузка графического процессора (NVIDIA / AMD / Intel)", "GPU engine load (NVIDIA / AMD / Intel)"),
+                        &mut m.gpu,
+                    ),
+                    Some((
+                        i18n::tr(lang, "Видеопамять (VRAM)", "Video Memory (VRAM)"),
+                        i18n::tr(lang, "Занятая выделенная видеопамять из доступной", "Dedicated video memory used out of total"),
+                        &mut m.vram,
+                    )),
+                    true,
                 );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Видеокарта (GPU)", "Graphics (GPU)"),
-                    i18n::tr(lang, "Загрузка графического процессора (NVIDIA / AMD / Intel)", "GPU engine load (NVIDIA / AMD / Intel)"),
-                    &mut m.gpu, true,
+                row_pair(
+                    ui,
+                    (
+                        i18n::tr(lang, "Диск (чтение / запись)", "Disk I/O (Read / Write)"),
+                        i18n::tr(lang, "Текущая скорость чтения и записи дисков (МБ/с)", "Current disk read and write throughput (MB/s)"),
+                        &mut m.disk_io,
+                    ),
+                    Some((
+                        i18n::tr(lang, "Место на диске", "Disk Space"),
+                        i18n::tr(lang, "Занятость и свободное место выбранного диска", "Usage percentage and free space on selected drive"),
+                        &mut m.disk_space,
+                    )),
+                    true,
                 );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Видеопамять (VRAM)", "Video Memory (VRAM)"),
-                    i18n::tr(lang, "Занятая выделенная видеопамять из доступной", "Dedicated video memory used out of total"),
-                    &mut m.vram, true,
+                row_pair(
+                    ui,
+                    (
+                        i18n::tr(lang, "Сеть (↓ / ↑)", "Network (↓ / ↑)"),
+                        i18n::tr(lang, "Текущая скорость входящего и исходящего трафика", "Current download and upload speed"),
+                        &mut m.net,
+                    ),
+                    Some((
+                        i18n::tr(lang, "Батарея", "Battery"),
+                        i18n::tr(lang, "Уровень заряда и питание (автоскрытие на ПК без АКБ)", "Charge level & AC status (auto-hidden on desktops)"),
+                        &mut m.battery,
+                    )),
+                    true,
                 );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Диск (чтение / запись)", "Disk I/O (Read / Write)"),
-                    i18n::tr(lang, "Текущая скорость чтения и записи дисков (МБ/с)", "Current disk read and write throughput (MB/s)"),
-                    &mut m.disk_io, true,
+                row_pair(
+                    ui,
+                    (
+                        i18n::tr(lang, "Время работы (Uptime)", "System Uptime"),
+                        i18n::tr(lang, "Сколько прошло с запуска Windows", "Time elapsed since Windows booted"),
+                        &mut m.uptime,
+                    ),
+                    None,
+                    true,
                 );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Место на диске", "Disk Space"),
-                    i18n::tr(lang, "Занятость и свободное место выбранного диска", "Usage percentage and free space on selected drive"),
-                    &mut m.disk_space, true,
-                );
+                self.settings.sys_monitor_metrics = m;
+
+                ui.add_space(6.0);
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(i18n::tr(lang, "Диск для проверки свободного места", "Drive for disk space"))
@@ -2608,26 +2795,6 @@ impl SettingsWindow {
                             });
                     });
                 });
-                ui.add_space(6.0);
-                let m = &mut self.settings.sys_monitor_metrics;
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Сеть (↓ / ↑)", "Network (↓ / ↑)"),
-                    i18n::tr(lang, "Текущая скорость входящего и исходящего трафика", "Current download and upload speed"),
-                    &mut m.net, true,
-                );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Батарея", "Battery"),
-                    i18n::tr(lang, "Уровень заряда и питание (автоскрытие на ПК без АКБ)", "Charge level & AC status (auto-hidden on desktops)"),
-                    &mut m.battery, true,
-                );
-                changed |= tg_switch_row(
-                    ui, pal,
-                    i18n::tr(lang, "Время работы (Uptime)", "System Uptime"),
-                    i18n::tr(lang, "Сколько прошло с запуска Windows", "Time elapsed since Windows booted"),
-                    &mut m.uptime, true,
-                );
             },
         );
 
@@ -2655,12 +2822,26 @@ impl SettingsWindow {
         let mut equip_action: Option<Option<String>> = None;
         let card_w = ((ui.available_width() - 40.0 - 12.0) * 0.5).max(180.0);
 
+        let has_equipped = self.achievements.equipped_accessory.is_some();
+        let mut unequip_all = false;
         tg_card(
             ui,
             pal,
-            i18n::tr(lang, "Достижения", "Achievements"),
+            i18n::tr(lang, "Ачивки и аксессуары", "Achievements & Accessories"),
             "",
-            |_| {},
+            |ui| {
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Без аксессуара", "No accessory"),
+                    BtnKind::Secondary,
+                    has_equipped,
+                )
+                .clicked()
+                {
+                    unequip_all = true;
+                }
+            },
             |ui| {
                 egui::Grid::new("tg_ach_grid")
                     .num_columns(2)
@@ -2834,6 +3015,9 @@ impl SettingsWindow {
             },
         );
 
+        if unequip_all {
+            equip_action = Some(None);
+        }
         if let Some(next_acc) = equip_action {
             self.achievements.equipped_accessory = next_acc;
             let _ = storage::save_achievements(&self.achievements);
@@ -3084,6 +3268,67 @@ impl SettingsWindow {
     }
 }
 
+fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
+    let face_col = match mood {
+        CompanionMood::Angry => Color32::from_rgb(248, 113, 113),
+        _ => Color32::from_rgb(250, 204, 21),
+    };
+    let ink = Color32::from_rgb(30, 24, 16);
+    p.circle_filled(c, 8.5, face_col);
+
+    match mood {
+        CompanionMood::Neutral => {
+            p.circle_filled(Pos2::new(c.x - 3.0, c.y - 1.8), 1.3, ink);
+            p.circle_filled(Pos2::new(c.x + 3.0, c.y - 1.8), 1.3, ink);
+            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.0), Pos2::new(c.x + 3.2, c.y + 3.0)], Stroke::new(1.5, ink));
+        }
+        CompanionMood::Happy => {
+            p.circle_filled(Pos2::new(c.x - 3.0, c.y - 2.0), 1.3, ink);
+            p.circle_filled(Pos2::new(c.x + 3.0, c.y - 2.0), 1.3, ink);
+            p.circle_filled(Pos2::new(c.x - 5.2, c.y + 0.5), 1.6, Color32::from_rgba_unmultiplied(244, 114, 182, 160));
+            p.circle_filled(Pos2::new(c.x + 5.2, c.y + 0.5), 1.6, Color32::from_rgba_unmultiplied(244, 114, 182, 160));
+            p.line_segment([Pos2::new(c.x - 3.5, c.y + 1.8), Pos2::new(c.x, c.y + 3.8)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x, c.y + 3.8), Pos2::new(c.x + 3.5, c.y + 1.8)], Stroke::new(1.5, ink));
+        }
+        CompanionMood::Excited => {
+            // Star eyes
+            let star = Color32::from_rgb(234, 88, 12);
+            for dx in [-3.2f32, 3.2] {
+                let ec = Pos2::new(c.x + dx, c.y - 2.0);
+                p.line_segment([Pos2::new(ec.x - 2.2, ec.y), Pos2::new(ec.x + 2.2, ec.y)], Stroke::new(1.4, star));
+                p.line_segment([Pos2::new(ec.x, ec.y - 2.2), Pos2::new(ec.x, ec.y + 2.2)], Stroke::new(1.4, star));
+            }
+            p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y + 3.2), Vec2::new(6.4, 3.4)), CornerRadius::same(2), ink);
+        }
+        CompanionMood::Surprised => {
+            p.circle_filled(Pos2::new(c.x - 3.0, c.y - 2.2), 1.4, ink);
+            p.circle_filled(Pos2::new(c.x + 3.0, c.y - 2.2), 1.4, ink);
+            p.circle_filled(Pos2::new(c.x, c.y + 3.0), 2.3, ink);
+        }
+        CompanionMood::Angry => {
+            p.line_segment([Pos2::new(c.x - 4.6, c.y - 4.0), Pos2::new(c.x - 1.2, c.y - 2.4)], Stroke::new(1.4, ink));
+            p.line_segment([Pos2::new(c.x + 4.6, c.y - 4.0), Pos2::new(c.x + 1.2, c.y - 2.4)], Stroke::new(1.4, ink));
+            p.circle_filled(Pos2::new(c.x - 2.8, c.y - 1.2), 1.2, ink);
+            p.circle_filled(Pos2::new(c.x + 2.8, c.y - 1.2), 1.2, ink);
+            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.5), Pos2::new(c.x, c.y + 2.0)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.2, c.y + 3.5)], Stroke::new(1.5, ink));
+        }
+        CompanionMood::Sleepy => {
+            p.line_segment([Pos2::new(c.x - 4.5, c.y - 1.0), Pos2::new(c.x - 1.3, c.y - 1.0)], Stroke::new(1.4, ink));
+            p.line_segment([Pos2::new(c.x + 1.3, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 1.0)], Stroke::new(1.4, ink));
+            p.circle_filled(Pos2::new(c.x, c.y + 2.8), 1.6, ink);
+            p.text(
+                Pos2::new(c.x + 6.5, c.y - 6.0),
+                egui::Align2::CENTER_CENTER,
+                "z",
+                egui::FontId::proportional(8.5),
+                Color32::from_rgb(96, 165, 250),
+            );
+        }
+        _ => {}
+    }
+}
+
 fn sidebar_footer_btn(ui: &mut egui::Ui, pal: Palette, icon: NavIcon, label: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(212.0, 32.0), Sense::click());
     let p = ui.painter();
@@ -3141,6 +3386,26 @@ fn vk_to_egui_key(vk: u32) -> Option<Key> {
         0x5A => Some(Key::Z),
         _ => None,
     }
+}
+
+fn format_hotkey_display(raw: &str) -> String {
+    raw.split('+')
+        .map(|part| {
+            let p = part.trim();
+            if p.eq_ignore_ascii_case("Control") || p.eq_ignore_ascii_case("CommandOrControl") {
+                "Ctrl"
+            } else if p.eq_ignore_ascii_case("PrintScreen") {
+                "PrtSc"
+            } else if let Some(rest) = p.strip_prefix("Key") {
+                rest
+            } else if let Some(rest) = p.strip_prefix("Digit") {
+                rest
+            } else {
+                p
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 fn vk_to_hotkey_name(vk: u32) -> Option<String> {
@@ -3225,13 +3490,15 @@ unsafe extern "system" fn settings_wnd_proc(
                 if let Some(win) = c.borrow_mut().as_mut() {
                     let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                     win.cursor_pos = pos;
+                    win.pending_events.push(Event::PointerMoved(pos));
                     win.pending_events.push(Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
                         pressed: true,
                         modifiers: current_modifiers(),
                     });
-                    win.dirty = true;
+                    // Process press immediately in its own egui frame so fast clicks never merge down+up!
+                    win.render_frame();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             });
@@ -3244,13 +3511,16 @@ unsafe extern "system" fn settings_wnd_proc(
                 if let Some(win) = c.borrow_mut().as_mut() {
                     let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                     win.cursor_pos = pos;
+                    win.pending_events.push(Event::PointerMoved(pos));
                     win.pending_events.push(Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
                         pressed: false,
                         modifiers: current_modifiers(),
                     });
-                    win.dirty = true;
+                    // Process release + follow-up paint so newly clicked state renders immediately
+                    win.render_frame();
+                    win.render_frame();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             });

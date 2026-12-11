@@ -315,6 +315,12 @@ fn main() {
         if let Some(tab_opt) = parse_cli_settings_arg() {
             bus.send(AppEvent::OpenSettings(tab_opt));
         }
+        if std::env::args().any(|a| a == "--screenshot") {
+            bus.send(AppEvent::TakeScreenshot { full: false });
+        }
+        if std::env::args().any(|a| a == "--screenshot-full") {
+            bus.send(AppEvent::TakeScreenshot { full: true });
+        }
 
         // Main Win32 message loop
         let mut msg = MSG::default();
@@ -546,13 +552,13 @@ impl AppRuntime {
                 let _ = AppendMenuW(hmenu, flags, id as usize, windows::core::PCWSTR(wide.as_ptr()));
             };
 
-            let show_lbl = if self.companion.user_hidden {
-                i18n::tr(lang, "Показать компаньона", "Show companion")
-            } else {
-                i18n::tr(lang, "Скрыть компаньона", "Hide companion")
-            };
-            add_item(TRAY_CMD_SHOW, show_lbl, None);
+            // Exact v1.8.2 tray menu order & labels (main:src-tauri/src/lib.rs)
             add_item(TRAY_CMD_SETTINGS, i18n::tr(lang, "Настройки...", "Settings..."), None);
+            add_item(
+                TRAY_CMD_SCREENSHOT,
+                i18n::tr(lang, "Сделать скриншот", "Take screenshot"),
+                None,
+            );
             add_item(
                 TRAY_CMD_SYS_MONITOR,
                 i18n::tr(lang, "Мониторинг ПК", "PC Monitor"),
@@ -560,30 +566,20 @@ impl AppRuntime {
             );
             add_item(
                 TRAY_CMD_DND,
-                i18n::tr(lang, "Не беспокоить", "Do Not Disturb"),
+                i18n::tr(lang, "Режим «Не беспокоить»", "Do Not Disturb"),
                 Some(self.companion.settings.dnd),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            add_item(
-                TRAY_CMD_SCREENSHOT,
-                i18n::tr(lang, "Сделать скриншот", "Take screenshot"),
-                None,
-            );
-            add_item(
-                TRAY_CMD_TEST_BREAK,
-                i18n::tr(lang, "Тест: напоминание о перерыве", "Test: break reminder"),
-                None,
             );
             add_item(
                 TRAY_CMD_RESET_TIMER,
                 i18n::tr(lang, "Сбросить таймер перерыва", "Reset break timer"),
                 None,
             );
-            add_item(
-                TRAY_CMD_RESET_POS,
-                i18n::tr(lang, "Вернуть в центр экрана", "Reset to screen center"),
-                None,
-            );
+            let show_lbl = if self.companion.user_hidden {
+                i18n::tr(lang, "Показать", "Show")
+            } else {
+                i18n::tr(lang, "Показать / Скрыть", "Show / Hide")
+            };
+            add_item(TRAY_CMD_SHOW, show_lbl, None);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             add_item(TRAY_CMD_QUIT, i18n::tr(lang, "Выход", "Quit"), None);
 

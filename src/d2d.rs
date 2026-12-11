@@ -5,14 +5,17 @@ use std::ffi::c_void;
 use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{HWND, POINT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::DirectWrite::{
@@ -370,6 +373,115 @@ impl LayeredSurface {
                     width,
                     None,
                 );
+            }
+        }
+    }
+
+    pub fn draw_line_round(&self, ctx: &D2dContext, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: ColorF) {
+        unsafe {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let style = ctx.d2d.CreateStrokeStyle(&props, None).ok();
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&col.to_d2d(), None) {
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: x0, y: y0 },
+                    D2D_POINT_2F { x: x1, y: y1 },
+                    &brush,
+                    width,
+                    style.as_ref(),
+                );
+            }
+        }
+    }
+
+    pub fn draw_dashed_rect(&self, ctx: &D2dContext, x: f32, y: f32, w: f32, h: f32, stroke: f32, dash: f32, gap: f32, col: ColorF) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                ..Default::default()
+            };
+            let dashes = [dash / stroke.max(1.0), gap / stroke.max(1.0)];
+            let style = ctx.d2d.CreateStrokeStyle(&props, Some(&dashes)).ok();
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&col.to_d2d(), None) {
+                let half = stroke * 0.5;
+                let rect = D2D_RECT_F {
+                    left: x + half,
+                    top: y + half,
+                    right: x + w - half,
+                    bottom: y + h - half,
+                };
+                self.rt.DrawRectangle(&rect, &brush, stroke, style.as_ref());
+            }
+        }
+    }
+
+    pub fn fill_triangle(&self, ctx: &D2dContext, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), col: ColorF) {
+        unsafe {
+            let Ok(geo) = ctx.d2d.CreatePathGeometry() else { return; };
+            let Ok(sink) = geo.Open() else { return; };
+            sink.BeginFigure(D2D_POINT_2F { x: p0.0, y: p0.1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
+            sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&col.to_d2d(), None) {
+                self.rt.FillGeometry(&geo, &brush, None);
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, col: ColorF) {
+        if r <= 0.0 || col.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&col.to_d2d(), None) {
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                self.rt.FillEllipse(&ell, &brush);
+            }
+        }
+    }
+
+    pub fn draw_polyline_round(&self, ctx: &D2dContext, pts: &[(f32, f32)], ox: f32, oy: f32, width: f32, col: ColorF) {
+        if pts.is_empty() {
+            return;
+        }
+        if pts.len() == 1 {
+            self.fill_circle(pts[0].0 - ox, pts[0].1 - oy, width * 0.5, col);
+            return;
+        }
+        unsafe {
+            let Ok(geo) = ctx.d2d.CreatePathGeometry() else { return; };
+            let Ok(sink) = geo.Open() else { return; };
+            sink.BeginFigure(
+                D2D_POINT_2F { x: pts[0].0 - ox, y: pts[0].1 - oy },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            for &(px, py) in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x: px - ox, y: py - oy });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let style = ctx.d2d.CreateStrokeStyle(&props, None).ok();
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&col.to_d2d(), None) {
+                self.rt.DrawGeometry(&geo, &brush, width, style.as_ref());
             }
         }
     }

@@ -118,6 +118,22 @@ pub struct BubbleActionBtn {
     pub primary: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BubbleStyle {
+    Normal,
+    Escalated,
+    Achievement,
+    Bsod,
+}
+
+#[derive(Clone, Debug)]
+pub struct FloatingParticle {
+    pub sym: String,
+    pub color: ColorF,
+    pub x_offset: f32, // -0.35..0.35 of pet width
+    pub born: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub struct BubbleState {
     pub badge: String,
@@ -132,6 +148,24 @@ pub struct BubbleState {
     pub click_open_hub_tab: Option<HubTab>,
     pub expires_at: Option<Instant>,
     pub is_break: bool,
+}
+
+impl BubbleState {
+    pub fn style(&self) -> BubbleStyle {
+        if self.badge.contains("BSOD") {
+            BubbleStyle::Bsod
+        } else if self.click_open_settings_tab.as_deref() == Some("achievements") {
+            BubbleStyle::Achievement
+        } else if let Some(b) = self.accent_border {
+            if b.r > 0.85 && b.g < 0.5 && b.b < 0.5 {
+                BubbleStyle::Escalated
+            } else {
+                BubbleStyle::Normal
+            }
+        } else {
+            BubbleStyle::Normal
+        }
+    }
 }
 
 pub struct CompanionState {
@@ -199,16 +233,31 @@ pub struct CompanionState {
     pub target_gaze_y: f32,
     pub bob_y: f32,
     pub shake_x: f32,
+    pub shake_until: Option<Instant>,
+    pub hop_y: f32,
+    pub hop_vel: f32,
+    pub hop_queued: u8,
     pub walk_x: f32,
     pub walk_dir: i32,
     pub glitch_until: Option<Instant>,
     pub idle_scene: IdleSceneKind,
+    pub last_idle_scene: IdleSceneKind,
     pub scene_start: Instant,
     pub scene_dur: Duration,
+    pub scene_mid_fired: bool,
     pub next_scene_at: Instant,
     pub butterfly_pos: Option<[i32; 2]>,
+    pub scene_mood: Option<CompanionMood>,
+    pub scene_gaze: Option<(f32, f32)>,
+    pub scene_blush: f32,
+    pub scene_body_frame: Option<&'static str>,
     pub anim_frame: u32,
     pub last_anim_flip: Instant,
+    pub particles: Vec<FloatingParticle>,
+    pub last_music_particle: Instant,
+    pub last_clean_particle: Instant,
+    pub last_vibe_particle: Instant,
+    pub last_tick_at: Instant,
 
     // Break & sleep timers
     pub active_work_sec: u64,
@@ -324,16 +373,31 @@ impl CompanionState {
             target_gaze_y: 0.0,
             bob_y: 0.0,
             shake_x: 0.0,
+            shake_until: None,
+            hop_y: 0.0,
+            hop_vel: 0.0,
+            hop_queued: 0,
             walk_x: 0.0,
-            walk_dir: 1,
+            walk_dir: 0,
             glitch_until: None,
             idle_scene: IdleSceneKind::None,
+            last_idle_scene: IdleSceneKind::None,
             scene_start: now,
             scene_dur: Duration::from_secs(0),
-            next_scene_at: now + Duration::from_secs(18),
+            scene_mid_fired: false,
+            next_scene_at: now + Duration::from_secs(12),
             butterfly_pos: None,
+            scene_mood: None,
+            scene_gaze: None,
+            scene_blush: 0.0,
+            scene_body_frame: None,
             anim_frame: 0,
             last_anim_flip: now,
+            particles: Vec::new(),
+            last_music_particle: now,
+            last_clean_particle: now,
+            last_vibe_particle: now,
+            last_tick_at: now,
             active_work_sec: 0,
             idle_sec: 0,
             break_reminded: false,
@@ -424,6 +488,26 @@ impl CompanionState {
         if self.settings.sound_enabled && !self.settings.dnd {
             sound::play_sound(kind);
         }
+    }
+
+    pub fn spawn_particle(&mut self, sym: &str, color: ColorF) {
+        if self.particles.len() >= 12 {
+            self.particles.remove(0);
+        }
+        let jitter = ((i18n::rand_u64() % 100) as f32 / 100.0 - 0.5) * 0.65;
+        self.particles.push(FloatingParticle {
+            sym: sym.to_string(),
+            color,
+            x_offset: jitter,
+            born: Instant::now(),
+        });
+        self.needs_redraw = true;
+    }
+
+    pub fn trigger_hop(&mut self, vel: f32, queued: u8) {
+        self.hop_vel = -vel.abs();
+        self.hop_queued = queued;
+        self.needs_redraw = true;
     }
 
     pub fn set_mood(&mut self, mood: CompanionMood, dur_ms: u64) {
@@ -1488,7 +1572,10 @@ impl CompanionState {
         let _ = storage::save_achievements(&self.achievements);
         let lang = self.lang();
         if let Some(def) = newly.first() {
-            self.set_mood(CompanionMood::Excited, 5000);
+            self.set_mood(CompanionMood::Excited, 3800);
+            self.trigger_hop(125.0, 1);
+            self.spawn_particle("🏆", ColorF::rgb(251, 191, 36));
+            self.spawn_particle("✨", ColorF::rgb(56, 189, 248));
             self.play_sfx(SoundKind::Notify);
             let title = def.title(lang.as_str());
             let acc = def.accessory_name(lang.as_str());
@@ -1684,72 +1771,275 @@ impl CompanionState {
             self.beat_bounce = 0.0;
         }
 
-        // 8. Bobbing & shake & idle mini-scenes
+        // 8. Gravity hop, whole-pixel bobbing, shake, particles & all 8 idle mini-scenes (1-to-1 with companion.ts)
+        let dt = now.duration_since(self.last_tick_at).as_secs_f32().clamp(0.004, 0.05);
+        self.last_tick_at = now;
         let t = now.duration_since(self.start_time).as_secs_f32();
-        let base_bob = if self.sleeping {
-            (t * 1.4).sin() * 1.2
-        } else if self.break_escalated {
-            -(t * 10.0).sin().abs() * 7.0
-        } else {
-            (t * 2.4).sin() * 2.0
-        };
-        let new_bob = base_bob - self.beat_bounce;
-        if (new_bob - self.bob_y).abs() > 0.25 {
-            self.bob_y = new_bob;
+        let now_ms = now.duration_since(self.start_time).as_millis() as u64;
+        let is_asleep = self.sleeping || self.settings.dnd;
+
+        // Prune expired floating particles (1.3s lifetime)
+        if !self.particles.is_empty() {
+            self.particles.retain(|p| now.duration_since(p.born).as_secs_f32() < 1.3);
             self.needs_redraw = true;
         }
-        self.shake_x = if self.break_escalated || self.mood == CompanionMood::Angry {
-            (t * 28.0).sin() * 2.0
-        } else {
-            0.0
-        };
+        // Ambient particles for music, cleaning, vibecoding (exact companion.ts intervals)
+        if !is_asleep {
+            let is_music = self.activity.is_music || self.activity.activity == "music";
+            if is_music && now.duration_since(self.last_music_particle) >= Duration::from_millis(1900) {
+                self.last_music_particle = now;
+                let sym = if i18n::rand_u64() % 2 == 0 { "♪" } else { "♫" };
+                self.spawn_particle(sym, ColorF::rgb(125, 211, 252));
+            }
+            if self.activity.is_cleaning && now.duration_since(self.last_clean_particle) >= Duration::from_millis(1000) {
+                self.last_clean_particle = now;
+                let sym = if i18n::rand_u64() % 2 == 0 { "✨" } else { "💨" };
+                self.spawn_particle(sym, ColorF::rgb(251, 191, 36));
+            }
+            if self.activity.activity == "vibecoding" && now.duration_since(self.last_vibe_particle) >= Duration::from_millis(2600) {
+                self.last_vibe_particle = now;
+                let sym = if i18n::rand_u64() % 2 == 0 { "✨" } else { "⚡" };
+                self.spawn_particle(sym, ColorF::rgb(192, 132, 252));
+            }
+        }
 
-        // Mini-scene management
-        if self.idle_scene != IdleSceneKind::None {
-            let elapsed = now.duration_since(self.scene_start);
-            if elapsed >= self.scene_dur {
+        // Step crisp gravity hop (pure whole-pixel arc, matching companion.ts)
+        if self.hop_y < 0.0 || self.hop_vel < 0.0 {
+            self.hop_vel += 520.0 * dt;
+            self.hop_y += self.hop_vel * dt;
+            if self.hop_y >= 0.0 {
+                self.hop_y = 0.0;
+                self.hop_vel = 0.0;
+                if self.hop_queued > 0 {
+                    self.hop_queued -= 1;
+                    self.hop_vel = -92.0;
+                }
+            }
+            self.needs_redraw = true;
+        }
+
+        // All 8 non-overlapping Idle Mini-Scenes matching companion.ts 1-to-1
+        let has_live_act = self.activity.is_cleaning
+            || self.activity.is_typing
+            || self.activity.is_music
+            || self.activity.activity == "music"
+            || self.activity.is_watching
+            || self.activity.activity != "idle"
+            || (self.settings.watcher_enabled && self.watcher_status.active);
+        let can_run_scene = !is_asleep
+            && !self.break_reminded
+            && self.mood_until.is_none()
+            && !self.dragging
+            && !self.flying
+            && !has_live_act;
+
+        self.scene_mood = None;
+        self.scene_gaze = None;
+        self.scene_blush = 0.0;
+        self.scene_body_frame = None;
+        self.butterfly_pos = None;
+        let mut target_walk_x = 0.0f32;
+        self.walk_dir = 0;
+
+        if can_run_scene {
+            if self.idle_scene != IdleSceneKind::None && now.duration_since(self.scene_start) >= self.scene_dur {
                 self.idle_scene = IdleSceneKind::None;
-                self.walk_x = 0.0;
-                self.butterfly_pos = None;
-                self.next_scene_at = now + Duration::from_secs(24 + (i18n::rand_u64() % 28));
+                self.scene_mid_fired = false;
+                self.next_scene_at = now + Duration::from_millis(6500 + (i18n::rand_u64() % 6500));
                 self.needs_redraw = true;
-            } else {
-                let p = elapsed.as_secs_f32() / self.scene_dur.as_secs_f32().max(0.1);
+            } else if self.idle_scene == IdleSceneKind::None && now >= self.next_scene_at {
+                const POOL: &[(IdleSceneKind, u64)] = &[
+                    (IdleSceneKind::CoffeeBreak, 6400),
+                    (IdleSceneKind::ButterflyChase, 6800),
+                    (IdleSceneKind::Juggling, 5800),
+                    (IdleSceneKind::Stroll, 5600),
+                    (IdleSceneKind::WaveHello, 4600),
+                    (IdleSceneKind::ReadingChill, 6200),
+                    (IdleSceneKind::GamingHandheld, 6000),
+                    (IdleSceneKind::NapPillow, 7200),
+                ];
+                let mut idx = (i18n::rand_u64() as usize) % POOL.len();
+                if POOL[idx].0 == self.last_idle_scene {
+                    idx = (idx + 1) % POOL.len();
+                }
+                self.idle_scene = POOL[idx].0;
+                self.last_idle_scene = self.idle_scene;
+                self.scene_start = now;
+                self.scene_dur = Duration::from_millis(POOL[idx].1);
+                self.scene_mid_fired = false;
+                self.needs_redraw = true;
+            }
+
+            if self.idle_scene != IdleSceneKind::None {
+                let p = (now.duration_since(self.scene_start).as_secs_f32()
+                    / self.scene_dur.as_secs_f32().max(0.1))
+                .clamp(0.0, 1.0);
                 match self.idle_scene {
-                    IdleSceneKind::Stroll => {
-                        let wave = (p * std::f32::consts::TAU).sin();
-                        self.walk_x = wave * 18.0;
-                        self.walk_dir = if (p * std::f32::consts::TAU).cos() >= 0.0 { 1 } else { -1 };
+                    IdleSceneKind::CoffeeBreak => {
+                        if p < 0.25 {
+                            self.scene_mood = Some(CompanionMood::Neutral);
+                            self.scene_gaze = Some((-0.65, 0.35));
+                            self.scene_body_frame = Some("base");
+                        } else if p < 0.72 {
+                            self.scene_mood = Some(CompanionMood::Happy);
+                            self.scene_blush = 0.55;
+                            self.scene_body_frame = Some(if (now_ms / 420) % 2 == 0 { "base" } else { "idle2" });
+                        } else {
+                            self.scene_mood = Some(CompanionMood::Happy);
+                            self.scene_blush = 0.35;
+                            self.scene_body_frame = Some("happy");
+                            if !self.scene_mid_fired {
+                                self.scene_mid_fired = true;
+                                self.trigger_hop(75.0, 0);
+                            }
+                        }
                     }
                     IdleSceneKind::ButterflyChase => {
-                        let bx = (90.0 + (p * std::f32::consts::TAU * 1.5).sin() * 54.0).round() as i32;
-                        let by = (34.0 + (p * std::f32::consts::TAU * 3.0).cos() * 16.0).round() as i32;
+                        let bx = (24.0 + 132.0 * p + (p * std::f32::consts::PI * 3.0).sin() * 14.0).round() as i32;
+                        let by = (24.0 + (p * std::f32::consts::PI * 2.5).sin() * 14.0).round() as i32;
                         self.butterfly_pos = Some([bx, by]);
-                        self.target_gaze_x = ((bx - 90) as f32 / 54.0).clamp(-1.0, 1.0);
-                        self.target_gaze_y = -0.6;
+                        target_walk_x = ((bx - 90) as f32 * 0.25).round().clamp(-16.0, 16.0);
+                        let gx = ((bx as f32 - (90.0 + self.walk_x)) / 48.0).clamp(-1.0, 1.0);
+                        let gy = ((by as f32 - 78.0) / 48.0).clamp(-1.0, 1.0);
+                        self.scene_gaze = Some((gx, gy));
+                        if p > 0.45 && p < 0.62 {
+                            self.scene_mood = Some(CompanionMood::Surprised);
+                            self.scene_body_frame = Some("bounce");
+                            if !self.scene_mid_fired {
+                                self.scene_mid_fired = true;
+                                self.trigger_hop(115.0, 0);
+                            }
+                        } else if p >= 0.84 {
+                            self.scene_mood = Some(CompanionMood::Happy);
+                            self.scene_body_frame = Some("happy");
+                        } else {
+                            self.scene_mood = Some(CompanionMood::Surprised);
+                            self.scene_body_frame = Some(if (now_ms / 300) % 2 == 0 { "base" } else { "idle2" });
+                        }
                     }
-                    _ => {}
+                    IdleSceneKind::Juggling => {
+                        self.scene_mood = Some(CompanionMood::Focus);
+                        self.scene_gaze = Some(((t * 4.8).sin() * 0.65, -0.75));
+                        self.scene_body_frame = Some(if (now_ms / 260) % 2 == 0 { "base" } else { "idle2" });
+                    }
+                    IdleSceneKind::Stroll => {
+                        if p < 0.24 {
+                            target_walk_x = -18.0 * (p / 0.24);
+                            self.walk_dir = -1;
+                            self.scene_gaze = Some((-0.8, 0.1));
+                            self.scene_body_frame = Some(if (now_ms / 180) % 2 == 0 { "base" } else { "idle2" });
+                        } else if p < 0.36 {
+                            target_walk_x = -18.0;
+                            self.scene_mood = Some(CompanionMood::Thinking);
+                            self.scene_gaze = Some((-0.6, -0.4));
+                        } else if p < 0.70 {
+                            target_walk_x = -18.0 + 36.0 * ((p - 0.36) / 0.34);
+                            self.walk_dir = 1;
+                            self.scene_gaze = Some((0.8, 0.1));
+                            self.scene_body_frame = Some(if (now_ms / 180) % 2 == 0 { "base" } else { "idle2" });
+                        } else if p < 0.80 {
+                            target_walk_x = 18.0;
+                            self.scene_mood = Some(CompanionMood::Happy);
+                            self.scene_body_frame = Some("happy");
+                            if !self.scene_mid_fired {
+                                self.scene_mid_fired = true;
+                                self.trigger_hop(88.0, 0);
+                            }
+                        } else {
+                            target_walk_x = 18.0 * (1.0 - (p - 0.80) / 0.20);
+                            self.walk_dir = -1;
+                            self.scene_gaze = Some((-0.5, 0.1));
+                            self.scene_body_frame = Some(if (now_ms / 180) % 2 == 0 { "base" } else { "idle2" });
+                        }
+                    }
+                    IdleSceneKind::WaveHello => {
+                        self.scene_mood = Some(if p > 0.55 && p < 0.80 { CompanionMood::Wink } else { CompanionMood::Happy });
+                        self.scene_blush = 0.5;
+                        self.scene_body_frame = Some(if (now_ms / 320) % 2 == 0 { "happy" } else { "base" });
+                        if !self.scene_mid_fired && p > 0.18 {
+                            self.scene_mid_fired = true;
+                            self.trigger_hop(78.0, 0);
+                        }
+                    }
+                    IdleSceneKind::ReadingChill => {
+                        self.scene_mood = Some(if p > 0.58 && p < 0.72 { CompanionMood::Surprised } else { CompanionMood::Neutral });
+                        let sweep = ((t * 0.9).fract()) * 1.3 - 0.65;
+                        self.scene_gaze = Some((sweep, 0.55));
+                        self.scene_body_frame = Some("base");
+                    }
+                    IdleSceneKind::GamingHandheld => {
+                        if p < 0.80 {
+                            self.scene_mood = Some(CompanionMood::Focus);
+                            self.scene_gaze = Some(((t * 3.5).sin() * 0.25, 0.6));
+                            self.scene_body_frame = Some(if (now_ms / 200) % 2 == 0 { "base" } else { "idle2" });
+                        } else {
+                            self.scene_mood = Some(CompanionMood::Excited);
+                            self.scene_body_frame = Some("happy");
+                            if !self.scene_mid_fired {
+                                self.scene_mid_fired = true;
+                                self.trigger_hop(98.0, 1);
+                            }
+                        }
+                    }
+                    IdleSceneKind::NapPillow => {
+                        if p < 0.82 {
+                            self.scene_mood = Some(CompanionMood::Sleepy);
+                            self.scene_body_frame = Some("sleep");
+                        } else {
+                            self.scene_mood = Some(CompanionMood::Yawn);
+                            self.scene_body_frame = Some("base");
+                        }
+                    }
+                    IdleSceneKind::None => {}
                 }
                 self.needs_redraw = true;
             }
-        } else if !self.sleeping
-            && !self.dragging
-            && !self.flying
-            && self.activity.activity == "idle"
-            && !self.activity.is_typing
-            && now >= self.next_scene_at
-        {
-            let scenes = [
-                IdleSceneKind::CoffeeBreak,
-                IdleSceneKind::ButterflyChase,
-                IdleSceneKind::Juggling,
-                IdleSceneKind::Stroll,
-                IdleSceneKind::ReadingChill,
-                IdleSceneKind::GamingHandheld,
-            ];
-            self.idle_scene = scenes[(i18n::rand_u64() as usize) % scenes.len()];
-            self.scene_start = now;
-            self.scene_dur = Duration::from_secs(6);
+        } else if self.idle_scene != IdleSceneKind::None {
+            self.idle_scene = IdleSceneKind::None;
+            self.scene_mid_fired = false;
+            self.needs_redraw = true;
+        }
+
+        self.walk_x += (target_walk_x - self.walk_x) * (1.0 - (-8.0 * dt).exp());
+
+        // Whole-pixel bob & shake (feet firmly planted on taskbar when dock_to_taskbar == true!)
+        let idle_float = if self.settings.dock_to_taskbar {
+            0.0
+        } else {
+            ((t * if is_asleep { 1.8 } else { 2.6 }).sin() * if is_asleep { 1.0 } else { 2.0 }).round()
+        };
+        let mut new_bob = idle_float + self.hop_y.round();
+        let mut new_shake = 0.0f32;
+        let shaking_now = self.shake_until.map(|u| now < u).unwrap_or(false);
+
+        if self.dragging {
+            new_bob = -3.0;
+        } else if self.mood == CompanionMood::Dizzy && self.mood_until.is_some() {
+            new_shake = ((t * 5.2).sin() * 2.0).round();
+            new_bob = (if self.settings.dock_to_taskbar { 0.0 } else { (t * 4.2).cos().round() }) + self.hop_y.round();
+        } else if shaking_now {
+            new_shake = ((now_ms as f32 / 38.0).sin() * 3.0).round();
+        } else if self.break_escalated {
+            new_bob = -((t * 6.0).sin().abs() * 6.0).round() + self.hop_y.round();
+            new_shake = ((t * 32.0).sin() * 2.0).round();
+        } else if !is_asleep && self.activity.is_cleaning {
+            new_shake = ((t * 6.0).sin() * 3.0).round();
+            new_bob = (if self.settings.dock_to_taskbar { 0.0 } else { -((t * 6.0).sin().abs() * 2.0).round() }) + self.hop_y.round();
+        } else if !is_asleep && self.beat_bounce > 0.2 {
+            new_bob = -self.beat_bounce.round() + self.hop_y.round();
+            new_shake = ((t * 3.2).sin() * 2.0).round();
+        } else if !is_asleep && (self.activity.is_music || self.activity.activity == "music") {
+            new_bob = -((t * 5.2).sin().max(0.0) * 4.0).round() + self.hop_y.round();
+            new_shake = ((t * 2.6).sin() * 2.0).round();
+        } else if !is_asleep && self.activity.is_typing {
+            new_bob = (if self.settings.dock_to_taskbar { 0.0 } else { -((t * 14.0).sin().abs() * 2.0).round() }) + self.hop_y.round();
+        } else if self.walk_dir != 0 {
+            new_bob = -(((now_ms / 140) % 2) as f32 * 2.0) + self.hop_y.round();
+        }
+
+        if (new_bob - self.bob_y).abs() > 0.1 || (new_shake - self.shake_x).abs() > 0.1 {
+            self.bob_y = new_bob;
+            self.shake_x = new_shake;
             self.needs_redraw = true;
         }
 
@@ -2050,6 +2340,15 @@ impl CompanionState {
             moods[(i18n::rand_u64() as usize) % moods.len()]
         };
         self.set_mood(mood, if is_spam { 3200 } else { 2400 });
+        self.shake_until = Some(now + Duration::from_millis(if is_warning { 620 } else if is_spam { 520 } else { 340 }));
+        let poke_parts = [
+            ("💢", ColorF::rgb(248, 113, 113)),
+            ("!", ColorF::rgb(251, 146, 60)),
+            ("...", ColorF::rgb(148, 163, 184)),
+            ("✦", ColorF::rgb(56, 189, 248)),
+        ];
+        let (psym, pcol) = poke_parts[(i18n::rand_u64() as usize) % poke_parts.len()];
+        self.spawn_particle(psym, pcol);
         if !self.break_reminded {
             let text = if is_warning {
                 i18n::pick_lang(lang, i18n::POKE_WARN_RU, i18n::POKE_WARN_EN)
@@ -2498,43 +2797,59 @@ impl CompanionState {
             0.0
         };
 
+        let eff_mood = if self.mood_until.is_some() || self.break_reminded || self.sleeping || self.settings.dnd {
+            self.mood
+        } else if let Some(sm) = self.scene_mood {
+            sm
+        } else {
+            self.mood
+        };
+        let (eff_gx, eff_gy) = if let Some((sgx, sgy)) = self.scene_gaze {
+            (sgx, sgy)
+        } else {
+            (self.gaze_x, self.gaze_y)
+        };
+        let eff_body_frame = if self.sleeping || eff_mood == CompanionMood::Sleepy {
+            "sleep"
+        } else if eff_mood == CompanionMood::Angry || self.break_escalated {
+            if ((vfx_time * 4.5) as i32) % 2 == 0 { "angry" } else { "bounce" }
+        } else if let Some(sbf) = self.scene_body_frame {
+            sbf
+        } else if eff_mood == CompanionMood::Happy || eff_mood == CompanionMood::Excited {
+            "happy"
+        } else if ((vfx_time * 1.9) as i32) % 2 == 0 {
+            "base"
+        } else {
+            "idle2"
+        };
+
         let render_state = RenderState {
-            mood: self.mood,
+            mood: eff_mood,
             blink_stage: self.blink_stage,
             talk_phase: self.talk_phase,
-            gaze_x: self.gaze_x,
-            gaze_y: self.gaze_y,
+            gaze_x: eff_gx,
+            gaze_y: eff_gy,
             bob_y: self.bob_y,
             shake_x: self.shake_x,
-            walk_x: self.walk_x,
-            pupil_size: if self.mood == CompanionMood::Surprised || self.mood == CompanionMood::Excited {
+            walk_x: self.walk_x.round(),
+            pupil_size: if eff_mood == CompanionMood::Surprised || eff_mood == CompanionMood::Excited || eff_mood == CompanionMood::Happy {
                 "L"
-            } else if self.mood == CompanionMood::Focus || self.mood == CompanionMood::Suspicious {
+            } else if eff_mood == CompanionMood::Focus || eff_mood == CompanionMood::Suspicious || eff_mood == CompanionMood::Angry {
                 "S"
             } else {
                 "M"
             },
-            body_frame: if self.sleeping {
-                "sleep"
-            } else if self.mood == CompanionMood::Angry {
-                "angry"
-            } else if self.mood == CompanionMood::Happy || self.mood == CompanionMood::Excited {
-                "happy"
-            } else if ((vfx_time * 1.6) as i32) % 2 == 0 {
-                "base"
-            } else {
-                "idle2"
-            },
+            body_frame: eff_body_frame,
             idle_scene: self.idle_scene,
             scene_progress: scene_p,
             butterfly_pos: self.butterfly_pos,
             stroll_dir: self.walk_dir,
-            blush_alpha: if self.mood == CompanionMood::Heart { 0.85 } else { 0.0 },
+            blush_alpha: if eff_mood == CompanionMood::Heart { 0.85 } else { self.scene_blush },
             glitch_intensity: glitch,
             petting_level: 0.0,
             vfx_time,
             show_shadow: !self.dragging,
-            show_pillow: self.sleeping,
+            show_pillow: self.sleeping || self.settings.dnd || self.idle_scene == IdleSceneKind::NapPillow,
             docked_floor: self.settings.dock_to_taskbar && !self.dragging && !self.flying && !self.gravity_dropping,
             prefer_left: self.prefer_left,
             activity: self.activity.activity.clone(),
@@ -2587,6 +2902,24 @@ impl CompanionState {
             draw_h,
             1.0,
         );
+
+        // 1b. Draw floating particles above pet (exact .particle @keyframes floatUp 1.3s from companion.css!)
+        if !self.particles.is_empty() {
+            let d = self.dpi_scale;
+            if let Ok(pfmt) = ctx.make_text_format("Segoe UI", 14.0 * d, true, false, TextAlign::Center, true, false) {
+                for pt in &self.particles {
+                    let p = (now.duration_since(pt.born).as_secs_f32() / 1.3).clamp(0.0, 1.0);
+                    let alpha = if p < 0.2 { p / 0.2 } else { 1.0 - (p - 0.2) / 0.8 };
+                    let rise = (6.0 - 40.0 * p) * d;
+                    let px = w * 0.5 + pt.x_offset * draw_w - 16.0 * d;
+                    let py = head_top_px + rise - 12.0 * d;
+                    let sh_col = ColorF { r: 0.0, g: 0.0, b: 0.0, a: alpha * 0.55 };
+                    let fg_col = ColorF { a: pt.color.a * alpha, ..pt.color };
+                    surf.draw_text(&pt.sym, &pfmt, px, py + 2.0 * d, 32.0 * d, 24.0 * d, sh_col);
+                    surf.draw_text(&pt.sym, &pfmt, px, py, 32.0 * d, 24.0 * d, fg_col);
+                }
+            }
+        }
 
         // Pet hit box (tight around actual sprite body)
         let body_l = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32 - 8.0) * px_scale;
@@ -2778,8 +3111,41 @@ impl CompanionState {
             || b.click_open_settings_tab.is_some()
             || b.click_open_hub_tab.is_some();
         let card_hovered = clickable && self.is_hovered(card_rect);
-        let eff_bg = if card_hovered { ColorF::rgb(21, 30, 48) } else { bg };
-        let eff_border = if card_hovered { ColorF::rgb(125, 211, 252) } else { border };
+        let bstyle = b.style();
+        let (eff_bg, eff_border, eff_shadow, badge_fg, badge_bg, badge_bdr) = match bstyle {
+            BubbleStyle::Bsod => (
+                ColorF::rgb(12, 61, 153),
+                ColorF::rgb(147, 197, 253),
+                ColorF::rgba(5, 28, 77, 204),
+                ColorF::rgb(255, 255, 255),
+                ColorF::rgb(29, 78, 216),
+                ColorF::rgb(147, 197, 253),
+            ),
+            BubbleStyle::Escalated => (
+                bg,
+                ColorF::rgb(248, 113, 113),
+                ColorF::rgba(127, 29, 29, 184),
+                ColorF::rgb(252, 165, 165),
+                ColorF::rgb(44, 20, 28),
+                ColorF::rgba(248, 113, 113, 153),
+            ),
+            BubbleStyle::Achievement => (
+                if card_hovered { ColorF::rgb(29, 26, 16) } else { bg },
+                if card_hovered { ColorF::rgb(253, 224, 71) } else { ColorF::rgb(251, 191, 36) },
+                ColorF::rgba(120, 53, 15, 166),
+                ColorF::rgb(253, 230, 138),
+                ColorF::rgb(43, 33, 14),
+                ColorF::rgba(251, 191, 36, 166),
+            ),
+            BubbleStyle::Normal => (
+                if card_hovered { ColorF::rgb(21, 30, 48) } else { bg },
+                if card_hovered { ColorF::rgb(125, 211, 252) } else { border },
+                shadow,
+                accent,
+                ColorF::rgb(23, 37, 61),
+                ColorF::rgba(56, 189, 248, 115),
+            ),
+        };
 
         surf.draw_pixel_card(
             card_x,
@@ -2788,7 +3154,7 @@ impl CompanionState {
             card_h,
             eff_bg,
             eff_border,
-            shadow,
+            eff_shadow,
             Some(win_w * 0.5),
             false,
             d,
@@ -2811,8 +3177,8 @@ impl CompanionState {
             let badge_w = (badge_tw + 14.0 * d).clamp(36.0 * d, badge_max_w).round();
             let badge_h = (badge_sz + 8.0 * d).min(header_h).round();
             let badge_y = cy + ((header_h - badge_h) * 0.5).floor();
-            surf.fill_rect(card_x + pad_x, badge_y, badge_w, badge_h, ColorF::rgb(23, 37, 61));
-            surf.stroke_rect(card_x + pad_x, badge_y, badge_w, badge_h, b2, ColorF::rgba(56, 189, 248, 115));
+            surf.fill_rect(card_x + pad_x, badge_y, badge_w, badge_h, badge_bg);
+            surf.stroke_rect(card_x + pad_x, badge_y, badge_w, badge_h, b2, badge_bdr);
             surf.draw_text(
                 &b.badge,
                 &fmt_badge,
@@ -2820,7 +3186,7 @@ impl CompanionState {
                 badge_y,
                 (badge_w - 12.0 * d).max(8.0),
                 badge_h,
-                accent,
+                badge_fg,
             );
 
             let close_rect = UiRect {
