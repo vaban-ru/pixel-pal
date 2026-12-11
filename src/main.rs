@@ -722,6 +722,7 @@ impl AppRuntime {
                 self.companion.lang(),
                 self.companion.settings.sys_monitor_enabled,
                 self.companion.settings.dock_to_taskbar,
+                self.companion.away_started_at.is_some(),
                 top_occupied,
             )
             .is_ok()
@@ -1052,7 +1053,7 @@ fn show_tray_menu_safe(hwnd: HWND) {
         );
         add_item(
             TRAY_CMD_AWAY_BREAK,
-            i18n::tr(lang, "Ухожу на перерыв", "Stepping away for a break"),
+            i18n::tr(lang, "Я ушёл", "I'm away"),
             Some(away_active),
         );
         add_item(
@@ -1243,6 +1244,16 @@ unsafe extern "system" fn radial_wnd_proc(
                                 app.update_hud();
                                 app.update_radial();
                             }
+                            radial_menu::RadialAction::AwayBreak => {
+                                app.companion.radial_suppressed = true;
+                                app.companion.hovered_pet = false;
+                                app.companion.hovered_radial = false;
+                                app.companion.hover_leave_at = None;
+                                app.hide_radial_immediate();
+                                app.companion.toggle_away_break();
+                                app.present_main();
+                                app.update_hud();
+                            }
                         }
                     }
                 }
@@ -1387,8 +1398,6 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitAction::HubTab(_)
                             | HitAction::HubClear
                             | HitAction::HubSettings
-                            | HitAction::HubOpenStats
-                            | HitAction::HubToggleAway
                             | HitAction::HubClose
                             | HitAction::HubNotifClick(_)
                             | HitAction::HubNotifCopy(_)

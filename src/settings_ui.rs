@@ -1167,6 +1167,7 @@ impl SettingsWindow {
         self.settings.opacity = self.settings.opacity.clamp(0.25, 1.0);
         self.settings.break_interval_min = self.settings.break_interval_min.clamp(1, 240);
         self.settings.idle_reset_min = self.settings.idle_reset_min.clamp(1, 30);
+        self.settings.away_grace_sec = self.settings.away_grace_sec.clamp(0, 60);
         self.settings.min_break_min = self.settings.min_break_min.clamp(1, 15);
         self.settings.escalate_after_min = self.settings.escalate_after_min.clamp(1, 60);
         self.settings.bubble_font_size = self.settings.bubble_font_size.clamp(10, 22);
@@ -2193,6 +2194,7 @@ impl SettingsWindow {
                     5..=180,
                     unit_min,
                 );
+                let unit_sec = i18n::tr(lang, "сек", "s");
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2206,8 +2208,20 @@ impl SettingsWindow {
                     pal,
                     i18n::tr(
                         lang,
-                        "Мин. перерыв для «Ухожу на перерыв» (минут)",
-                        "Min. break for \"Stepping away\" (minutes)",
+                        "Задержка перед отсчётом «Я ушёл» (секунд)",
+                        "Delay before \"I'm away\" timer starts (seconds)",
+                    ),
+                    &mut self.settings.away_grace_sec,
+                    0..=60,
+                    unit_sec,
+                );
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(
+                        lang,
+                        "Мин. время отдыха для «Я ушёл» (минут)",
+                        "Min. rest duration for \"I'm away\" (minutes)",
                     ),
                     &mut self.settings.min_break_min,
                     1..=15,
@@ -2217,8 +2231,8 @@ impl SettingsWindow {
                     egui::Label::new(
                         RichText::new(i18n::tr(
                             lang,
-                            "После нажатия «Ухожу на перерыв» (в трее или Хабе) даётся 15 сек на завершение дел. Если вернуться раньше минимума — помощник поворчит и не сбросит таймер.",
-                            "After clicking \"Stepping away\" (in tray or Hub), you get a 15s grace window. Returning before the minimum makes Pal grumble without resetting the timer.",
+                            "После нажатия «Я ушёл» (в радиальном меню, напоминании или трее) через заданную задержку начинается отсчёт бездействия. Вернёшься раньше минимума — помощник поворчит и не сбросит таймер.",
+                            "After clicking \"I'm away\" (in the radial menu, reminder, or tray), idle tracking starts after the delay. Returning early makes Pal grumble without resetting the work timer.",
                         ))
                         .size(12.0)
                         .color(pal.ink_muted),
@@ -2304,7 +2318,7 @@ impl SettingsWindow {
                     if tg_capsule_btn(
                         ui,
                         pal,
-                        i18n::tr(lang, "Ухожу на перерыв", "Stepping away"),
+                        i18n::tr(lang, "Я ушёл", "I'm away"),
                         BtnKind::Primary,
                         true,
                     )
@@ -2351,11 +2365,11 @@ impl SettingsWindow {
 
         if do_away {
             self.bus.send(AppEvent::ToggleAwayBreak);
-            self.set_toast(i18n::tr(
-                lang,
-                "Перерыв запущен — у тебя 15 сек доделать дела",
-                "Break started — 15s grace period to wrap up",
-            ));
+            let grace = self.settings.away_grace_sec;
+            self.set_toast(match lang {
+                Lang::Ru => format!("Перерыв запущен — отсчёт начнётся через {grace} сек"),
+                Lang::En => format!("Break started — idle tracking begins in {grace}s"),
+            });
         }
 
         if test_soft {

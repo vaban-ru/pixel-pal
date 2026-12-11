@@ -70,8 +70,6 @@ pub enum HitAction {
     HubTab(HubTab),
     HubClear,
     HubSettings,
-    HubOpenStats,
-    HubToggleAway,
     HubClose,
     HubNotifClick(usize),
     HubNotifCopy(usize),
@@ -1794,7 +1792,7 @@ impl CompanionState {
             actions: vec![
                 BubbleActionBtn {
                     id: "break_done".to_string(),
-                    label: i18n::tr(lang, "Уже отдохнул", "Took a break").to_string(),
+                    label: i18n::tr(lang, "Я ушёл", "I'm away").to_string(),
                     primary: true,
                 },
                 BubbleActionBtn {
@@ -2429,14 +2427,41 @@ impl CompanionState {
         pos_changed
     }
 
-    /// Starts or cancels the manual "Stepping away for a break" tracker.
-    /// Starts counting immediately, grants a 15s grace window to wrap up clicks,
-    /// then waits for the next PC input and validates against `min_break_min`.
-    pub fn toggle_away_break(&mut self) {
+    /// Starts the manual "I'm away" break timer: waits `away_grace_sec` (N) seconds
+    /// so the user can wrap up clicks, then counts idle time until the next input
+    /// and validates against `min_break_min` (K).
+    pub fn start_away_break(&mut self) {
         let now = Instant::now();
         let lang = self.lang();
         self.hub_open = false;
+        self.bubbles.retain(|b| !b.is_break);
+        self.away_started_at = Some(now);
+        self.set_mood(CompanionMood::Happy, 2500);
+        self.play_sfx(SoundKind::Click);
+        self.show_bubble(BubbleState {
+            badge: i18n::tr(lang, "Я ушёл", "I'm away").to_string(),
+            title: String::new(),
+            text: i18n::format_away_start(self.settings.away_grace_sec, lang),
+            color_swatch: None,
+            accent_border: Some(ColorF::rgb(74, 222, 128)),
+            actions: Vec::new(),
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(now + Duration::from_secs(5)),
+            is_break: false,
+        });
+        self.needs_redraw = true;
+        self.hud_needs_redraw = true;
+    }
+
+    /// Toggles the manual "I'm away" break tracker from the radial menu / tray / settings.
+    pub fn toggle_away_break(&mut self) {
+        let now = Instant::now();
+        let lang = self.lang();
         if self.away_started_at.take().is_some() {
+            self.hub_open = false;
             self.set_mood(CompanionMood::Neutral, 1500);
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Перерыв", "Break").to_string(),
@@ -2457,38 +2482,22 @@ impl CompanionState {
                 expires_at: Some(now + Duration::from_secs(3)),
                 is_break: false,
             });
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
         } else {
-            self.away_started_at = Some(now);
-            self.set_mood(CompanionMood::Happy, 2500);
-            self.play_sfx(SoundKind::Click);
-            self.show_bubble(BubbleState {
-                badge: i18n::tr(lang, "Ушёл на перерыв", "Stepping away").to_string(),
-                title: String::new(),
-                text: i18n::pick_lang(lang, i18n::AWAY_START_RU, i18n::AWAY_START_EN).to_string(),
-                color_swatch: None,
-                accent_border: Some(ColorF::rgb(74, 222, 128)),
-                actions: Vec::new(),
-                copyable_text: None,
-                click_notif: None,
-                click_open_settings_tab: None,
-                click_open_hub_tab: None,
-                expires_at: Some(now + Duration::from_secs(5)),
-                is_break: false,
-            });
+            self.start_away_break();
         }
-        self.needs_redraw = true;
-        self.hud_needs_redraw = true;
     }
 
     fn on_one_second_tick(&mut self, idle_ms: u64) {
-        const AWAY_GRACE_SEC: u64 = 15;
+        let grace_sec = self.settings.away_grace_sec as u64;
         let now = Instant::now();
         let idle_sec = idle_ms / 1000;
         self.idle_sec = idle_sec;
 
         let in_away_post_grace = self
             .away_started_at
-            .map(|st| now.duration_since(st).as_secs() >= AWAY_GRACE_SEC)
+            .map(|st| now.duration_since(st).as_secs() >= grace_sec)
             .unwrap_or(false);
         let stats_idle = if in_away_post_grace {
             idle_sec.max(crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC)
@@ -2539,11 +2548,12 @@ impl CompanionState {
 
         if let Some(away_start) = self.away_started_at {
             let elapsed = now.duration_since(away_start).as_secs();
-            // After the 15s grace period to wrap up clicks, wait for the next PC interaction
-            if elapsed >= AWAY_GRACE_SEC && idle_ms < 1500 {
+            // After N seconds grace period, idle break timer starts; check for first PC interaction
+            if elapsed >= grace_sec && idle_ms < 1500 {
+                let away_idle_sec = elapsed.saturating_sub(grace_sec);
                 self.away_started_at = None;
                 let lang = self.lang();
-                if elapsed >= min_break_sec {
+                if away_idle_sec >= min_break_sec {
                     self.active_work_sec = 0;
                     self.break_reminded = false;
                     self.break_escalated = false;
@@ -2559,7 +2569,7 @@ impl CompanionState {
                         self.show_bubble(BubbleState {
                             badge: i18n::tr(lang, "О, вернулся", "Welcome back").to_string(),
                             title: String::new(),
-                            text: i18n::format_away_done(elapsed, lang),
+                            text: i18n::format_away_done(away_idle_sec, lang),
                             color_swatch: None,
                             accent_border: Some(ColorF::rgb(74, 222, 128)),
                             actions: Vec::new(),
@@ -2572,7 +2582,12 @@ impl CompanionState {
                         });
                     }
                 } else {
-                    // Returned too early -> grumble & keep the work timer running!
+                    // Returned before K minutes -> grumble & do NOT reset global work timer!
+                    let was_reminded = self.break_reminded;
+                    let was_escalated = self.break_escalated;
+                    if was_reminded && !self.settings.dnd {
+                        self.show_break_bubble(was_escalated);
+                    }
                     if !self.settings.dnd {
                         self.set_mood(CompanionMood::Angry, 4000);
                         self.shake_until = Some(now + Duration::from_millis(260));
@@ -2580,7 +2595,11 @@ impl CompanionState {
                         self.show_bubble(BubbleState {
                             badge: i18n::tr(lang, "Маловато!", "Too short!").to_string(),
                             title: String::new(),
-                            text: i18n::format_away_short(elapsed, self.settings.min_break_min.max(1), lang),
+                            text: i18n::format_away_short(
+                                away_idle_sec,
+                                self.settings.min_break_min.max(1),
+                                lang,
+                            ),
                             color_swatch: None,
                             accent_border: Some(ColorF::rgb(248, 113, 113)),
                             actions: Vec::new(),
@@ -2593,10 +2612,6 @@ impl CompanionState {
                         });
                     }
                 }
-            }
-            // Keep Hub timer label live if Hub Stats is open
-            if self.hub_open && self.hub_tab == HubTab::Stats {
-                self.needs_redraw = true;
             }
         } else if idle_sec >= idle_reset_sec {
             let was_reminded = self.break_reminded;
@@ -3086,30 +3101,10 @@ impl CompanionState {
             }
             HitAction::BubbleAction(b_idx, id) => match id.as_str() {
                 "break_done" => {
+                    // Clicking "Я ушёл" on the break reminder starts the N-second grace countdown
+                    // and then verifies real idle rest >= K minutes (grumbles if returned too early!).
                     self.clear_bubble_at(b_idx);
-                    self.active_work_sec = 0;
-                    self.break_reminded = false;
-                    self.break_escalated = false;
-                    self.break_reminded_at = None;
-                    self.snooze_until = None;
-                    self.daily_stats.record_break();
-                    self.achievements.stats.breaks_taken += 1;
-                    self.check_achievements();
-                    self.set_mood(CompanionMood::Happy, 3500);
-                    self.show_bubble(BubbleState {
-                        badge: i18n::tr(lang, "О, вернулся", "Welcome back").to_string(),
-                        title: String::new(),
-                        text: i18n::pick_lang(lang, i18n::RETURN_RU, i18n::RETURN_EN).to_string(),
-                        color_swatch: None,
-                        accent_border: None,
-                        actions: Vec::new(),
-                        copyable_text: None,
-                        click_notif: None,
-                        click_open_settings_tab: None,
-                        click_open_hub_tab: None,
-                        expires_at: Some(now + Duration::from_secs(4)),
-                        is_break: false,
-                    });
+                    self.start_away_break();
                 }
                 "break_snooze" => {
                     self.break_reminded = false;
@@ -3219,15 +3214,6 @@ impl CompanionState {
                 self.hub_open = false;
                 self.bus.send(AppEvent::OpenSettings(None));
                 self.needs_redraw = true;
-            }
-            HitAction::HubOpenStats => {
-                self.daily_stats.save();
-                self.hub_open = false;
-                self.bus.send(AppEvent::OpenSettings(Some("stats".to_string())));
-                self.needs_redraw = true;
-            }
-            HitAction::HubToggleAway => {
-                self.toggle_away_break();
             }
             HitAction::HubClose => {
                 self.hub_open = false;
@@ -4378,18 +4364,7 @@ impl CompanionState {
                 let today = &self.daily_stats.data.today;
                 let has_bar = today.work_sec + today.rest_sec > 0;
                 let today_card_h = item_pad_y * 2.0 + stat_row_h * 3.0 + 4.0 * d + if has_bar { 9.0 * d } else { 0.0 } + b2 * 2.0;
-                let btn_row_h = (stat_row_h + item_pad_y * 2.0 + b2 * 2.0).ceil();
-                let hint_h = ctx.measure_text(
-                    i18n::tr(
-                        lang,
-                        "Работа: ты за ПК (была активность за последнюю минуту). Отдых: простой при включённом ПК.",
-                        "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
-                    ),
-                    &fmt_empty,
-                    measure_list_w - 12.0 * d,
-                    120.0 * d,
-                ).1 + 16.0 * d;
-                sec_h + item_gap + today_card_h + item_gap + btn_row_h + item_gap + btn_row_h + item_gap + hint_h
+                sec_h + item_gap + today_card_h
             }
             HubTab::Typing => {
                 let today = &self.daily_stats.data.today;
@@ -4663,7 +4638,6 @@ impl CompanionState {
             }
             HubTab::Stats => {
                 let today = self.daily_stats.data.today.clone();
-                let history_len = self.daily_stats.data.history.len();
                 let body_w = (item_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
 
                 // Section: СЕГОДНЯ / TODAY
@@ -4708,151 +4682,6 @@ impl CompanionState {
                     surf.fill_rect(bx + b1 + work_w, bar_y + b1, rest_w, (bar_h - b1 * 2.0).max(1.0), ColorF::rgb(74, 222, 128));
                     surf.stroke_rect(bx, bar_y, body_w, bar_h, b1, item_bdr);
                 }
-                cy += today_card_h + item_gap;
-
-                // Manual "Stepping away for a break" action button (15s grace + real idle tracking)
-                let away_btn_h = (stat_row_h + item_pad_y * 2.0 + b2 * 2.0).ceil();
-                let away_rect = UiRect { x: inner_x, y: cy, w: item_w, h: away_btn_h };
-                let away_top = away_rect.y.max(list_y);
-                let away_bot = (away_rect.y + away_rect.h).min(list_bottom);
-                let vis_away = UiRect {
-                    x: away_rect.x,
-                    y: away_top,
-                    w: away_rect.w,
-                    h: (away_bot - away_top).max(0.0),
-                };
-                let away_hov = self.is_hovered(vis_away) && vis_away.h > 1.0;
-                let away_active = self.away_started_at.is_some();
-                let away_bg = if away_active {
-                    if away_hov { ColorF::rgb(22, 101, 52) } else { ColorF::rgb(20, 83, 45) }
-                } else if away_hov {
-                    item_bg_hov
-                } else {
-                    item_bg
-                };
-                let away_bdr = if away_active {
-                    ColorF::rgb(74, 222, 128)
-                } else if away_hov {
-                    item_bdr_hov
-                } else {
-                    item_bdr
-                };
-                surf.fill_rect(away_rect.x, away_rect.y, away_rect.w, away_rect.h, away_bg);
-                surf.stroke_rect(away_rect.x, away_rect.y, away_rect.w, away_rect.h, b2, away_bdr);
-                let (away_l, away_r) = if let Some(st) = self.away_started_at {
-                    let el = now.duration_since(st).as_secs();
-                    let mm = el / 60;
-                    let ss = el % 60;
-                    (
-                        match lang {
-                            Lang::Ru => format!("На перерыве ({mm:02}:{ss:02})"),
-                            Lang::En => format!("Away ({mm:02}:{ss:02})"),
-                        },
-                        i18n::tr(lang, "Отмена", "Cancel").to_string(),
-                    )
-                } else {
-                    (
-                        i18n::tr(lang, "Ухожу на перерыв", "Stepping away").to_string(),
-                        i18n::tr(lang, "15с гэп →", "15s grace →").to_string(),
-                    )
-                };
-                let a_ry = cy + b2 + item_pad_y;
-                surf.draw_text(
-                    &away_l,
-                    &fmt_stat_l,
-                    bx,
-                    a_ry,
-                    body_w * 0.64,
-                    stat_row_h,
-                    if away_active || away_hov { ColorF::rgb(255, 255, 255) } else { ColorF::rgb(226, 232, 240) },
-                );
-                surf.draw_text(
-                    &away_r,
-                    &fmt_stat_r,
-                    bx + body_w * 0.52,
-                    a_ry,
-                    body_w * 0.48,
-                    stat_row_h,
-                    if away_active { ColorF::rgb(134, 239, 172) } else { accent },
-                );
-                if vis_away.h > 1.0 {
-                    self.hit_zones.push(HitZone {
-                        rect: vis_away,
-                        action: HitAction::HubToggleAway,
-                    });
-                }
-                cy += away_btn_h + item_gap;
-
-                // Compact clickable link to full past-days history in Settings -> Statistics
-                let hist_btn_h = (stat_row_h + item_pad_y * 2.0 + b2 * 2.0).ceil();
-                let hist_rect = UiRect { x: inner_x, y: cy, w: item_w, h: hist_btn_h };
-                let vis_top = hist_rect.y.max(list_y);
-                let vis_bot = (hist_rect.y + hist_rect.h).min(list_bottom);
-                let vis_hist = UiRect {
-                    x: hist_rect.x,
-                    y: vis_top,
-                    w: hist_rect.w,
-                    h: (vis_bot - vis_top).max(0.0),
-                };
-                let hist_hov = self.is_hovered(vis_hist) && vis_hist.h > 1.0;
-                surf.fill_rect(
-                    hist_rect.x,
-                    hist_rect.y,
-                    hist_rect.w,
-                    hist_rect.h,
-                    if hist_hov { item_bg_hov } else { item_bg },
-                );
-                surf.stroke_rect(
-                    hist_rect.x,
-                    hist_rect.y,
-                    hist_rect.w,
-                    hist_rect.h,
-                    b2,
-                    if hist_hov { item_bdr_hov } else { item_bdr },
-                );
-                let hist_lbl = if history_len > 0 {
-                    match lang {
-                        Lang::Ru => format!("Прошлые дни ({history_len})"),
-                        Lang::En => format!("Past days ({history_len})"),
-                    }
-                } else {
-                    i18n::tr(lang, "История по дням", "Daily history").to_string()
-                };
-                let arrow_lbl = i18n::tr(lang, "В настройках →", "In Settings →");
-                let h_ry = cy + b2 + item_pad_y;
-                surf.draw_text(
-                    &hist_lbl,
-                    &fmt_stat_l,
-                    bx,
-                    h_ry,
-                    body_w * 0.56,
-                    stat_row_h,
-                    if hist_hov { ColorF::rgb(255, 255, 255) } else { ColorF::rgb(203, 213, 225) },
-                );
-                surf.draw_text(
-                    arrow_lbl,
-                    &fmt_stat_r,
-                    bx + body_w * 0.44,
-                    h_ry,
-                    body_w * 0.56,
-                    stat_row_h,
-                    accent,
-                );
-                if vis_hist.h > 1.0 {
-                    self.hit_zones.push(HitZone {
-                        rect: vis_hist,
-                        action: HitAction::HubOpenStats,
-                    });
-                }
-                cy += hist_btn_h + item_gap;
-
-                let hint = i18n::tr(
-                    lang,
-                    "Работа: ты за ПК (была активность за последнюю минуту). Отдых: простой при включённом ПК.",
-                    "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
-                );
-                let hh = ctx.measure_text(hint, &fmt_empty, item_w - 12.0 * d, 120.0 * d).1 + 16.0 * d;
-                surf.draw_text(hint, &fmt_empty, inner_x + 6.0 * d, cy + 6.0 * d, item_w - 12.0 * d, hh, text_muted);
             }
             HubTab::Typing => {
                 let today = self.daily_stats.data.today.clone();
@@ -5515,17 +5344,17 @@ mod tests {
         let side_right = RadialMenuState::pick_side((50, 700, 0, 630, 110, 770), wa, 1.25, false);
         assert_eq!(side_right, RadialSide::Right, "Left-edge pet -> Right");
 
-        // Render pet + radial menu at full open progress with hovered tooltip & dump composite PNG
+        // Render pet + 4-button radial menu at full open progress with hovered tooltip & dump composite PNG
         comp.bubbles.clear();
         comp.render_main(&d2d, &mut surf);
         let _ = surf.end_draw_to_dib();
         let mut rad = RadialMenuState::default();
         rad.progress = 1.0;
-        rad.hovered_action = Some(RadialAction::ToggleMonitor);
+        rad.hovered_action = Some(RadialAction::AwayBreak);
         let mut rad_surf = LayeredSurface::new(&d2d, 260, 260).expect("rad_surf");
         let bounds = comp.pet_screen_bounds();
-        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false).expect("radial render");
-        assert_eq!(rad.hits.len(), 3, "Radial menu must have 3 clickable buttons");
+        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false, false).expect("radial render");
+        assert_eq!(rad.hits.len(), 4, "Radial menu must have 4 clickable buttons");
         let _ = rad_surf.end_draw_to_dib();
         save_composite_radial_png(
             &dump_dir.join("verify_radial_top.png"),
@@ -5537,8 +5366,9 @@ mod tests {
             rad.win_y,
         );
 
-        // 9. Manual "Stepping away for a break" with 15s grace + min_break_min validation + short-break grumbling
+        // 9. Manual "Я ушёл" break timer with configurable N-sec grace + K-min minimum + grumbling
         comp.settings.idle_reset_min = 5;
+        comp.settings.away_grace_sec = 20;
         comp.settings.min_break_min = 2;
         comp.settings.dnd = false;
         comp.active_work_sec = 1800;
@@ -5546,26 +5376,39 @@ mod tests {
         comp.toggle_away_break();
         assert!(comp.away_started_at.is_some(), "Away mode must be active");
 
-        // 9a. Input during the 15s grace window does NOT interrupt break!
-        comp.away_started_at = Some(Instant::now() - Duration::from_secs(10));
+        // 9a. Input during the N-second (20s) grace window does NOT interrupt break!
+        comp.away_started_at = Some(Instant::now() - Duration::from_secs(15));
         comp.on_one_second_tick(100);
-        assert!(comp.away_started_at.is_some(), "Input inside 15s grace must not end away break");
+        assert!(comp.away_started_at.is_some(), "Input inside N-sec grace must not end away break");
         assert_eq!(comp.active_work_sec, 1800, "Work timer stays paused during away break");
 
-        // 9b. Returning after 45s (< 2 min minimum) -> grumble, work timer NOT reset!
-        comp.away_started_at = Some(Instant::now() - Duration::from_secs(45));
+        // 9b. Returning after 20s grace + 45s idle (< 2 min minimum) -> grumble, work timer NOT reset!
+        comp.away_started_at = Some(Instant::now() - Duration::from_secs(20 + 45));
         comp.on_one_second_tick(200);
         assert!(comp.away_started_at.is_none(), "Input after grace must end away break");
         assert_eq!(comp.active_work_sec, 1800, "Too-short break must NOT reset work timer");
         assert_eq!(comp.mood, CompanionMood::Angry, "Pal must grumble on too-short break");
 
-        // 9c. Stepping away for 130s (>= 2 min, even though < 5 min auto-idle!) -> resets timer & counts break!
+        // 9c. Clicking "Я ушёл" (break_done) on break reminder starts N-sec grace, grumbles if < K min, keeps reminder!
+        comp.show_break_bubble(false);
+        assert!(comp.break_reminded);
+        comp.handle_hit_action(HitAction::BubbleAction(0, "break_done".to_string()));
+        assert!(comp.away_started_at.is_some(), "break_done must start away grace countdown");
+        assert_eq!(comp.active_work_sec, 1800, "break_done must NOT immediately reset timer");
+        comp.away_started_at = Some(Instant::now() - Duration::from_secs(20 + 30));
+        comp.on_one_second_tick(100);
+        assert_eq!(comp.active_work_sec, 1800, "Returned too early from reminder -> timer stays");
+        assert!(comp.break_reminded, "Reminder stays active after too-short return");
+        assert_eq!(comp.mood, CompanionMood::Angry);
+
+        // 9d. Stepping away for 20s grace + 130s idle (>= 2 min K, even though < 5 min auto-idle!) -> resets timer & counts break!
         let breaks_before = comp.daily_stats.data.today.breaks;
         comp.toggle_away_break();
-        comp.away_started_at = Some(Instant::now() - Duration::from_secs(130));
+        comp.away_started_at = Some(Instant::now() - Duration::from_secs(20 + 130));
         comp.on_one_second_tick(200);
         assert!(comp.away_started_at.is_none());
-        assert_eq!(comp.active_work_sec, 0, "Valid away break (>= min_break_min) must reset work timer");
+        assert_eq!(comp.active_work_sec, 0, "Valid away break (>= K min) must reset work timer");
+        assert!(!comp.break_reminded, "Valid break clears reminder");
         assert_eq!(comp.daily_stats.data.today.breaks, breaks_before + 1);
         assert_eq!(comp.mood, CompanionMood::Happy);
 

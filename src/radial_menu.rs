@@ -19,6 +19,7 @@ pub enum RadialAction {
     Screenshot,
     ToggleMonitor,
     ToggleDock,
+    AwayBreak,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +135,7 @@ impl RadialMenuState {
         lang: Lang,
         sys_monitor_on: bool,
         dock_on: bool,
+        away_on: bool,
         top_occupied: bool,
     ) -> Result<(), String> {
         let (pet_cx, pet_cy, pet_l, pet_t, pet_r, pet_b) = pet_bounds;
@@ -144,18 +146,21 @@ impl RadialMenuState {
             self.side_locked = true;
         }
 
-        let btn_r_base = (20.0 * d).round();
+        let btn_r_base = (19.0 * d).round();
         let pet_half_w = ((pet_r - pet_l).max(32) as f32) * 0.5;
         let pet_half_h = ((pet_b - pet_t).max(32) as f32) * 0.5;
-        // Ensure all 3 circles (including ±44° outer buttons) clear the pet's corners cleanly
-        let cos_outer = 44.0f32.to_radians().cos();
+        // 4 buttons arranged symmetrically at ±54° and ±18° so every circle clears the pet's corners cleanly
+        let sin_outer = 54.0f32.to_radians().sin();
+        let cos_outer = 54.0f32.to_radians().cos();
         let orbit_r = match self.side {
-            RadialSide::Top | RadialSide::Bottom => {
-                ((pet_half_h + btn_r_base + 8.0 * d) / cos_outer).clamp(72.0 * d, 148.0 * d)
-            }
-            RadialSide::Left | RadialSide::Right => {
-                ((pet_half_w + btn_r_base + 8.0 * d) / cos_outer).clamp(72.0 * d, 148.0 * d)
-            }
+            RadialSide::Top | RadialSide::Bottom => ((pet_half_h + btn_r_base + 12.0 * d)
+                .max((pet_half_w + btn_r_base + 10.0 * d) / sin_outer)
+                .max((pet_half_h + btn_r_base + 4.0 * d) / cos_outer.max(0.65)))
+            .clamp(78.0 * d, 152.0 * d),
+            RadialSide::Left | RadialSide::Right => ((pet_half_w + btn_r_base + 12.0 * d)
+                .max((pet_half_h + btn_r_base + 10.0 * d) / sin_outer)
+                .max((pet_half_w + btn_r_base + 4.0 * d) / cos_outer.max(0.65)))
+            .clamp(78.0 * d, 152.0 * d),
         };
 
         // Generous surface around pet center so buttons + tooltip never clip
@@ -182,22 +187,23 @@ impl RadialMenuState {
         let origin_x = (pet_cx - self.win_x) as f32;
         let origin_y = (pet_cy - self.win_y) as f32;
 
-        // Half-circle angles (56 deg spacing, matching a 3-button half of a 6-button radial ring)
+        // Half-circle angles (4 buttons symmetrically spaced 36 deg apart)
         let center_deg: f32 = match self.side {
             RadialSide::Top => -90.0,
             RadialSide::Bottom => 90.0,
             RadialSide::Left => 180.0,
             RadialSide::Right => 0.0,
         };
-        let offsets_deg: [f32; 3] = match self.side {
-            RadialSide::Bottom => [44.0, 0.0, -44.0], // Keep left-to-right order visually
-            RadialSide::Left => [44.0, 0.0, -44.0],   // Top-to-bottom order
-            _ => [-44.0, 0.0, 44.0],
+        let offsets_deg: [f32; 4] = match self.side {
+            RadialSide::Bottom => [54.0, 18.0, -18.0, -54.0], // Keep left-to-right order visually
+            RadialSide::Left => [54.0, 18.0, -18.0, -54.0],   // Top-to-bottom order
+            _ => [-54.0, -18.0, 18.0, 54.0],
         };
         let actions = [
             RadialAction::Screenshot,
             RadialAction::ToggleMonitor,
             RadialAction::ToggleDock,
+            RadialAction::AwayBreak,
         ];
 
         let mut hovered_tip: Option<(f32, f32, String)> = None;
@@ -258,6 +264,21 @@ impl RadialMenuState {
                         )
                     }
                 }
+                RadialAction::AwayBreak => {
+                    if away_on {
+                        (
+                            if is_hov { ColorF::rgb(251, 191, 36) } else { ColorF::rgb(245, 158, 11) },
+                            ColorF::rgb(254, 243, 199),
+                            ColorF::rgb(255, 255, 255),
+                        )
+                    } else {
+                        (
+                            if is_hov { ColorF::rgb(45, 59, 82) } else { ColorF::rgb(24, 34, 52) },
+                            if is_hov { ColorF::rgb(251, 191, 36) } else { ColorF::rgb(71, 85, 105) },
+                            ColorF::rgb(203, 213, 225),
+                        )
+                    }
+                }
             };
 
             let with_a = |c: ColorF, mul: f32| ColorF { a: c.a * alpha * mul, ..c };
@@ -293,6 +314,13 @@ impl RadialMenuState {
                             i18n::tr(lang, "На панели: ВКЛ", "Taskbar: ON").to_string()
                         } else {
                             i18n::tr(lang, "На панели: ВЫКЛ", "Taskbar: OFF").to_string()
+                        }
+                    }
+                    RadialAction::AwayBreak => {
+                        if away_on {
+                            i18n::tr(lang, "Я ушёл: ВКЛ", "Away: ON").to_string()
+                        } else {
+                            i18n::tr(lang, "Я ушёл", "I'm away").to_string()
                         }
                     }
                 };
@@ -373,6 +401,27 @@ fn draw_radial_icon(
             surf.draw_line_round(ctx, cx, arrow_top_y, cx, arrow_tip_y, sw, col);
             surf.draw_line_round(ctx, cx - s * 0.42, arrow_tip_y - s * 0.42, cx, arrow_tip_y, sw, col);
             surf.draw_line_round(ctx, cx + s * 0.42, arrow_tip_y - s * 0.42, cx, arrow_tip_y, sw, col);
+        }
+        RadialAction::AwayBreak => {
+            // Crisp "step away / exit door + arrow out" icon
+            let dx_l = cx - s * 0.76;
+            let dx_r = cx + s * 0.04;
+            let dy_t = cy - s * 0.72;
+            let dy_b = cy + s * 0.72;
+            // Open doorframe (top, left, bottom)
+            let frame = [
+                (dx_r, dy_t),
+                (dx_l, dy_t),
+                (dx_l, dy_b),
+                (dx_r, dy_b),
+            ];
+            surf.draw_polyline_round(ctx, &frame, 0.0, 0.0, sw, col);
+            // Arrow pointing right out of door
+            let ax_l = cx - s * 0.20;
+            let ax_r = cx + s * 0.80;
+            surf.draw_line_round(ctx, ax_l, cy, ax_r, cy, sw, col);
+            surf.draw_line_round(ctx, ax_r - s * 0.36, cy - s * 0.36, ax_r, cy, sw, col);
+            surf.draw_line_round(ctx, ax_r - s * 0.36, cy + s * 0.36, ax_r, cy, sw, col);
         }
     }
 }

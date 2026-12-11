@@ -128,6 +128,8 @@ pub struct AppSettings {
     pub break_interval_min: u32,
     #[serde(default = "default_idle_reset")]
     pub idle_reset_min: u32,
+    #[serde(default = "default_away_grace")]
+    pub away_grace_sec: u32,
     #[serde(default = "default_min_break")]
     pub min_break_min: u32,
     #[serde(default = "default_escalate_after")]
@@ -186,6 +188,9 @@ fn default_break_interval() -> u32 {
 fn default_idle_reset() -> u32 {
     4
 }
+fn default_away_grace() -> u32 {
+    15
+}
 fn default_min_break() -> u32 {
     2
 }
@@ -219,6 +224,7 @@ impl Default for AppSettings {
             autostart: false,
             break_interval_min: 45,
             idle_reset_min: 4,
+            away_grace_sec: 15,
             min_break_min: 2,
             escalate_after_min: 5,
             sound_enabled: true,
