@@ -38,6 +38,7 @@ struct AppState {
     is_dragging: Arc<AtomicBool>,
     sys_monitor_preview: Arc<AtomicBool>,
     tray_sys_monitor: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    pending_settings_tab: Mutex<Option<String>>,
 }
 
 fn ensure_settings_loaded(
@@ -84,7 +85,11 @@ fn apply_main_window_scale(app: &AppHandle, scale: f64) {
 }
 
 fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
-    let clean_tab = tab.map(str::trim).filter(|t| !t.is_empty());
+    let clean_tab = tab
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -95,11 +100,27 @@ fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
         return;
     }
 
-    let url = match clean_tab {
-        Some(tab_id) => format!("settings.html?tab={tab_id}"),
-        None => "settings.html".to_string(),
-    };
-    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
+    if let Ok(mut pending) = app.state::<AppState>().pending_settings_tab.lock() {
+        *pending = clean_tab;
+    }
+
+    // On Windows WebView2, calling WebviewWindowBuilder::build() synchronously inside a command
+    // or tray callback deadlocks initialization and leaves a blank white window.
+    // Always spawn a background thread to create the window.
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        if let Some(win) = app_handle.get_webview_window("settings") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return;
+        }
+
+        let builder = WebviewWindowBuilder::new(
+            &app_handle,
+            "settings",
+            WebviewUrl::App("settings.html".into()),
+        )
         .title("Pixel Pal — Настройки")
         .inner_size(860.0, 640.0)
         .min_inner_size(720.0, 520.0)
@@ -110,14 +131,16 @@ fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
         .center()
         .visible(true);
 
-    if let Ok(win) = builder.build() {
-        let preview_flag = app.state::<AppState>().sys_monitor_preview.clone();
-        win.on_window_event(move |event| {
-            if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
-                preview_flag.store(false, Ordering::Relaxed);
-            }
-        });
-    }
+        if let Ok(win) = builder.build() {
+            let preview_flag = app_handle.state::<AppState>().sys_monitor_preview.clone();
+            win.on_window_event(move |event| {
+                if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+                    preview_flag.store(false, Ordering::Relaxed);
+                }
+            });
+            let _ = win.set_focus();
+        }
+    });
 }
 
 #[tauri::command]
@@ -193,8 +216,17 @@ fn reset_window_position(app: AppHandle, state: State<'_, AppState>) -> Result<(
 }
 
 #[tauri::command]
-fn open_settings(app: AppHandle, tab: Option<String>) {
+async fn open_settings(app: AppHandle, tab: Option<String>) {
     show_settings_window(&app, tab.as_deref());
+}
+
+#[tauri::command]
+fn take_pending_settings_tab(state: State<'_, AppState>) -> Option<String> {
+    state
+        .pending_settings_tab
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
 }
 
 #[tauri::command]
@@ -807,6 +839,7 @@ pub fn run() {
             is_dragging,
             sys_monitor_preview,
             tray_sys_monitor: Mutex::new(None),
+            pending_settings_tab: Mutex::new(None),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -928,7 +961,10 @@ pub fn run() {
             );
             audio_beat::spawn_audio_beat_monitor(handle.clone(), setup_settings.clone());
             watcher::spawn_watcher(handle.clone(), setup_settings.clone());
-            notifications::spawn_notification_watcher(handle, setup_settings);
+            notifications::spawn_notification_watcher(handle.clone(), setup_settings);
+            if std::env::args().any(|a| a == "--settings") {
+                show_settings_window(&handle, None);
+            }
 
             Ok(())
         })
@@ -938,6 +974,7 @@ pub fn run() {
             save_window_position,
             reset_window_position,
             open_settings,
+            take_pending_settings_tab,
             activate_notification_app,
             copy_to_clipboard,
             eat_cursor,

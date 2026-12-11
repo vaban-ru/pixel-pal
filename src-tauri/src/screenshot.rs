@@ -281,7 +281,10 @@ pub fn finish(app: &AppHandle) {
     *PENDING_START.lock().unwrap() = None;
     *BUSY.lock().unwrap() = false;
     if let Some(w) = app.get_webview_window(SHOT_WINDOW) {
-        let _ = w.destroy();
+        let _ = w.hide();
+        std::thread::spawn(move || {
+            let _ = w.destroy();
+        });
     }
 }
 

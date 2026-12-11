@@ -1047,10 +1047,14 @@ async function init() {
     }
   });
 
-  const initialTab = new URLSearchParams(window.location.search).get("tab");
-  if (initialTab) {
-    switchToTab(initialTab);
-  } else {
+  try {
+    const initialTab = await invoke<string | null>("take_pending_settings_tab");
+    if (initialTab) {
+      switchToTab(initialTab);
+    } else {
+      syncPreviewLoop();
+    }
+  } catch {
     syncPreviewLoop();
   }
 }
