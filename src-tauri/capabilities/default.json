@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for Pixel Pal main and settings windows",
-  "windows": ["main", "settings"],
+  "windows": ["main", "settings", "shot"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

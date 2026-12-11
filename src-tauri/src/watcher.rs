@@ -34,6 +34,11 @@ const CF_UNICODETEXT: u32 = 13;
 
 static SELF_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// Lets other modules mark a clipboard write as ours so the clipboard helper ignores it.
+pub fn mark_self_clipboard_change(seq: u32) {
+    SELF_CLIP_SEQ.store(seq, Ordering::Relaxed);
+}
+
 /// Copy UTF-8 text to the Windows clipboard reliably without triggering our own clipboard watcher.
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();

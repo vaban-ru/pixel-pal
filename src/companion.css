@@ -501,13 +501,14 @@ body {
 
 .hub-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
   flex: 1;
 }
 
 .hub-tab {
-  flex: 1;
+  flex: 1 1 auto;
   font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
   font-size: calc(var(--bubble-font-size) * 0.88);
   font-weight: 700;
@@ -888,4 +889,55 @@ body {
     opacity: 0;
     transform: translateY(-34px) scale(1.15);
   }
+}
+
+/* Stats / typing tabs in Pixel Hub */
+.hub-item.hub-item--static {
+  cursor: default;
+}
+
+.hub-item.hub-item--static:hover {
+  border-color: #263550;
+  background: #172136;
+}
+
+.hub-stat-section {
+  font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
+  font-size: calc(var(--bubble-font-size) * 0.8);
+  font-weight: 700;
+  color: #7dd3fc;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 4px 2px 0;
+}
+
+.hub-stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
+  font-size: calc(var(--bubble-font-size) * 0.88);
+  color: #cbd5e1;
+}
+
+.hub-stat-row b {
+  color: #f1f5f9;
+  white-space: nowrap;
+}
+
+.hub-stat-bar {
+  height: 6px;
+  background: #0f172a;
+  border: 1px solid #263550;
+  display: flex;
+  margin-top: 3px;
+}
+
+.hub-stat-bar span:first-child {
+  background: #38bdf8;
+}
+
+.hub-stat-bar span:last-child {
+  background: #4ade80;
 }

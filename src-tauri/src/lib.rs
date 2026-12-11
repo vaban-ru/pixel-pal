@@ -1,6 +1,7 @@
 mod activity;
 mod audio_beat;
 mod notifications;
+mod screenshot;
 mod storage;
 mod updater;
 mod watcher;
@@ -23,6 +24,10 @@ use windows::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
     SHFILEOPSTRUCTW,
 };
+
+/// Clickable overlay rectangles (bubble / hub / mini player) in window-relative
+/// coordinates [left, top, right, bottom], each 0..1. Reported by the frontend.
+static OVERLAY_RECTS: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
 
 struct AppState {
     settings: Arc<Mutex<AppSettings>>,
@@ -238,7 +243,10 @@ fn reset_break_timer(app: AppHandle) {
 }
 
 #[tauri::command]
-fn set_bubble_visible(state: State<'_, AppState>, visible: bool) {
+fn set_bubble_visible(state: State<'_, AppState>, visible: bool, rects: Option<Vec<[f64; 4]>>) {
+    if let Ok(mut guard) = OVERLAY_RECTS.lock() {
+        *guard = rects.unwrap_or_default();
+    }
     state.bubble_visible.store(visible, Ordering::Relaxed);
 }
 
@@ -326,6 +334,88 @@ fn media_control(action: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn take_screenshot(app: AppHandle, mode: String) {
+    screenshot::start(&app, if mode == "full" { "full" } else { "region" });
+}
+
+#[tauri::command]
+fn shot_ready(app: AppHandle) {
+    if let Some(w) = app.get_webview_window(screenshot::SHOT_WINDOW) {
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+    }
+}
+
+#[tauri::command]
+fn shot_close(app: AppHandle) {
+    screenshot::finish(&app);
+}
+
+fn raw_png(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        _ => Err("expected raw PNG bytes".to_string()),
+    }
+}
+
+#[tauri::command]
+fn shot_copy(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let png = raw_png(&request)?;
+    let owner = app
+        .get_webview_window(screenshot::SHOT_WINDOW)
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| windows::Win32::Foundation::HWND(h.0 as _));
+    screenshot::copy_png_to_clipboard(&png, owner)?;
+    screenshot::finish(&app);
+    let _ = app.emit_to("main", "screenshot-done", "copied");
+    Ok(())
+}
+
+#[tauri::command]
+fn shot_save(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<String>, String> {
+    let png = raw_png(&request)?;
+    let shot = app.get_webview_window(screenshot::SHOT_WINDOW);
+    if let Some(w) = &shot {
+        let _ = w.hide();
+    }
+    match screenshot::save_png_dialog(&png) {
+        Ok(Some(path)) => {
+            screenshot::finish(&app);
+            let _ = app.emit_to("main", "screenshot-done", "saved");
+            Ok(Some(path))
+        }
+        other => {
+            // Cancelled or failed: bring the editor back so nothing is lost.
+            if let Some(w) = &shot {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            other
+        }
+    }
+}
+
+#[tauri::command]
+fn apply_screenshot_hotkeys(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let (region, full) = {
+        let s = state.settings.lock().unwrap();
+        (s.screenshot_hotkey.clone(), s.screenshot_full_hotkey.clone())
+    };
+    screenshot::apply_hotkeys(&app, &region, &full)
+}
+
+#[tauri::command]
+fn get_daily_stats(app: AppHandle) -> serde_json::Value {
+    storage::load_daily_stats(&app)
+}
+
+#[tauri::command]
+fn save_daily_stats(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
+    storage::save_daily_stats(&app, &data)
+}
+
+#[tauri::command]
 fn get_achievements(app: AppHandle) -> AchievementsData {
     storage::load_achievements(&app)
 }
@@ -383,6 +473,9 @@ fn spawn_system_monitor(
             std::thread::sleep(Duration::from_millis(50));
             tick_count = tick_count.wrapping_add(1);
             tracker.poll_keyboard();
+            if let Some(session) = tracker.take_typing_session() {
+                let _ = app.emit("typing-session", &session);
+            }
 
             let (follow_cursor, hide_in_fs, dock_to_taskbar) = {
                 let s = settings.lock().unwrap();
@@ -417,10 +510,16 @@ fn spawn_system_monitor(
                         // Tight hitbox strictly around the centered character body (bottom 33%, center 34% width)
                         let in_pet =
                             (0.33..=0.67).contains(&rel_x) && (0.66..=0.98).contains(&rel_y);
-                        // Bubble / Pixel Hub lives in upper area
+                        // Bubble / Pixel Hub / mini player: only their actual on-screen boxes
                         let in_bubble = has_bubble
-                            && (0.01..=0.99).contains(&rel_x)
-                            && (0.01..=0.99).contains(&rel_y);
+                            && OVERLAY_RECTS
+                                .lock()
+                                .map(|rects| {
+                                    rects.iter().any(|r| {
+                                        rel_x >= r[0] && rel_y >= r[1] && rel_x <= r[2] && rel_y <= r[3]
+                                    })
+                                })
+                                .unwrap_or(false);
 
                         let should_ignore = over_taskbar || !(dragging || in_pet || in_bubble);
                         if should_ignore != ignoring_cursor {
@@ -499,6 +598,7 @@ fn setup_tray(
     user_hidden: Arc<AtomicBool>,
 ) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "open_settings", "Настройки...", true, None::<&str>)?;
+    let shot_item = MenuItem::with_id(app, "take_screenshot", "Сделать скриншот", true, None::<&str>)?;
     let dnd_item = MenuItem::with_id(app, "toggle_dnd", "Режим «Не беспокоить»", true, None::<&str>)?;
     let reset_item =
         MenuItem::with_id(app, "reset_break", "Сбросить таймер перерыва", true, None::<&str>)?;
@@ -509,7 +609,7 @@ fn setup_tray(
 
     let menu = Menu::with_items(
         app,
-        &[&open_item, &dnd_item, &reset_item, &toggle_vis, &sep, &quit_item],
+        &[&shot_item, &open_item, &dnd_item, &reset_item, &toggle_vis, &sep, &quit_item],
     )?;
 
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
@@ -523,6 +623,7 @@ fn setup_tray(
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open_settings" => show_settings_window(app),
+            "take_screenshot" => screenshot::start(app, "region"),
             "toggle_dnd" => {
                 let updated = {
                     let mut guard = settings_for_menu.lock().unwrap();
@@ -585,6 +686,16 @@ pub fn run() {
     let setup_dragging = is_dragging.clone();
 
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    screenshot::on_shortcut(app, shortcut, event.state());
+                })
+                .build(),
+        )
+        .register_uri_scheme_protocol(screenshot::SHOT_PROTOCOL, |_ctx, _request| {
+            screenshot::handle_protocol()
+        })
         .manage(AppState {
             settings,
             settings_loaded,
@@ -595,6 +706,13 @@ pub fn run() {
             let handle = app.handle().clone();
             let loaded = ensure_settings_loaded(&handle, &setup_settings, &setup_loaded);
             let _ = win_monitor::set_windows_toasts_suppressed(loaded.replace_windows_toasts);
+            if let Err(e) = screenshot::apply_hotkeys(
+                &handle,
+                &loaded.screenshot_hotkey,
+                &loaded.screenshot_full_hotkey,
+            ) {
+                eprintln!("screenshot hotkeys: {e}");
+            }
 
             // Apply saved window size & position (or place in bottom-right of primary monitor on first launch)
             apply_main_window_scale(&handle, loaded.scale);
@@ -734,6 +852,14 @@ pub fn run() {
             media_control,
             get_achievements,
             save_achievements,
+            get_daily_stats,
+            save_daily_stats,
+            take_screenshot,
+            shot_ready,
+            shot_close,
+            shot_copy,
+            shot_save,
+            apply_screenshot_hotkeys,
             equip_accessory,
             get_app_version,
             check_for_updates,

@@ -170,6 +170,8 @@ const audioReactive = document.getElementById("audio-reactive") as HTMLInputElem
 const dropToTrash = document.getElementById("drop-to-trash") as HTMLInputElement;
 const watcherEnabled = document.getElementById("watcher-enabled") as HTMLInputElement;
 const clipboardHelper = document.getElementById("clipboard-helper") as HTMLInputElement;
+const dailySummaryEnabled = document.getElementById("daily-summary-enabled") as HTMLInputElement;
+const dailySummaryTime = document.getElementById("daily-summary-time") as HTMLInputElement;
 const achievementsGrid = document.getElementById("achievements-grid") as HTMLDivElement;
 const btnUnequipAcc = document.getElementById("btn-unequip-acc") as HTMLButtonElement;
 
@@ -223,6 +225,10 @@ function syncFormFromSettings() {
   dropToTrash.checked = settings.dropToTrash !== false;
   watcherEnabled.checked = settings.watcherEnabled !== false;
   clipboardHelper.checked = settings.clipboardHelper !== false;
+  dailySummaryEnabled.checked = settings.dailySummaryEnabled !== false;
+  dailySummaryTime.value = settings.dailySummaryTime || "18:00";
+  dailySummaryTime.disabled = !dailySummaryEnabled.checked;
+  syncHotkeyButtons();
 
   renderSkinGrid();
   renderAchievementsGrid();
@@ -737,6 +743,15 @@ watcherEnabled.addEventListener("change", () =>
 clipboardHelper.addEventListener("change", () =>
   void commitSettings({ clipboardHelper: clipboardHelper.checked })
 );
+dailySummaryEnabled.addEventListener("change", () => {
+  dailySummaryTime.disabled = !dailySummaryEnabled.checked;
+  void commitSettings({ dailySummaryEnabled: dailySummaryEnabled.checked });
+});
+dailySummaryTime.addEventListener("change", () => {
+  if (/^\d{2}:\d{2}$/.test(dailySummaryTime.value)) {
+    void commitSettings({ dailySummaryTime: dailySummaryTime.value });
+  }
+});
 
 btnUnequipAcc?.addEventListener("click", async () => {
   try {
@@ -880,3 +895,111 @@ async function init() {
 }
 
 void init();
+
+// ---------- Screenshot hotkeys ----------
+
+const hotkeyRegionBtn = document.getElementById("hotkey-region") as HTMLButtonElement;
+const hotkeyFullBtn = document.getElementById("hotkey-full") as HTMLButtonElement;
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+]);
+let recordingHotkey: "screenshotHotkey" | "screenshotFullHotkey" | null = null;
+
+function prettyHotkey(combo: string): string {
+  if (!combo) return t().shotHotkeyNone;
+  return combo
+    .split("+")
+    .map((part) =>
+      part
+        .replace(/^Key/, "")
+        .replace(/^Digit/, "")
+        .replace(/^Control$/, "Ctrl")
+        .replace(/^Super$/, "Win")
+        .replace(/^PrintScreen$/, "PrtSc")
+    )
+    .join(" + ");
+}
+
+function syncHotkeyButtons() {
+  const s = t();
+  hotkeyRegionBtn.textContent =
+    recordingHotkey === "screenshotHotkey" ? s.shotHotkeyPress : prettyHotkey(settings.screenshotHotkey ?? "");
+  hotkeyFullBtn.textContent =
+    recordingHotkey === "screenshotFullHotkey"
+      ? s.shotHotkeyPress
+      : prettyHotkey(settings.screenshotFullHotkey ?? "");
+  hotkeyRegionBtn.classList.toggle("recording", recordingHotkey === "screenshotHotkey");
+  hotkeyFullBtn.classList.toggle("recording", recordingHotkey === "screenshotFullHotkey");
+}
+
+async function saveHotkey(key: "screenshotHotkey" | "screenshotFullHotkey", combo: string) {
+  recordingHotkey = null;
+  await commitSettings({ [key]: combo } as Partial<AppSettings>);
+  syncHotkeyButtons();
+  try {
+    await invoke("apply_screenshot_hotkeys");
+    if (combo) showToast(t().shotHotkeySaved);
+  } catch (err) {
+    showToast(t().shotHotkeyError(String(err)));
+  }
+}
+
+function comboFromEvent(e: KeyboardEvent): string | null {
+  if (MODIFIER_CODES.has(e.code)) return null;
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Control");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Super");
+  const standalone = /^(F\d{1,2}|PrintScreen|Pause|ScrollLock|Insert)$/.test(e.code);
+  if (mods.length === 0 && !standalone) return null;
+  return [...mods, e.code].join("+");
+}
+
+function handleHotkeyKey(e: KeyboardEvent) {
+  if (!recordingHotkey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const key = recordingHotkey;
+  if (e.type === "keydown" && e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+    recordingHotkey = null;
+    syncHotkeyButtons();
+    return;
+  }
+  if (e.type === "keydown" && (e.code === "Backspace" || e.code === "Delete") && !e.ctrlKey && !e.altKey) {
+    void saveHotkey(key, "");
+    return;
+  }
+  // PrintScreen usually only arrives as keyup.
+  if (e.type === "keyup" && e.code !== "PrintScreen") return;
+  const combo = comboFromEvent(e);
+  if (combo) void saveHotkey(key, combo);
+}
+
+window.addEventListener("keydown", handleHotkeyKey, true);
+window.addEventListener("keyup", handleHotkeyKey, true);
+
+hotkeyRegionBtn.addEventListener("click", () => {
+  recordingHotkey = recordingHotkey === "screenshotHotkey" ? null : "screenshotHotkey";
+  syncHotkeyButtons();
+});
+hotkeyFullBtn.addEventListener("click", () => {
+  recordingHotkey = recordingHotkey === "screenshotFullHotkey" ? null : "screenshotFullHotkey";
+  syncHotkeyButtons();
+});
+document.getElementById("hotkey-region-clear")?.addEventListener("click", () => {
+  void saveHotkey("screenshotHotkey", "");
+});
+document.getElementById("hotkey-full-clear")?.addEventListener("click", () => {
+  void saveHotkey("screenshotFullHotkey", "");
+});
+document.getElementById("btn-take-screenshot")?.addEventListener("click", () => {
+  void invoke("take_screenshot", { mode: "region" });
+});

@@ -13,6 +13,17 @@ import { loadAllSkins, BUILTIN_SKINS } from "./skins";
 import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
 import { getStrings } from "./i18n";
 import { DEFAULT_ACHIEVEMENTS, evaluateAchievements } from "./achievements";
+import {
+  avgCpm,
+  formatDuration,
+  getDailyStats,
+  isSummaryDue,
+  loadDailyStats,
+  markSummaryShown,
+  recordBreak,
+  recordTick,
+  recordTypingSession,
+} from "./dailyStats";
 import type {
   AchievementsData,
   ActivityState,
@@ -55,6 +66,8 @@ const mpNextBtn = document.getElementById("mp-next") as HTMLButtonElement;
 const pixelHubEl = document.getElementById("pixel-hub") as HTMLDivElement;
 const hubTabNotifsEl = document.getElementById("hub-tab-notifs") as HTMLButtonElement;
 const hubTabClipEl = document.getElementById("hub-tab-clip") as HTMLButtonElement;
+const hubTabStatsEl = document.getElementById("hub-tab-stats") as HTMLButtonElement;
+const hubTabTypingEl = document.getElementById("hub-tab-typing") as HTMLButtonElement;
 const hubSettingsEl = document.getElementById("hub-settings") as HTMLButtonElement;
 const hubCloseEl = document.getElementById("hub-close") as HTMLButtonElement;
 const hubListEl = document.getElementById("hub-list") as HTMLDivElement;
@@ -88,6 +101,10 @@ let settings: AppSettings = {
   dropToTrash: true,
   watcherEnabled: true,
   clipboardHelper: true,
+  dailySummaryEnabled: true,
+  dailySummaryTime: "18:00",
+  screenshotHotkey: "Alt+Shift+KeyS",
+  screenshotFullHotkey: "Alt+Shift+KeyF",
 };
 
 let allSkins: SkinRecord[] = [...BUILTIN_SKINS];
@@ -250,7 +267,10 @@ interface ClipHistoryItem {
   timeStr: string;
 }
 let hubVisible = false;
-let hubTab: "notifs" | "clip" = "notifs";
+type HubTab = "notifs" | "clip" | "stats" | "typing";
+let hubTab: HubTab = "notifs";
+/** Hub tab to open when the current chat bubble is clicked. */
+let chatBubbleHubTab: HubTab | null = null;
 const notifHistory: NotifHistoryItem[] = [];
 const clipHistory: ClipHistoryItem[] = [];
 
@@ -474,9 +494,155 @@ async function updateOverlayPlacement() {
   }
 }
 
+let lastOverlayHitboxKey = "";
+
+/** Reports the real boxes of the bubble / hub / mini player so only they catch clicks. */
 function syncOverlayHitbox() {
   const hasOverlay = bubbleKind !== "none" || miniPlayerVisible || hubVisible;
-  void invoke("set_bubble_visible", { visible: hasOverlay }).catch(() => {});
+  const rects: [number, number, number, number][] = [];
+  if (hasOverlay) {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    const pad = 6;
+    for (const el of [bubbleEl, pixelHubEl, miniPlayerEl]) {
+      if (el.classList.contains("hidden")) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      rects.push([
+        Math.max(0, (r.left - pad) / w),
+        Math.max(0, (r.top - pad) / h),
+        Math.min(1, (r.right + pad) / w),
+        Math.min(1, (r.bottom + pad) / h),
+      ]);
+    }
+  }
+  const key = `${hasOverlay}|${rects.map((r) => r.map((v) => v.toFixed(3)).join(",")).join(";")}`;
+  if (key === lastOverlayHitboxKey) return;
+  lastOverlayHitboxKey = key;
+  void invoke("set_bubble_visible", { visible: hasOverlay, rects }).catch(() => {});
+}
+
+// Bubbles move and resize (text, placement, hub resizing), so keep the hitbox fresh.
+window.setInterval(syncOverlayHitbox, 200);
+
+function appendStatRow(parent: HTMLElement, label: string, value: string) {
+  const row = document.createElement("div");
+  row.className = "hub-stat-row";
+  const l = document.createElement("span");
+  l.textContent = label;
+  const v = document.createElement("b");
+  v.textContent = value;
+  row.append(l, v);
+  parent.appendChild(row);
+}
+
+function appendStatSection(title: string) {
+  const el = document.createElement("div");
+  el.className = "hub-stat-section";
+  el.textContent = title;
+  hubListEl.appendChild(el);
+}
+
+function makeStatCard(): HTMLDivElement {
+  const card = document.createElement("div");
+  card.className = "hub-item hub-item--static";
+  const body = document.createElement("div");
+  body.className = "hub-item-body";
+  card.appendChild(body);
+  hubListEl.appendChild(card);
+  return body;
+}
+
+function dayLabel(dateKey: string): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const date = new Date(y, (m || 1) - 1, d || 1);
+  return date.toLocaleDateString(settings.language === "en" ? "en-US" : "ru-RU", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  });
+}
+
+function renderStatsTab() {
+  const s = t();
+  const lang = settings.language === "en" ? "en" : "ru";
+  const data = getDailyStats();
+  const today = data.today;
+
+  appendStatSection(s.statsToday);
+  const body = makeStatCard();
+  appendStatRow(body, s.statsWork, formatDuration(today.workSec, lang));
+  appendStatRow(body, s.statsRest, formatDuration(today.restSec, lang));
+  appendStatRow(body, s.statsBreaks, String(today.breaks));
+  const total = today.workSec + today.restSec;
+  if (total > 0) {
+    const bar = document.createElement("div");
+    bar.className = "hub-stat-bar";
+    const w = document.createElement("span");
+    w.style.width = `${(today.workSec / total) * 100}%`;
+    const r = document.createElement("span");
+    r.style.width = `${(today.restSec / total) * 100}%`;
+    bar.append(w, r);
+    body.appendChild(bar);
+  }
+
+  appendStatSection(s.statsLastDays);
+  if (data.history.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "hub-empty";
+    empty.textContent = s.statsNoHistory;
+    hubListEl.appendChild(empty);
+  } else {
+    for (const day of data.history.slice(0, 7)) {
+      const b = makeStatCard();
+      appendStatRow(
+        b,
+        dayLabel(day.date),
+        `${formatDuration(day.workSec, lang)} / ${formatDuration(day.restSec, lang)}`
+      );
+    }
+  }
+
+  const hint = document.createElement("div");
+  hint.className = "hub-empty";
+  hint.textContent = s.statsHint;
+  hubListEl.appendChild(hint);
+}
+
+function renderTypingTab() {
+  const s = t();
+  const data = getDailyStats();
+  const today = data.today;
+  const unit = s.typingUnit;
+
+  if (data.topTyping.length === 0 && today.typingSessions === 0) {
+    const empty = document.createElement("div");
+    empty.className = "hub-empty";
+    empty.textContent = s.typingEmpty;
+    hubListEl.appendChild(empty);
+    return;
+  }
+
+  appendStatSection(s.typingToday);
+  const body = makeStatCard();
+  appendStatRow(body, s.typingAvg, today.typingSessions > 0 ? `${avgCpm(today)} ${unit}` : "—");
+  appendStatRow(body, s.typingBest, today.bestCpm > 0 ? `${today.bestCpm} ${unit}` : "—");
+  appendStatRow(body, s.typingSessions, String(today.typingSessions));
+
+  if (data.topTyping.length > 0) {
+    appendStatSection(s.typingRecords);
+    const locale = settings.language === "en" ? "en-US" : "ru-RU";
+    data.topTyping.forEach((rec, idx) => {
+      const b = makeStatCard();
+      const when = new Date(rec.at).toLocaleString(locale, {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      appendStatRow(b, `${idx === 0 ? "🏆" : `${idx + 1}.`} ${when}`, `${rec.cpm} ${unit}`);
+    });
+  }
 }
 
 function renderHubList() {
@@ -487,7 +653,18 @@ function renderHubList() {
     clipHistory.length > 0 ? `${s.hubTabClip} (${clipHistory.length})` : s.hubTabClip;
   hubTabNotifsEl.classList.toggle("active", hubTab === "notifs");
   hubTabClipEl.classList.toggle("active", hubTab === "clip");
+  hubTabStatsEl.textContent = s.hubTabStats;
+  hubTabTypingEl.textContent = s.hubTabTyping;
+  hubTabStatsEl.classList.toggle("active", hubTab === "stats");
+  hubTabTypingEl.classList.toggle("active", hubTab === "typing");
   hubListEl.innerHTML = "";
+
+  if (hubTab === "stats" || hubTab === "typing") {
+    hubClearEl.classList.add("hidden");
+    if (hubTab === "stats") renderStatsTab();
+    else renderTypingTab();
+    return;
+  }
 
   if (hubTab === "notifs") {
     hubClearEl.classList.toggle("hidden", notifHistory.length === 0);
@@ -603,7 +780,7 @@ function renderHubList() {
   }
 }
 
-function openHub(tab?: "notifs" | "clip") {
+function openHub(tab?: HubTab) {
   if (tab) hubTab = tab;
   if (bubbleKind !== "none" && bubbleKind !== "break") {
     hideBubble();
@@ -715,6 +892,7 @@ function showBubble(opts: {
   clickTooltip?: string;
   autoHideMs?: number;
 }) {
+  chatBubbleHubTab = null;
   if (hubVisible) {
     closeHub();
   }
@@ -854,6 +1032,7 @@ function resetBreakTimer(withPraise = false) {
     hideBubble();
   }
   if (withPraise) {
+    recordBreak();
     if (wasReminding) {
       achievements.stats.breaksTaken += 1;
       checkAndSaveAchievements(true);
@@ -864,8 +1043,8 @@ function resetBreakTimer(withPraise = false) {
     showBubble({
       kind: "chat",
       badge: s.returnBadge,
-      text: pickPhrase("return", s.returnPhrases),
-      autoHideMs: 3400,
+      text: `${pickPhrase("return", s.returnPhrases)} ${s.nextBreakIn(settings.breakIntervalMin)}`,
+      autoHideMs: 4200,
     });
   } else {
     mood = "neutral";
@@ -2165,6 +2344,14 @@ hubTabNotifsEl.addEventListener("click", () => {
   renderHubList();
 });
 
+hubTabStatsEl.addEventListener("click", () => {
+  hubTab = "stats";
+  renderHubList();
+});
+hubTabTypingEl.addEventListener("click", () => {
+  hubTab = "typing";
+  renderHubList();
+});
 hubTabClipEl.addEventListener("click", () => {
   hubTab = "clip";
   renderHubList();
@@ -2352,6 +2539,10 @@ bubbleEl.addEventListener("click", (e) => {
   } else if (bubbleKind === "achievement") {
     hideBubble();
     void invoke("open_settings", { tab: "achievements" }).catch(() => {});
+  } else if (bubbleKind === "chat" && chatBubbleHubTab) {
+    const tab = chatBubbleHubTab;
+    hideBubble();
+    openHub(tab);
   }
 });
 btnBreakDone.addEventListener("click", async () => {
@@ -2502,6 +2693,37 @@ async function init() {
   } catch (err) {
     console.error("Failed to load initial settings/skins:", err);
   }
+  await loadDailyStats();
+
+  await listen<string>("screenshot-done", (event) => {
+    if (settings.dnd || breakPhase !== "working") return;
+    const s = t();
+    setTemporaryMood("happy", 2000);
+    spawnParticle("📸", "#38bdf8");
+    showBubble({
+      kind: "chat",
+      text: event.payload === "saved" ? s.shotSavedBubble : s.shotCopiedBubble,
+      autoHideMs: 2600,
+    });
+  });
+
+  await listen<{ keys: number; durationMs: number }>("typing-session", (event) => {
+    const { cpm, isRecord } = recordTypingSession(event.payload.keys, event.payload.durationMs);
+    if (hubVisible && hubTab === "typing") renderHubList();
+    if (isRecord && !settings.dnd && breakPhase === "working" && bubbleKind === "none") {
+      const s = t();
+      setTemporaryMood("happy", 2600);
+      spawnParticle("⚡", "#fbbf24");
+      showBubble({
+        kind: "chat",
+        badge: s.typingRecordBadge,
+        text: s.typingRecordText(cpm),
+        clickable: true,
+        autoHideMs: 5000,
+      });
+      chatBubbleHubTab = "typing";
+    }
+  });
 
   // Global cursor gaze tracking
   await listen<{
@@ -2534,6 +2756,37 @@ async function init() {
   await listen<{ idleMs: number; fullscreen: boolean }>("idle-tick", (event) => {
     const idleSec = event.payload.idleMs / 1000;
     const idleResetSec = settings.idleResetMin * 60;
+
+    recordTick(idleSec);
+    if (hubVisible && hubTab === "stats" && Math.floor(performance.now() / 1000) % 30 === 0) {
+      renderHubList();
+    }
+    if (
+      bubbleKind === "none" &&
+      !hubVisible &&
+      !settings.dnd &&
+      breakPhase === "working" &&
+      idleSec < 30 &&
+      isSummaryDue(settings.dailySummaryEnabled !== false, settings.dailySummaryTime || "18:00")
+    ) {
+      const s = t();
+      const lang = settings.language === "en" ? "en" : "ru";
+      const today = getDailyStats().today;
+      markSummaryShown();
+      showBubble({
+        kind: "chat",
+        badge: s.summaryBadge,
+        text: s.summaryText(
+          formatDuration(today.workSec, lang),
+          formatDuration(today.restSec, lang),
+          today.breaks,
+          avgCpm(today)
+        ),
+        clickable: true,
+        autoHideMs: 15000,
+      });
+      chatBubbleHubTab = "stats";
+    }
 
     // Sleep mode after 90 seconds of inactivity
     const nowSleeping = idleSec >= 90;
@@ -3701,7 +3954,12 @@ async function init() {
 
   await listen("break-reset", () => {
     resetBreakTimer(false);
-    showBubble({ kind: "chat", text: t().timerResetBubble, autoHideMs: 2200 });
+    const s = t();
+    showBubble({
+      kind: "chat",
+      text: `${s.timerResetBubble} ${s.nextBreakIn(settings.breakIntervalMin)}`,
+      autoHideMs: 3000,
+    });
   });
 
   // Friendly time-of-day greeting 2.4s after startup

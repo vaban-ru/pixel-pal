@@ -973,3 +973,21 @@ body {
 .ach-card.unlocked .ach-fill {
   background: #4ade80;
 }
+
+.hotkey-btn {
+  min-width: 180px;
+  font-family: "Consolas", "Cascadia Mono", monospace;
+  font-weight: 700;
+}
+
+.hotkey-btn.recording {
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
+.field__hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  margin: 6px 0 0;
+}

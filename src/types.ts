@@ -30,6 +30,10 @@ export interface AppSettings {
   dropToTrash: boolean;
   watcherEnabled: boolean;
   clipboardHelper: boolean;
+  dailySummaryEnabled: boolean;
+  dailySummaryTime: string;
+  screenshotHotkey: string;
+  screenshotFullHotkey: string;
 }
 
 export interface WinNotification {

@@ -36,6 +36,19 @@ pub struct ActivityPayload {
     pub has_media_session: bool,
 }
 
+/// A finished continuous typing burst (only key-press counts, never which keys).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypingSession {
+    pub keys: u32,
+    pub duration_ms: u64,
+}
+
+/// Pause that ends a typing burst for speed measurement.
+const TYPING_SESSION_GAP: Duration = Duration::from_millis(2500);
+/// Bursts shorter than this are ignored for speed stats.
+const TYPING_SESSION_MIN: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Debug, Default)]
 struct MediaInfo {
     has_session: bool,
@@ -66,6 +79,10 @@ pub struct ActivityTracker {
     prev_keys: Vec<bool>,
     last_keypress: Option<Instant>,
     typing_started_at: Option<Instant>,
+    session_start: Option<Instant>,
+    session_last: Option<Instant>,
+    session_keys: u32,
+    finished_session: Option<TypingSession>,
     last_recycle_items: Option<i64>,
     cleaning_until: Option<Instant>,
     cached_media: MediaInfo,
@@ -82,6 +99,10 @@ impl ActivityTracker {
             prev_keys: vec![false; TYPING_VKS.len()],
             last_keypress: None,
             typing_started_at: None,
+            session_start: None,
+            session_last: None,
+            session_keys: 0,
+            finished_session: None,
             last_recycle_items: initial_items,
             cleaning_until: None,
             cached_media: MediaInfo::default(),
@@ -95,17 +116,40 @@ impl ActivityTracker {
     /// Call every ~50ms to detect key press edges cleanly without hooks or keylogging.
     pub fn poll_keyboard(&mut self) {
         let mut pressed_now = false;
+        let mut presses: u32 = 0;
         unsafe {
             for (idx, &vk) in TYPING_VKS.iter().enumerate() {
                 let is_down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
                 if is_down && !self.prev_keys[idx] {
                     pressed_now = true;
+                    presses += 1;
                 }
                 self.prev_keys[idx] = is_down;
             }
         }
+        let now = Instant::now();
+        // Close the speed-measurement session after a pause.
+        if let (Some(start), Some(last)) = (self.session_start, self.session_last) {
+            if now.duration_since(last) > TYPING_SESSION_GAP {
+                let dur = last.duration_since(start);
+                if dur >= TYPING_SESSION_MIN && self.session_keys >= 20 {
+                    self.finished_session = Some(TypingSession {
+                        keys: self.session_keys,
+                        duration_ms: dur.as_millis() as u64,
+                    });
+                }
+                self.session_start = None;
+                self.session_last = None;
+                self.session_keys = 0;
+            }
+        }
         if pressed_now {
-            let now = Instant::now();
+            if self.session_start.is_none() {
+                self.session_start = Some(now);
+            }
+            self.session_last = Some(now);
+            self.session_keys = self.session_keys.saturating_add(presses);
+
             let continuing = self
                 .last_keypress
                 .map(|prev| now.duration_since(prev) <= Duration::from_millis(1800))
@@ -115,6 +159,11 @@ impl ActivityTracker {
             }
             self.last_keypress = Some(now);
         }
+    }
+
+    /// Returns a typing burst that just ended (>=10s), if any.
+    pub fn take_typing_session(&mut self) -> Option<TypingSession> {
+        self.finished_session.take()
     }
 
     /// Evaluate current user activity snapshot (call every ~300-500ms).
@@ -583,6 +632,11 @@ fn get_foreground_app() -> (String, String) {
                         .and_then(|s| s.to_str())
                     {
                         app_name = stem.to_string();
+                    }
+                    // The Codex desktop app ships as ChatGPT.exe (window title "ChatGPT");
+                    // only its MSIX package folder (OpenAI.Codex_...) identifies it.
+                    if full.to_lowercase().contains("\\openai.codex_") {
+                        app_name = "Codex".to_string();
                     }
                 }
                 let _ = CloseHandle(handle);

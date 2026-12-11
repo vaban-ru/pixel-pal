@@ -15,6 +15,18 @@ fn default_bubble_font_size() -> u32 {
     13
 }
 
+fn default_daily_summary_time() -> String {
+    "18:00".to_string()
+}
+
+fn default_screenshot_hotkey() -> String {
+    "Alt+Shift+KeyS".to_string()
+}
+
+fn default_screenshot_full_hotkey() -> String {
+    "Alt+Shift+KeyF".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -59,6 +71,14 @@ pub struct AppSettings {
     pub watcher_enabled: bool,
     #[serde(default = "default_true")]
     pub clipboard_helper: bool,
+    #[serde(default = "default_true")]
+    pub daily_summary_enabled: bool,
+    #[serde(default = "default_daily_summary_time")]
+    pub daily_summary_time: String,
+    #[serde(default = "default_screenshot_hotkey")]
+    pub screenshot_hotkey: String,
+    #[serde(default = "default_screenshot_full_hotkey")]
+    pub screenshot_full_hotkey: String,
 }
 
 impl Default for AppSettings {
@@ -93,6 +113,10 @@ impl Default for AppSettings {
             drop_to_trash: true,
             watcher_enabled: true,
             clipboard_helper: true,
+            daily_summary_enabled: true,
+            daily_summary_time: default_daily_summary_time(),
+            screenshot_hotkey: default_screenshot_hotkey(),
+            screenshot_full_hotkey: default_screenshot_full_hotkey(),
         }
     }
 }
@@ -245,5 +269,23 @@ pub fn save_achievements(app: &AppHandle, data: &AchievementsData) -> Result<(),
     let path = dir.join("achievements.json");
     let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Daily work/rest/typing stats are owned by the frontend; we just persist the JSON blob.
+pub fn load_daily_stats(app: &AppHandle) -> serde_json::Value {
+    let Ok(dir) = data_dir(app) else {
+        return serde_json::Value::Null;
+    };
+    fs::read_to_string(dir.join("daily_stats.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+pub fn save_daily_stats(app: &AppHandle, data: &serde_json::Value) -> Result<(), String> {
+    let dir = data_dir(app)?;
+    let json = serde_json::to_string(data).map_err(|e| e.to_string())?;
+    fs::write(dir.join("daily_stats.json"), json).map_err(|e| e.to_string())?;
     Ok(())
 }
