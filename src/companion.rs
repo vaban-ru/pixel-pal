@@ -2552,29 +2552,13 @@ impl CompanionState {
             action: HitAction::PetBody,
         });
 
-        let dark = self.is_dark_theme();
-        let card_bg = if dark {
-            ColorF::rgba(15, 22, 36, 242)
-        } else {
-            ColorF::rgba(248, 250, 252, 246)
-        };
-        let card_border = if dark {
-            ColorF::rgb(56, 76, 108)
-        } else {
-            ColorF::rgb(148, 163, 184)
-        };
-        let card_shadow = ColorF::rgba(4, 8, 18, 145);
-        let text_primary = if dark {
-            ColorF::rgb(241, 245, 249)
-        } else {
-            ColorF::rgb(15, 23, 42)
-        };
-        let text_muted = if dark {
-            ColorF::rgb(148, 163, 184)
-        } else {
-            ColorF::rgb(71, 85, 105)
-        };
-        let accent = ColorF::rgb(56, 189, 248);
+        // Exact companion.css pixel-art palette (#101624 bg, #38bdf8 cyan border, #070b13 outline)
+        let card_bg = ColorF::rgb(16, 22, 36);
+        let card_border = ColorF::rgb(56, 189, 248);
+        let card_shadow = ColorF::rgba(0, 0, 0, 148);
+        let text_primary = ColorF::rgb(241, 245, 249);
+        let text_muted = ColorF::rgb(148, 163, 184);
+        let accent = ColorF::rgb(125, 211, 252);
 
         // 2. Draw either Pixel Hub OR Speech Bubble above head
         if self.hub_open {
@@ -2583,7 +2567,7 @@ impl CompanionState {
                 surf,
                 w,
                 head_top_px,
-                dark,
+                true,
                 card_bg,
                 card_border,
                 card_shadow,
@@ -2598,7 +2582,7 @@ impl CompanionState {
                 &b,
                 w,
                 head_top_px,
-                dark,
+                true,
                 card_bg,
                 b.accent_border.unwrap_or(card_border),
                 card_shadow,
@@ -2606,20 +2590,18 @@ impl CompanionState {
                 text_muted,
                 accent,
             );
-        }
-
-        // 3. Draw Hover Mini-Player if hovered & media session exists
-        if (self.hovered_pet || self.hovered_ui)
+        } else if (self.hovered_pet || self.hovered_ui)
             && self.settings.mini_player_enabled
             && self.activity.has_media_session
             && !self.dragging
         {
+            // Hover Mini-Player sits right above pet head just like companion.css
             self.draw_mini_player(
                 ctx,
                 surf,
                 w,
-                h,
-                dark,
+                head_top_px,
+                true,
                 card_bg,
                 card_border,
                 card_shadow,
@@ -2648,55 +2630,66 @@ impl CompanionState {
         accent: ColorF,
     ) {
         let d = self.dpi_scale;
-        let font_sz = (self.settings.bubble_font_size as f32) * d;
-        let badge_sz = (10.5 * d).max(9.0);
-        let pad = 10.0 * d;
-        let card_w = (win_w - 16.0 * d).clamp(180.0 * d, 300.0 * d);
-        let inner_w = card_w - pad * 2.0;
+        let font_sz = (self.settings.bubble_font_size as f32) * 0.94 * d;
+        let badge_sz = (self.settings.bubble_font_size as f32) * 0.80 * d;
+        let pad_x = 11.0 * d;
+        let pad_y = 9.0 * d;
+        let card_w = (win_w - 20.0 * d).clamp(190.0 * d, 276.0 * d);
+        let inner_w = card_w - pad_x * 2.0;
 
-        let Ok(fmt_badge) = ctx.make_text_format("Segoe UI", badge_sz, true, false, TextAlign::Left, false, false) else {
+        let Ok(fmt_badge) = ctx.make_text_format("Consolas", badge_sz, true, false, TextAlign::Left, true, false) else {
             return;
         };
-        let Ok(fmt_title) = ctx.make_text_format("Segoe UI", font_sz, true, false, TextAlign::Left, false, true) else {
+        let Ok(fmt_title) = ctx.make_text_format("Consolas", font_sz, true, false, TextAlign::Left, false, true) else {
             return;
         };
-        let Ok(fmt_body) = ctx.make_text_format("Segoe UI", font_sz, false, false, TextAlign::Left, false, true) else {
+        let Ok(fmt_body) = ctx.make_text_format("Consolas", font_sz, false, true, TextAlign::Left, false, true) else {
             return;
         };
-        let Ok(fmt_btn) = ctx.make_text_format("Segoe UI", (11.0 * d).max(10.0), true, false, TextAlign::Center, true, false) else {
+        let Ok(fmt_btn) = ctx.make_text_format("Consolas", (self.settings.bubble_font_size as f32) * 0.86 * d, true, false, TextAlign::Center, true, false) else {
             return;
         };
 
-        let header_h = 18.0 * d;
+        let header_h = 24.0 * d;
         let title_h = if b.title.is_empty() {
             0.0
         } else {
-            ctx.measure_text(&b.title, &fmt_title, inner_w, 60.0 * d).1 + 3.0 * d
+            ctx.measure_text(&b.title, &fmt_title, inner_w, 56.0 * d).1 + 4.0 * d
         };
-        let swatch_w = if b.color_swatch.is_some() { 20.0 * d } else { 0.0 };
+        let swatch_w = if b.color_swatch.is_some() { 28.0 * d } else { 0.0 };
         let body_h = ctx
-            .measure_text(&b.text, &fmt_body, (inner_w - swatch_w).max(60.0), 150.0 * d)
+            .measure_text(&b.text, &fmt_body, (inner_w - swatch_w).max(60.0), 140.0 * d)
             .1
             .max(16.0 * d);
-        let actions_h = if b.actions.is_empty() { 0.0 } else { 28.0 * d };
+        let actions_h = if b.actions.is_empty() { 0.0 } else { 32.0 * d };
 
-        let card_h = (pad + header_h + title_h + body_h + actions_h + pad).min((head_top_px - 14.0 * d).max(60.0 * d));
+        let card_h = (pad_y + header_h + 4.0 * d + title_h + body_h + actions_h + pad_y)
+            .min((head_top_px - 16.0 * d).max(64.0 * d));
         let card_x = ((win_w - card_w) * 0.5).round();
-        let card_y = (head_top_px - card_h - 10.0 * d).max(4.0).round();
+        let card_y = (head_top_px - card_h - 10.0 * d).max(6.0).round();
 
         surf.draw_pixel_card(card_x, card_y, card_w, card_h, bg, border, shadow, Some(win_w * 0.5), false);
 
-        // Header: badge + copy + close buttons
-        let mut cy = card_y + pad * 0.85;
-        surf.draw_text(&b.badge.to_uppercase(), &fmt_badge, card_x + pad, cy, inner_w - 40.0 * d, header_h, accent);
+        // Header: boxed pixel badge + square pixel icon buttons (copy & close)
+        let mut cy = card_y + pad_y;
+        let badge_w = (ctx.measure_text(&b.badge, &fmt_badge, inner_w - 56.0 * d, 20.0 * d).0 + 14.0 * d)
+            .clamp(36.0 * d, inner_w - 54.0 * d);
+        let badge_h = 20.0 * d;
+        surf.fill_rect(card_x + pad_x, cy, badge_w, badge_h, ColorF::rgb(23, 37, 61));
+        surf.stroke_rect(card_x + pad_x, cy, badge_w, badge_h, 2.0, ColorF::rgba(56, 189, 248, 128));
+        surf.draw_text(&b.badge, &fmt_badge, card_x + pad_x + 6.0 * d, cy, badge_w - 10.0 * d, badge_h, accent);
 
-        let btn_sz = 16.0 * d;
+        let btn_sz = 20.0 * d;
+        let icon_bg = ColorF::rgb(30, 41, 59);
+        let icon_border = ColorF::rgb(51, 65, 85);
         let close_rect = UiRect {
-            x: card_x + card_w - pad - btn_sz,
-            y: cy - 1.0 * d,
+            x: card_x + card_w - pad_x - btn_sz,
+            y: cy,
             w: btn_sz,
             h: btn_sz,
         };
+        surf.fill_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, icon_bg);
+        surf.stroke_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, 2.0, icon_border);
         surf.draw_text("✕", &fmt_btn, close_rect.x, close_rect.y, close_rect.w, close_rect.h, text_muted);
         self.hit_zones.push(HitZone {
             rect: close_rect,
@@ -2705,25 +2698,32 @@ impl CompanionState {
 
         if b.copyable_text.is_some() {
             let copy_rect = UiRect {
-                x: close_rect.x - btn_sz - 4.0 * d,
+                x: close_rect.x - btn_sz - 5.0 * d,
                 y: close_rect.y,
                 w: btn_sz,
                 h: btn_sz,
             };
-            surf.draw_text("📋", &fmt_btn, copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, text_muted);
+            surf.fill_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_bg);
+            surf.stroke_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, 2.0, icon_border);
+            // Crisp minimal pixel copy icon (two overlapping squares)
+            let ix = copy_rect.x + 5.0 * d;
+            let iy = copy_rect.y + 5.0 * d;
+            surf.stroke_rect(ix + 3.0 * d, iy, 7.0 * d, 7.0 * d, 1.5, text_muted);
+            surf.fill_rect(ix, iy + 3.0 * d, 7.0 * d, 7.0 * d, icon_bg);
+            surf.stroke_rect(ix, iy + 3.0 * d, 7.0 * d, 7.0 * d, 1.5, text_muted);
             self.hit_zones.push(HitZone {
                 rect: copy_rect,
                 action: HitAction::BubbleCopy,
             });
         }
 
-        cy += header_h;
+        cy += header_h + 2.0 * d;
 
         // Clickable body zone (for notification focus / achievements / stats)
         if b.click_notif.is_some() || b.click_open_settings_tab.is_some() || b.click_open_hub_tab.is_some() {
             self.hit_zones.push(HitZone {
                 rect: UiRect {
-                    x: card_x + pad,
+                    x: card_x + pad_x,
                     y: cy,
                     w: inner_w,
                     h: (title_h + body_h).max(20.0),
@@ -2733,56 +2733,52 @@ impl CompanionState {
         }
 
         if !b.title.is_empty() {
-            surf.draw_text(&b.title, &fmt_title, card_x + pad, cy, inner_w, title_h, text_primary);
+            surf.draw_text(&b.title, &fmt_title, card_x + pad_x, cy, inner_w, title_h, text_primary);
             cy += title_h;
         }
 
         if let Some(ref hex) = b.color_swatch {
             if let Some(sw) = ColorF::from_hex(hex) {
-                surf.fill_rect(card_x + pad, cy + 2.0 * d, 14.0 * d, 14.0 * d, sw);
-                surf.stroke_rect(card_x + pad, cy + 2.0 * d, 14.0 * d, 14.0 * d, 1.5, border);
+                surf.fill_rect(card_x + pad_x, cy + 1.0 * d, 20.0 * d, 20.0 * d, sw);
+                surf.stroke_rect(card_x + pad_x, cy + 1.0 * d, 20.0 * d, 20.0 * d, 2.0, ColorF::rgb(241, 245, 249));
             }
         }
         surf.draw_text(
             &b.text,
             &fmt_body,
-            card_x + pad + swatch_w,
+            card_x + pad_x + swatch_w,
             cy,
             (inner_w - swatch_w).max(40.0),
             body_h + 4.0,
             text_primary,
         );
-        cy += body_h + 6.0 * d;
+        cy += body_h + 8.0 * d;
 
-        // Action buttons row
+        // Action buttons row (.btn-primary #38bdf8 / .btn-ghost #1e293b)
         if !b.actions.is_empty() {
-            let gap = 6.0 * d;
+            let gap = 7.0 * d;
             let count = b.actions.len() as f32;
             let bw = (inner_w - gap * (count - 1.0)) / count;
-            let bh = 22.0 * d;
+            let bh = 26.0 * d;
             for (i, act) in b.actions.iter().enumerate() {
-                let bx = card_x + pad + (i as f32) * (bw + gap);
-                let btn_bg = if act.primary {
-                    ColorF::rgb(14, 165, 233)
-                } else if dark {
-                    ColorF::rgb(30, 41, 59)
+                let bx = card_x + pad_x + (i as f32) * (bw + gap);
+                if act.primary {
+                    surf.fill_rect(bx, cy, bw, bh, ColorF::rgb(56, 189, 248));
+                    surf.fill_rect(bx + 2.0, cy + bh - 4.0, (bw - 4.0).max(0.0), 2.0, ColorF::rgb(2, 132, 199));
+                    surf.stroke_rect(bx, cy, bw, bh, 2.0, ColorF::rgb(186, 230, 253));
+                    surf.draw_text(&act.label, &fmt_btn, bx, cy, bw, bh, ColorF::rgb(7, 16, 31));
                 } else {
-                    ColorF::rgb(226, 232, 240)
-                };
-                let btn_fg = if act.primary {
-                    ColorF::rgb(255, 255, 255)
-                } else {
-                    text_primary
-                };
-                surf.fill_rect(bx, cy, bw, bh, btn_bg);
-                surf.stroke_rect(bx, cy, bw, bh, 1.5, border);
-                surf.draw_text(&act.label, &fmt_btn, bx, cy, bw, bh, btn_fg);
+                    surf.fill_rect(bx, cy, bw, bh, ColorF::rgb(30, 41, 59));
+                    surf.stroke_rect(bx, cy, bw, bh, 2.0, ColorF::rgb(51, 65, 85));
+                    surf.draw_text(&act.label, &fmt_btn, bx, cy, bw, bh, text_primary);
+                }
                 self.hit_zones.push(HitZone {
                     rect: UiRect { x: bx, y: cy, w: bw, h: bh },
                     action: HitAction::BubbleAction(act.id.clone()),
                 });
             }
         }
+        let _ = dark;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3051,26 +3047,26 @@ impl CompanionState {
         ctx: &D2dContext,
         surf: &mut LayeredSurface,
         win_w: f32,
-        win_h: f32,
+        head_top_px: f32,
         _dark: bool,
         bg: ColorF,
         border: ColorF,
         shadow: ColorF,
         text_primary: ColorF,
-        accent: ColorF,
+        _accent: ColorF,
     ) {
         let d = self.dpi_scale;
-        let mp_w = (196.0 * d).min(win_w - 12.0);
-        let mp_h = 44.0 * d;
+        let mp_w = (224.0 * d).min(win_w - 18.0);
+        let mp_h = 64.0 * d;
         let mp_x = ((win_w - mp_w) * 0.5).round();
-        let mp_y = (win_h - mp_h - 6.0 * d).round();
+        let mp_y = (head_top_px - mp_h - 10.0 * d).max(6.0).round();
 
-        surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, None, false);
+        surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(win_w * 0.5), false);
 
-        let Ok(fmt_title) = ctx.make_text_format("Segoe UI", 10.5 * d, true, false, TextAlign::Center, false, false) else {
+        let Ok(fmt_title) = ctx.make_text_format("Consolas", 11.5 * d, true, false, TextAlign::Left, false, false) else {
             return;
         };
-        let Ok(fmt_btn) = ctx.make_text_format("Segoe UI", 12.0 * d, true, false, TextAlign::Center, true, false) else {
+        let Ok(fmt_btn) = ctx.make_text_format("Segoe UI", 12.5 * d, true, false, TextAlign::Center, true, false) else {
             return;
         };
 
@@ -3079,28 +3075,33 @@ impl CompanionState {
         } else {
             format!("{} — {}", self.activity.media_artist, self.activity.media_title)
         };
-        let title = if title.is_empty() {
-            "Media".to_string()
-        } else {
-            title
-        };
-        surf.draw_text(&title, &fmt_title, mp_x + 6.0 * d, mp_y + 3.0 * d, mp_w - 12.0 * d, 15.0 * d, text_primary);
+        let title = if title.is_empty() { "Media".to_string() } else { title };
+        surf.draw_text("♪", &fmt_title, mp_x + 10.0 * d, mp_y + 8.0 * d, 14.0 * d, 16.0 * d, ColorF::rgb(56, 189, 248));
+        surf.draw_text(&title, &fmt_title, mp_x + 24.0 * d, mp_y + 8.0 * d, mp_w - 34.0 * d, 16.0 * d, text_primary);
 
-        let by = mp_y + 19.0 * d;
-        let bh = 20.0 * d;
-        let bw = 38.0 * d;
-        let gap = 8.0 * d;
-        let total = bw * 3.0 + gap * 2.0;
-        let sx = mp_x + (mp_w - total) * 0.5;
-        let play_icon = if self.activity.media_playing { "⏸" } else { "▶" };
-        let btns = [
-            ("⏮", HitAction::MiniPlayerPrev),
-            (play_icon, HitAction::MiniPlayerPlayPause),
-            ("⏭", HitAction::MiniPlayerNext),
+        let by = mp_y + 28.0 * d;
+        let bh = 27.0 * d;
+        let gap = 7.0 * d;
+        let inner = mp_w - 20.0 * d;
+        let side_w = (inner - gap * 2.0) * 0.29;
+        let main_w = (inner - gap * 2.0) - side_w * 2.0;
+        let play_icon = if self.activity.media_playing { "❚❚" } else { "▶" };
+        let specs = [
+            (mp_x + 10.0 * d, side_w, "⏮", false, HitAction::MiniPlayerPrev),
+            (mp_x + 10.0 * d + side_w + gap, main_w, play_icon, true, HitAction::MiniPlayerPlayPause),
+            (mp_x + 10.0 * d + side_w + main_w + gap * 2.0, side_w, "⏭", false, HitAction::MiniPlayerNext),
         ];
-        for (i, (lbl, act)) in btns.into_iter().enumerate() {
-            let bx = sx + (i as f32) * (bw + gap);
-            surf.draw_text(lbl, &fmt_btn, bx, by, bw, bh, if i == 1 { accent } else { text_primary });
+        for (bx, bw, lbl, is_main, act) in specs {
+            if is_main {
+                surf.fill_rect(bx, by, bw, bh, ColorF::rgb(56, 189, 248));
+                surf.fill_rect(bx + 2.0, by + bh - 4.0, (bw - 4.0).max(0.0), 2.0, ColorF::rgb(2, 132, 199));
+                surf.stroke_rect(bx, by, bw, bh, 2.0, ColorF::rgb(186, 230, 253));
+                surf.draw_text(lbl, &fmt_btn, bx, by, bw, bh, ColorF::rgb(7, 16, 31));
+            } else {
+                surf.fill_rect(bx, by, bw, bh, ColorF::rgb(30, 41, 59));
+                surf.stroke_rect(bx, by, bw, bh, 2.0, ColorF::rgb(51, 65, 85));
+                surf.draw_text(lbl, &fmt_btn, bx, by, bw, bh, text_primary);
+            }
             self.hit_zones.push(HitZone {
                 rect: UiRect { x: bx, y: by, w: bw, h: bh },
                 action: act,
@@ -3138,33 +3139,13 @@ impl CompanionState {
         surf.resize_if_needed(ctx, total_w, total_h)?;
         surf.begin_draw();
 
-        let dark = self.is_dark_theme();
-        let bg = if dark {
-            ColorF::rgba(13, 20, 34, 232)
-        } else {
-            ColorF::rgba(248, 250, 252, 238)
-        };
-        let border = if dark {
-            ColorF::rgb(56, 76, 108)
-        } else {
-            ColorF::rgb(148, 163, 184)
-        };
-        let shadow = ColorF::rgba(4, 8, 18, 130);
-        let lbl_col = if dark {
-            ColorF::rgb(148, 163, 184)
-        } else {
-            ColorF::rgb(71, 85, 105)
-        };
-        let val_col = if dark {
-            ColorF::rgb(241, 245, 249)
-        } else {
-            ColorF::rgb(15, 23, 42)
-        };
-        let seg_off = if dark {
-            ColorF::rgba(51, 65, 85, 160)
-        } else {
-            ColorF::rgba(203, 213, 225, 210)
-        };
+        // Exact companion.css .sys-monitor palette (#101624 bg, #38bdf8 border, #7dd3fc labels)
+        let bg = ColorF::rgb(16, 22, 36);
+        let border = ColorF::rgb(56, 189, 248);
+        let shadow = ColorF::rgba(0, 0, 0, 148);
+        let lbl_col = ColorF::rgb(125, 211, 252);
+        let val_col = ColorF::rgb(226, 232, 240);
+        let seg_off = ColorF::rgb(30, 41, 59);
 
         let cx = margin;
         let cy = margin;

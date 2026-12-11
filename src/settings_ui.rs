@@ -1,5 +1,7 @@
 //! Pure-Rust lazy-created Settings Control Panel window using Win32 + egui 0.34 + egui_software_backend.
-//! Completely destroyed on close so 0 bytes of UI/texture RAM remain in idle.
+//! Matches the exact Telegram Day / Night (Vaban VPN Panel) design system from v1.8.2:
+//! flat 16px cards, pill sidebar navigation with vector icons, animated Telegram pill switches,
+//! capsule buttons, dark Windows 11 titlebar, and zero RAM retained when closed.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,22 +10,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use egui::{
-    Color32, ColorImage, Context, Event, FontData, FontDefinitions, FontFamily, Key, Modifiers,
-    PointerButton, Pos2, RawInput, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
-    Visuals,
+    Align, Color32, ColorImage, Context, CornerRadius, Event, FontData, FontDefinitions, FontFamily,
+    Key, Layout, Margin, Modifiers, PointerButton, Pos2, RawInput, Rect, RichText, Sense,
+    Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, Visuals,
 };
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, LoadCursorW,
     LoadIconW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, CS_DBLCLKS,
@@ -45,6 +46,82 @@ use crate::updater::{self, UpdateInfo};
 
 const SETTINGS_CLASS: windows::core::PCWSTR = w!("PixelPalNativeSettings");
 const SETTINGS_TIMER_ID: usize = 42;
+
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    bg: Color32,
+    surface: Color32,
+    surface_sunken: Color32,
+    surface_hover: Color32,
+    border: Color32,
+    border_control: Color32,
+    ink: Color32,
+    ink_secondary: Color32,
+    ink_muted: Color32,
+    primary: Color32,
+    primary_hover: Color32,
+    accent: Color32,
+    accent_soft: Color32,
+    field_bg: Color32,
+    field_bg_hover: Color32,
+    success: Color32,
+    success_soft: Color32,
+    danger: Color32,
+    danger_soft: Color32,
+}
+
+impl Palette {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark: true,
+                bg: Color32::from_rgb(0x15, 0x1e, 0x27),
+                surface: Color32::from_rgb(0x1d, 0x27, 0x33),
+                surface_sunken: Color32::from_rgb(0x18, 0x21, 0x2b),
+                surface_hover: Color32::from_rgb(0x23, 0x2e, 0x3c),
+                border: Color32::from_rgb(0x28, 0x34, 0x42),
+                border_control: Color32::from_rgb(0x5d, 0x6c, 0x7b),
+                ink: Color32::from_rgb(0xf5, 0xf6, 0xf7),
+                ink_secondary: Color32::from_rgb(0xaa, 0xb6, 0xc2),
+                ink_muted: Color32::from_rgb(0x85, 0x93, 0xa1),
+                primary: Color32::from_rgb(0x50, 0xa8, 0xeb),
+                primary_hover: Color32::from_rgb(0x64, 0xb5, 0xef),
+                accent: Color32::from_rgb(0x50, 0xa8, 0xeb),
+                accent_soft: Color32::from_rgb(0x1f, 0x3a, 0x52),
+                field_bg: Color32::from_rgb(0x2b, 0x36, 0x43),
+                field_bg_hover: Color32::from_rgb(0x33, 0x40, 0x4f),
+                success: Color32::from_rgb(0x5f, 0xc9, 0x7c),
+                success_soft: Color32::from_rgb(0x18, 0x31, 0x26),
+                danger: Color32::from_rgb(0xee, 0x68, 0x6f),
+                danger_soft: Color32::from_rgb(0x3a, 0x1f, 0x26),
+            }
+        } else {
+            Self {
+                dark: false,
+                bg: Color32::from_rgb(0xf0, 0xf2, 0xf5),
+                surface: Color32::from_rgb(0xff, 0xff, 0xff),
+                surface_sunken: Color32::from_rgb(0xf4, 0xf4, 0xf5),
+                surface_hover: Color32::from_rgb(0xf2, 0xf3, 0xf5),
+                border: Color32::from_rgb(0xe7, 0xe8, 0xec),
+                border_control: Color32::from_rgb(0xa2, 0xac, 0xb4),
+                ink: Color32::from_rgb(0x00, 0x00, 0x00),
+                ink_secondary: Color32::from_rgb(0x5e, 0x62, 0x66),
+                ink_muted: Color32::from_rgb(0x70, 0x75, 0x79),
+                primary: Color32::from_rgb(0x33, 0x90, 0xec),
+                primary_hover: Color32::from_rgb(0x2a, 0x82, 0xd9),
+                accent: Color32::from_rgb(0x33, 0x90, 0xec),
+                accent_soft: Color32::from_rgb(0xe8, 0xf2, 0xfd),
+                field_bg: Color32::from_rgb(0xec, 0xed, 0xef),
+                field_bg_hover: Color32::from_rgb(0xe2, 0xe4, 0xe8),
+                success: Color32::from_rgb(0x1f, 0x8a, 0x3c),
+                success_soft: Color32::from_rgb(0xe6, 0xf5, 0xea),
+                danger: Color32::from_rgb(0xe5, 0x39, 0x35),
+                danger_soft: Color32::from_rgb(0xfd, 0xec, 0xec),
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -80,6 +157,28 @@ enum RecordingHotkey {
     Full,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnKind {
+    Primary,
+    Secondary,
+    Danger,
+    DangerSoft,
+}
+
+#[derive(Clone, Copy)]
+enum NavIcon {
+    Skins,
+    Breaks,
+    Notifications,
+    Screenshots,
+    System,
+    Monitor,
+    Achievements,
+    Updates,
+    Theme,
+    Lang,
+}
+
 struct SettingsWindow {
     hwnd: HWND,
     bus: EventBus,
@@ -93,6 +192,7 @@ struct SettingsWindow {
     width: usize,
     height: usize,
     dpi_scale: f32,
+    last_dark_titlebar: Option<bool>,
     start_time: Instant,
     pending_events: Vec<Event>,
     cursor_pos: Pos2,
@@ -111,7 +211,7 @@ struct SettingsWindow {
     studio_stage: PixelStage,
     studio_errors: Vec<String>,
     studio_warnings: Vec<String>,
-    delete_confirm_skin: Option<(String, String)>, // (id, name)
+    delete_confirm_skin: Option<(String, String)>,
     ignored_apps_text: String,
     local_drives: Vec<String>,
     last_metrics: Option<SysMetricsPayload>,
@@ -132,10 +232,6 @@ struct UpdateUiStatus {
 thread_local! {
     static SETTINGS_WIN: RefCell<Option<Box<SettingsWindow>>> = const { RefCell::new(None) };
     static SETTINGS_CLASS_REG: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub fn is_open() -> bool {
-    SETTINGS_WIN.with(|c| c.borrow().is_some())
 }
 
 pub fn push_sys_metrics(m: &SysMetricsPayload) {
@@ -175,6 +271,18 @@ pub fn reload_skins() {
             }
         }
     });
+}
+
+fn apply_dwm_dark_titlebar(hwnd: HWND, dark: bool) {
+    let val: BOOL = if dark { BOOL(1) } else { BOOL(0) };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &val as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
 }
 
 pub fn open_or_focus(
@@ -219,7 +327,8 @@ pub fn open_or_focus(
 
         SETTINGS_CLASS_REG.with(|reg| {
             if !*reg.borrow() {
-                let hicon = LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
+                let hicon =
+                    LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
                 let wc = WNDCLASSW {
                     style: CS_DBLCLKS,
                     lpfnWndProc: Some(settings_wnd_proc),
@@ -247,8 +356,8 @@ pub fn open_or_focus(
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            960,
-            720,
+            1160,
+            840,
             None,
             None,
             hinst,
@@ -259,6 +368,19 @@ pub fn open_or_focus(
 
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        // Match v1.8.2 logical dimensions (~920x670 logical) scaled cleanly for current monitor DPI
+        let init_w = (940.0 * dpi_scale).round() as i32;
+        let init_h = (680.0 * dpi_scale).round() as i32;
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            init_w,
+            init_h,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
 
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -290,10 +412,11 @@ pub fn open_or_focus(
             force_metrics_flag,
             ctx,
             sw,
-            fb: vec![[20, 24, 34, 255]; w * h],
+            fb: vec![[39, 30, 21, 255]; w * h],
             width: w,
             height: h,
             dpi_scale,
+            last_dark_titlebar: None,
             start_time: Instant::now(),
             pending_events: Vec::new(),
             cursor_pos: Pos2::ZERO,
@@ -326,7 +449,7 @@ pub fn open_or_focus(
             *c.borrow_mut() = Some(win);
         });
 
-        let _ = SetTimer(hwnd, SETTINGS_TIMER_ID, 60, None);
+        let _ = SetTimer(hwnd, SETTINGS_TIMER_ID, 55, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
@@ -371,6 +494,321 @@ fn install_windows_fonts(ctx: &Context) {
             .insert(0, "consola".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+// ============================================================================
+// Crisp Vector Icons (matching settings.html Lucide/Telegram SVG icons)
+// ============================================================================
+fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.5, color);
+    match icon {
+        NavIcon::Skins => {
+            // Smile / face icon
+            p.circle_stroke(c, 6.5, s);
+            p.circle_filled(Pos2::new(c.x - 2.3, c.y - 1.5), 1.1, color);
+            p.circle_filled(Pos2::new(c.x + 2.3, c.y - 1.5), 1.1, color);
+            p.line_segment([Pos2::new(c.x - 2.6, c.y + 2.0), Pos2::new(c.x, c.y + 3.2)], s);
+            p.line_segment([Pos2::new(c.x, c.y + 3.2), Pos2::new(c.x + 2.6, c.y + 2.0)], s);
+        }
+        NavIcon::Breaks => {
+            // Clock
+            p.circle_stroke(c, 6.5, s);
+            p.line_segment([c, Pos2::new(c.x, c.y - 3.6)], s);
+            p.line_segment([c, Pos2::new(c.x + 2.8, c.y + 1.4)], s);
+        }
+        NavIcon::Notifications => {
+            // Bell
+            p.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x, c.y - 0.8), Vec2::new(9.5, 9.0)),
+                CornerRadius { nw: 5, ne: 5, sw: 1, se: 1 },
+                s,
+                StrokeKind::Inside,
+            );
+            p.line_segment([Pos2::new(c.x - 6.0, c.y + 3.8), Pos2::new(c.x + 6.0, c.y + 3.8)], s);
+            p.line_segment([Pos2::new(c.x - 1.6, c.y + 6.0), Pos2::new(c.x + 1.6, c.y + 6.0)], s);
+        }
+        NavIcon::Screenshots => {
+            // Crop / viewfinder frame
+            let r = Rect::from_center_size(c, Vec2::new(12.5, 10.0));
+            p.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.circle_stroke(c, 2.3, s);
+        }
+        NavIcon::System => {
+            // Monitor
+            let r = Rect::from_center_size(Pos2::new(c.x, c.y - 1.4), Vec2::new(13.0, 9.0));
+            p.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.line_segment([Pos2::new(c.x, c.y + 3.1), Pos2::new(c.x, c.y + 6.0)], s);
+            p.line_segment([Pos2::new(c.x - 3.5, c.y + 6.0), Pos2::new(c.x + 3.5, c.y + 6.0)], s);
+        }
+        NavIcon::Monitor => {
+            // Activity heartbeat wave
+            let pts = [
+                Pos2::new(c.x - 6.5, c.y),
+                Pos2::new(c.x - 3.5, c.y),
+                Pos2::new(c.x - 1.5, c.y - 5.2),
+                Pos2::new(c.x + 1.5, c.y + 5.2),
+                Pos2::new(c.x + 3.5, c.y),
+                Pos2::new(c.x + 6.5, c.y),
+            ];
+            p.add(Shape::line(pts.to_vec(), s));
+        }
+        NavIcon::Achievements => {
+            // Medal / star
+            p.circle_stroke(Pos2::new(c.x, c.y - 1.6), 4.6, s);
+            p.line_segment([Pos2::new(c.x - 2.4, c.y + 2.4), Pos2::new(c.x - 3.6, c.y + 6.5)], s);
+            p.line_segment([Pos2::new(c.x + 2.4, c.y + 2.4), Pos2::new(c.x + 3.6, c.y + 6.5)], s);
+        }
+        NavIcon::Updates => {
+            // Download arrow + tray
+            p.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 2.2)], s);
+            p.line_segment([Pos2::new(c.x - 3.0, c.y - 0.6), Pos2::new(c.x, c.y + 2.5)], s);
+            p.line_segment([Pos2::new(c.x + 3.0, c.y - 0.6), Pos2::new(c.x, c.y + 2.5)], s);
+            p.line_segment([Pos2::new(c.x - 5.5, c.y + 5.5), Pos2::new(c.x + 5.5, c.y + 5.5)], s);
+        }
+        NavIcon::Theme => {
+            // Half-moon / sun ring
+            p.circle_stroke(c, 5.5, s);
+            p.circle_filled(Pos2::new(c.x + 1.6, c.y), 2.4, color);
+        }
+        NavIcon::Lang => {
+            // Globe
+            p.circle_stroke(c, 6.0, s);
+            p.line_segment([Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)], s);
+            p.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)], s);
+        }
+    }
+}
+
+// ============================================================================
+// Exact Telegram / Vaban VPN Custom Widgets
+// ============================================================================
+fn tg_switch(ui: &mut egui::Ui, pal: Palette, on: &mut bool) -> bool {
+    let desired = Vec2::new(40.0, 24.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let p = ui.painter();
+
+    let track_bg = if *on { pal.accent } else { pal.surface_sunken };
+    let track_border = if *on {
+        pal.accent
+    } else if resp.hovered() {
+        pal.ink_muted
+    } else {
+        pal.border_control
+    };
+    p.rect_filled(rect, CornerRadius::same(12), track_bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.5, track_border),
+        StrokeKind::Inside,
+    );
+
+    let radius = 6.5 + 2.5 * how_on;
+    let cx = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), how_on);
+    let knob_col = if *on { Color32::WHITE } else { pal.ink_secondary };
+    p.circle_filled(Pos2::new(cx, rect.center().y), radius, knob_col);
+
+    resp.changed()
+}
+
+fn tg_switch_row(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    title: &str,
+    desc: &str,
+    on: &mut bool,
+    top_border: bool,
+) -> bool {
+    if top_border {
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep_rect, 0.0, pal.border);
+    }
+    let mut changed = false;
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - 54.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.label(RichText::new(title).size(14.0).color(pal.ink));
+                if !desc.is_empty() {
+                    ui.add_space(1.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(desc).size(12.0).color(pal.ink_muted))
+                            .wrap(),
+                    );
+                }
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if tg_switch(ui, pal, on) {
+                changed = true;
+            }
+        });
+    });
+    ui.add_space(10.0);
+    changed
+}
+
+fn tg_capsule_btn(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+) -> egui::Response {
+    let (bg, bg_hover, fg) = match kind {
+        BtnKind::Primary => (pal.primary, pal.primary_hover, Color32::WHITE),
+        BtnKind::Secondary => (pal.field_bg, pal.field_bg_hover, pal.ink),
+        BtnKind::Danger => (pal.danger, pal.danger, Color32::WHITE),
+        BtnKind::DangerSoft => (pal.danger_soft, pal.danger_soft, pal.danger),
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(13.5),
+        fg,
+    );
+    let desired = Vec2::new((galley.size().x + 32.0).max(88.0), 34.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let fill = if !enabled {
+        bg.gamma_multiply(0.45)
+    } else if resp.hovered() {
+        bg_hover
+    } else {
+        bg
+    };
+    let text_col = if enabled { fg } else { fg.gamma_multiply(0.55) };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(17), fill);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        text_col,
+    );
+    resp
+}
+
+fn tg_slider_row_u32(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    label: &str,
+    val: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    unit: &str,
+) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new(label).size(13.5).color(pal.ink_secondary));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let slider_w = (ui.available_width() - 74.0).max(120.0);
+        ui.spacing_mut().slider_width = slider_w;
+        changed |= ui
+            .add(egui::Slider::new(val, range).show_value(false))
+            .changed();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{val} {unit}"))
+                    .size(13.0)
+                    .strong()
+                    .color(pal.accent),
+            );
+        });
+    });
+    ui.add_space(12.0);
+    changed
+}
+
+fn tg_slider_row_f64(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    label: &str,
+    val: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    display: String,
+) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new(label).size(13.5).color(pal.ink_secondary));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let slider_w = (ui.available_width() - 74.0).max(120.0);
+        ui.spacing_mut().slider_width = slider_w;
+        changed |= ui
+            .add(egui::Slider::new(val, range).step_by(step).show_value(false))
+            .changed();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(display)
+                    .size(13.0)
+                    .strong()
+                    .color(pal.accent),
+            );
+        });
+    });
+    ui.add_space(12.0);
+    changed
+}
+
+fn tg_card(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    title: &str,
+    subtitle: &str,
+    header_actions: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let outer_w = ui.available_width();
+    egui::Frame::NONE
+        .fill(pal.surface)
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin {
+            left: 20,
+            right: 20,
+            top: 16,
+            bottom: 18,
+        })
+        .show(ui, |ui| {
+            ui.set_width((outer_w - 40.0).max(200.0));
+            if !title.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(15.0).strong().color(pal.accent));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        header_actions(ui);
+                    });
+                });
+                if !subtitle.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle).size(12.5).color(pal.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(12.0);
+            }
+            body(ui);
+        });
+    ui.add_space(16.0);
+}
+
+fn tg_page_header(ui: &mut egui::Ui, pal: Palette, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).size(22.0).strong().color(pal.ink));
+    if !subtitle.is_empty() {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(subtitle).size(13.5).color(pal.ink_muted)).wrap());
+    }
+    ui.add_space(18.0);
 }
 
 impl SettingsWindow {
@@ -424,8 +862,8 @@ impl SettingsWindow {
         let mut stage = PixelStage::new();
         let st = RenderState::default();
         render_skin(&mut stage, &compiled, &st);
-        let rgba = stage.to_rgba_scaled(90, 79);
-        let img = ColorImage::from_rgba_unmultiplied([90, 79], &rgba);
+        let rgba = stage.to_rgba_scaled(114, 100);
+        let img = ColorImage::from_rgba_unmultiplied([114, 100], &rgba);
         let tex = self
             .ctx
             .load_texture(format!("skin_{}", rec.id), img, TextureOptions::NEAREST);
@@ -433,8 +871,8 @@ impl SettingsWindow {
         tex
     }
 
-    fn ensure_acc_thumb(&mut self, acc_id: &str) -> TextureHandle {
-        let key = format!("{}_{}", self.settings.active_skin_id, acc_id);
+    fn ensure_acc_thumb(&mut self, acc_id: &str, unlocked: bool) -> TextureHandle {
+        let key = format!("{}_{}_{}", self.settings.active_skin_id, acc_id, unlocked);
         if let Some(h) = self.acc_thumbs.get(&key) {
             return h.clone();
         }
@@ -451,8 +889,18 @@ impl SettingsWindow {
         st.equipped_accessory = Some(acc_id.to_string());
         st.mood = CompanionMood::Happy;
         render_skin(&mut stage, &compiled, &st);
-        let rgba = stage.to_rgba_scaled(86, 76);
-        let img = ColorImage::from_rgba_unmultiplied([86, 76], &rgba);
+        let mut rgba = stage.to_rgba_scaled(62, 56);
+        if !unlocked {
+            // Subtle grayscale + dimmed alpha matching `.ach-card:not(.unlocked) .ach-preview`
+            for px in rgba.chunks_exact_mut(4) {
+                let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
+                px[0] = ((px[0] as u16 + lum as u16 * 3) / 4) as u8;
+                px[1] = ((px[1] as u16 + lum as u16 * 3) / 4) as u8;
+                px[2] = ((px[2] as u16 + lum as u16 * 3) / 4) as u8;
+                px[3] = ((px[3] as u32 * 150) / 255) as u8;
+            }
+        }
+        let img = ColorImage::from_rgba_unmultiplied([62, 56], &rgba);
         let tex = self
             .ctx
             .load_texture(format!("acc_{key}"), img, TextureOptions::NEAREST);
@@ -470,8 +918,8 @@ impl SettingsWindow {
         st.vfx_time = t;
         st.bob_y = (t * 2.5).sin() * 2.0;
         render_skin(&mut self.studio_stage, comp, &st);
-        let rgba = self.studio_stage.to_rgba_scaled(135, 118);
-        let img = ColorImage::from_rgba_unmultiplied([135, 118], &rgba);
+        let rgba = self.studio_stage.to_rgba_scaled(180, 158);
+        let img = ColorImage::from_rgba_unmultiplied([180, 158], &rgba);
         match self.studio_tex {
             Some(ref mut h) => h.set(img, TextureOptions::NEAREST),
             None => {
@@ -493,21 +941,31 @@ impl SettingsWindow {
         }
 
         let dark = self.is_dark();
-        let mut vis = if dark { Visuals::dark() } else { Visuals::light() };
-        if dark {
-            vis.panel_fill = Color32::from_rgb(15, 21, 34);
-            vis.window_fill = Color32::from_rgb(15, 21, 34);
-            vis.extreme_bg_color = Color32::from_rgb(10, 15, 26);
-            vis.override_text_color = Some(Color32::from_rgb(236, 242, 249));
-            vis.widgets.noninteractive.bg_fill = Color32::from_rgb(22, 31, 48);
-            vis.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-            vis.widgets.hovered.bg_fill = Color32::from_rgb(43, 58, 82);
-            vis.selection.bg_fill = Color32::from_rgb(14, 165, 233);
-        } else {
-            vis.panel_fill = Color32::from_rgb(245, 247, 251);
-            vis.window_fill = Color32::from_rgb(245, 247, 251);
-            vis.selection.bg_fill = Color32::from_rgb(2, 132, 199);
+        if self.last_dark_titlebar != Some(dark) {
+            apply_dwm_dark_titlebar(self.hwnd, dark);
+            self.last_dark_titlebar = Some(dark);
         }
+        let pal = Palette::for_mode(dark);
+
+        let mut vis = if dark { Visuals::dark() } else { Visuals::light() };
+        vis.panel_fill = pal.bg;
+        vis.window_fill = pal.surface;
+        vis.extreme_bg_color = pal.field_bg;
+        vis.override_text_color = Some(pal.ink);
+        vis.selection.bg_fill = pal.accent;
+        vis.selection.stroke = Stroke::new(1.0, pal.accent);
+        vis.widgets.noninteractive.bg_fill = pal.surface;
+        vis.widgets.noninteractive.bg_stroke = Stroke::NONE;
+        vis.widgets.inactive.bg_fill = pal.field_bg;
+        vis.widgets.inactive.bg_stroke = Stroke::NONE;
+        vis.widgets.inactive.corner_radius = CornerRadius::same(10);
+        vis.widgets.hovered.bg_fill = pal.field_bg_hover;
+        vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+        vis.widgets.hovered.corner_radius = CornerRadius::same(10);
+        vis.widgets.active.bg_fill = pal.accent;
+        vis.widgets.active.bg_stroke = Stroke::NONE;
+        vis.widgets.active.corner_radius = CornerRadius::same(10);
+        vis.slider_trailing_fill = true;
         self.ctx.set_visuals(vis);
 
         let logical_w = self.width as f32 / self.dpi_scale;
@@ -527,10 +985,10 @@ impl SettingsWindow {
 
         let ctx = self.ctx.clone();
         let out = ctx.run_ui(raw, |ui| {
-            self.build_ui(ui);
+            self.build_ui(ui, pal);
         });
 
-        let bg = if dark { [34, 21, 15, 255] } else { [251, 247, 245, 255] };
+        let bg = [pal.bg.b(), pal.bg.g(), pal.bg.r(), 255];
         self.fb.fill(bg);
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let mut buf_ref = BufferMutRef::new(&mut self.fb, self.width, self.height);
@@ -539,256 +997,458 @@ impl SettingsWindow {
         self.dirty = false;
     }
 
-    fn build_ui(&mut self, ui: &mut egui::Ui) {
+    fn build_ui(&mut self, ui: &mut egui::Ui, pal: Palette) {
         let lang = self.lang();
-        let dark = self.is_dark();
 
-        // Sidebar
-        egui::Panel::left("nav_panel")
+        // ====================================================================
+        // AppSidebar (236px, --surface, flat, pill nav items with vector icons)
+        // ====================================================================
+        egui::Panel::left("tg_sidebar")
             .resizable(false)
-            .exact_size(196.0)
+            .exact_size(236.0)
+            .frame(egui::Frame::NONE.fill(pal.surface))
             .show_inside(ui, |ui| {
-                ui.add_space(10.0);
-                ui.heading(RichText::new("Pixel Pal").strong().size(18.0));
-                ui.label(
-                    RichText::new(i18n::tr(lang, "Панель управления", "Control Panel"))
-                        .weak()
-                        .size(11.5),
-                );
-                ui.add_space(12.0);
-
-                let nav_items = [
-                    (SettingsTab::Skins, i18n::tr(lang, "Скины и промпт", "Skins & Prompt")),
-                    (SettingsTab::Breaks, i18n::tr(lang, "Перерывы", "Break Reminders")),
-                    (SettingsTab::Notifications, i18n::tr(lang, "Уведомления", "Notifications")),
-                    (SettingsTab::Screenshots, i18n::tr(lang, "Скриншоты", "Screenshots")),
-                    (SettingsTab::System, i18n::tr(lang, "Экран и система", "Display & System")),
-                    (SettingsTab::Monitor, i18n::tr(lang, "Мониторинг ПК", "PC Monitor")),
-                    (SettingsTab::Achievements, i18n::tr(lang, "Ачивки и фишки", "Achievements")),
-                    (SettingsTab::Updates, i18n::tr(lang, "Обновления", "Updates")),
-                ];
-
-                for (t, lbl) in nav_items {
-                    let selected = self.tab == t;
-                    let btn = egui::Button::new(
-                        RichText::new(lbl)
-                            .size(13.0)
-                            .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
-                    )
-                    .min_size(Vec2::new(178.0, 30.0))
-                    .fill(if selected {
-                        Color32::from_rgb(14, 165, 233)
-                    } else {
-                        Color32::TRANSPARENT
-                    });
-                    if ui.add(btn).clicked() {
-                        self.tab = t;
-                        self.recording_hotkey = RecordingHotkey::None;
-                        self.sync_preview_flag();
-                    }
-                    ui.add_space(2.0);
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(8.0);
-                    let mut dnd = self.settings.dnd;
-                    if ui
-                        .checkbox(&mut dnd, i18n::tr(lang, "Не беспокоить", "Do Not Disturb"))
-                        .changed()
-                    {
-                        self.settings.dnd = dnd;
-                        self.commit_settings();
-                    }
-                    ui.add_space(4.0);
-                    let theme_lbl = match self.settings.theme.as_str() {
-                        "dark" => i18n::tr(lang, "Тема: тёмная", "Theme: Dark"),
-                        "light" => i18n::tr(lang, "Тема: светлая", "Theme: Light"),
-                        _ => i18n::tr(lang, "Тема: система", "Theme: System"),
-                    };
-                    if ui.add(egui::Button::new(theme_lbl).min_size(Vec2::new(178.0, 26.0))).clicked() {
-                        self.settings.theme = match self.settings.theme.as_str() {
-                            "system" => "dark".to_string(),
-                            "dark" => "light".to_string(),
-                            _ => "system".to_string(),
-                        };
-                        self.commit_settings();
-                    }
-                    ui.add_space(3.0);
-                    let lang_lbl = i18n::tr(lang, "Язык: Русский", "Language: English");
-                    if ui.add(egui::Button::new(lang_lbl).min_size(Vec2::new(178.0, 26.0))).clicked() {
-                        self.settings.language = if self.settings.language == "en" {
-                            "ru".to_string()
-                        } else {
-                            "en".to_string()
-                        };
-                        self.commit_settings();
-                    }
-                    ui.separator();
-                });
-            });
-
-        // Main content area
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            // Toast banner
-            if let Some((ref msg, exp)) = self.toast {
-                if Instant::now() < exp {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(14, 165, 233))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(Color32::WHITE).strong());
+                // Brand header (64px)
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 14,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // 32x32 accent-soft rounded brand logo
+                            let (logo_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::hover());
+                            let lp = ui.painter();
+                            lp.rect_filled(logo_rect, CornerRadius::same(8), pal.accent_soft);
+                            // Mini crisp pixel companion glyph
+                            let c = logo_rect.center();
+                            lp.rect_filled(
+                                Rect::from_center_size(c, Vec2::new(14.0, 11.0)),
+                                CornerRadius::same(2),
+                                pal.accent,
+                            );
+                            lp.rect_filled(
+                                Rect::from_center_size(Pos2::new(c.x - 3.0, c.y - 1.0), Vec2::new(2.5, 3.0)),
+                                0.0,
+                                pal.surface,
+                            );
+                            lp.rect_filled(
+                                Rect::from_center_size(Pos2::new(c.x + 3.0, c.y - 1.0), Vec2::new(2.5, 3.0)),
+                                0.0,
+                                pal.surface,
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Pixel Pal").size(15.0).strong().color(pal.ink));
+                                ui.label(
+                                    RichText::new(i18n::tr(lang, "Панель управления", "Control Panel"))
+                                        .size(12.0)
+                                        .color(pal.ink_muted),
+                                );
+                            });
                         });
-                    ui.add_space(6.0);
-                } else {
-                    self.toast = None;
-                }
-            }
+                    });
 
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(6.0);
-                match self.tab {
-                    SettingsTab::Skins => self.ui_skins_tab(ui, lang, dark),
-                    SettingsTab::Breaks => self.ui_breaks_tab(ui, lang),
-                    SettingsTab::Notifications => self.ui_notifications_tab(ui, lang),
-                    SettingsTab::Screenshots => self.ui_screenshots_tab(ui, lang),
-                    SettingsTab::System => self.ui_system_tab(ui, lang),
-                    SettingsTab::Monitor => self.ui_monitor_tab(ui, lang, dark),
-                    SettingsTab::Achievements => self.ui_achievements_tab(ui, lang, dark),
-                    SettingsTab::Updates => self.ui_updates_tab(ui, lang),
-                }
-                ui.add_space(16.0);
-            });
-        });
-    }
+                // Navigation pills
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .show(ui, |ui| {
+                        let nav_items = [
+                            (SettingsTab::Skins, NavIcon::Skins, i18n::tr(lang, "Скины и промпт", "Skins & Prompt")),
+                            (SettingsTab::Breaks, NavIcon::Breaks, i18n::tr(lang, "Перерывы", "Break Reminders")),
+                            (SettingsTab::Notifications, NavIcon::Notifications, i18n::tr(lang, "Уведомления", "Notifications")),
+                            (SettingsTab::Screenshots, NavIcon::Screenshots, i18n::tr(lang, "Скриншоты", "Screenshots")),
+                            (SettingsTab::System, NavIcon::System, i18n::tr(lang, "Экран и система", "Display & System")),
+                            (SettingsTab::Monitor, NavIcon::Monitor, i18n::tr(lang, "Мониторинг ПК", "PC Monitor")),
+                            (SettingsTab::Achievements, NavIcon::Achievements, i18n::tr(lang, "Ачивки и фишки", "Achievements & Extras")),
+                            (SettingsTab::Updates, NavIcon::Updates, i18n::tr(lang, "Обновления", "Updates")),
+                        ];
+                        for (t, icon, lbl) in nav_items {
+                            let active = self.tab == t;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(212.0, 36.0), Sense::click());
+                            let fill = if active {
+                                pal.accent_soft
+                            } else if resp.hovered() {
+                                pal.field_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if active {
+                                pal.accent
+                            } else if resp.hovered() {
+                                pal.ink
+                            } else {
+                                pal.ink_secondary
+                            };
+                            let p = ui.painter();
+                            if fill != Color32::TRANSPARENT {
+                                p.rect_filled(rect, CornerRadius::same(18), fill);
+                            }
+                            let icon_rect = Rect::from_center_size(
+                                Pos2::new(rect.left() + 21.0, rect.center().y),
+                                Vec2::new(16.0, 16.0),
+                            );
+                            draw_nav_icon(p, icon_rect, icon, fg);
+                            p.text(
+                                Pos2::new(rect.left() + 39.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                lbl,
+                                egui::FontId::proportional(14.0),
+                                fg,
+                            );
+                            if resp.clicked() {
+                                self.tab = t;
+                                self.recording_hotkey = RecordingHotkey::None;
+                                self.sync_preview_flag();
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
 
-    fn card<R>(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui) -> R) {
-        let dark = ui.visuals().dark_mode;
-        let fill = if dark {
-            Color32::from_rgb(20, 29, 46)
-        } else {
-            Color32::WHITE
-        };
-        let border = if dark {
-            Color32::from_rgb(44, 60, 88)
-        } else {
-            Color32::from_rgb(203, 213, 225)
-        };
-        egui::Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if !title.is_empty() {
-                    ui.label(RichText::new(title).strong().size(14.0));
-                    ui.add_space(8.0);
-                }
-                add_contents(ui);
-            });
-        ui.add_space(10.0);
-    }
-
-    fn ui_skins_tab(&mut self, ui: &mut egui::Ui, lang: Lang, dark: bool) {
-        ui.heading(i18n::tr(lang, "Скины", "Skins"));
-        ui.label(RichText::new(i18n::tr(
-            lang,
-            "Выбери персонажа или создай нового через любую нейросеть по готовому промпту.",
-            "Pick a character or generate a brand-new one with any AI using the built-in prompt.",
-        )).weak());
-        ui.add_space(10.0);
-
-        // Delete confirmation bar if active
-        if let Some((del_id, del_name)) = self.delete_confirm_skin.clone() {
-            Self::card(ui, i18n::tr(lang, "Удалить скин?", "Delete skin?"), |ui| {
-                ui.label(match lang {
-                    Lang::Ru => format!("Скин «{del_name}» будет удалён без возможности восстановления."),
-                    Lang::En => format!("Skin \"{del_name}\" will be permanently deleted."),
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new(i18n::tr(lang, "Удалить", "Delete")).color(Color32::WHITE)).fill(Color32::from_rgb(220, 38, 38)))
-                        .clicked()
-                    {
-                        if storage::delete_custom_skin(&del_id).is_ok() {
-                            if self.settings.active_skin_id == del_id {
-                                self.settings.active_skin_id = "clawd".to_string();
+                // Sidebar footer (border-top 1px, DND pill switch, Theme, Language)
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 12,
+                            right: 12,
+                            top: 10,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            // Language row
+                            let lang_lbl = i18n::tr(lang, "Язык: Русский", "Language: English");
+                            if sidebar_footer_btn(ui, pal, NavIcon::Lang, lang_lbl) {
+                                self.settings.language = if self.settings.language == "en" {
+                                    "ru".to_string()
+                                } else {
+                                    "en".to_string()
+                                };
                                 self.commit_settings();
                             }
-                            self.skins = load_all_skins();
-                            self.skin_thumbs.clear();
-                            self.bus.send(AppEvent::SkinsUpdated);
-                            self.set_toast(i18n::tr(lang, "Скин удалён", "Skin deleted"));
-                        }
-                        self.delete_confirm_skin = None;
-                    }
-                    if ui.button(i18n::tr(lang, "Отмена", "Cancel")).clicked() {
-                        self.delete_confirm_skin = None;
-                    }
+                            ui.add_space(4.0);
+
+                            // Theme row
+                            let theme_lbl = match self.settings.theme.as_str() {
+                                "dark" => i18n::tr(lang, "Тема: тёмная", "Theme: Dark"),
+                                "light" => i18n::tr(lang, "Тема: светлая", "Theme: Light"),
+                                _ => i18n::tr(lang, "Тема: как в системе", "Theme: System"),
+                            };
+                            if sidebar_footer_btn(ui, pal, NavIcon::Theme, theme_lbl) {
+                                self.settings.theme = match self.settings.theme.as_str() {
+                                    "system" => "dark".to_string(),
+                                    "dark" => "light".to_string(),
+                                    _ => "system".to_string(),
+                                };
+                                self.commit_settings();
+                            }
+                            ui.add_space(6.0);
+
+                            // DND compact switch row
+                            let mut dnd = self.settings.dnd;
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(i18n::tr(lang, "Не беспокоить", "Do Not Disturb"))
+                                        .size(13.0)
+                                        .color(pal.ink_secondary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(6.0);
+                                    if tg_switch(ui, pal, &mut dnd) {
+                                        self.settings.dnd = dnd;
+                                        self.commit_settings();
+                                    }
+                                });
+                            });
+                            ui.add_space(10.0);
+
+                            let (sep_r, _) =
+                                ui.allocate_exact_size(Vec2::new(212.0, 1.0), Sense::hover());
+                            ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                        });
                 });
             });
+
+        // ====================================================================
+        // Content Area (--bg, generous padding 24px 28px)
+        // ====================================================================
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(pal.bg))
+            .show_inside(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 64.0).clamp(320.0, 760.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin {
+                                left: 26,
+                                right: 26,
+                                top: 22,
+                                bottom: 32,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                match self.tab {
+                                    SettingsTab::Skins => self.ui_skins_tab(ui, pal, lang),
+                                    SettingsTab::Breaks => self.ui_breaks_tab(ui, pal, lang),
+                                    SettingsTab::Notifications => {
+                                        self.ui_notifications_tab(ui, pal, lang)
+                                    }
+                                    SettingsTab::Screenshots => {
+                                        self.ui_screenshots_tab(ui, pal, lang)
+                                    }
+                                    SettingsTab::System => self.ui_system_tab(ui, pal, lang),
+                                    SettingsTab::Monitor => self.ui_monitor_tab(ui, pal, lang),
+                                    SettingsTab::Achievements => {
+                                        self.ui_achievements_tab(ui, pal, lang)
+                                    }
+                                    SettingsTab::Updates => self.ui_updates_tab(ui, pal, lang),
+                                }
+                            });
+                    });
+
+                // Floating pill toast bottom-right (matching .toast)
+                if let Some((ref msg, exp)) = self.toast {
+                    if Instant::now() < exp {
+                        let screen = ui.max_rect();
+                        let galley = ui.painter().layout_no_wrap(
+                            msg.clone(),
+                            egui::FontId::proportional(13.0),
+                            pal.ink,
+                        );
+                        let tw = galley.size().x + 32.0;
+                        let th = 36.0;
+                        let r = Rect::from_min_size(
+                            Pos2::new(screen.right() - tw - 24.0, screen.bottom() - th - 20.0),
+                            Vec2::new(tw, th),
+                        );
+                        let p = ui.painter();
+                        p.rect_filled(r, CornerRadius::same(18), pal.surface);
+                        p.rect_stroke(
+                            r,
+                            CornerRadius::same(18),
+                            Stroke::new(1.0, pal.border),
+                            StrokeKind::Inside,
+                        );
+                        p.text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(13.0),
+                            pal.ink,
+                        );
+                    } else {
+                        self.toast = None;
+                    }
+                }
+            });
+    }
+
+    // ========================================================================
+    // TAB 1: Skins & Prompt
+    // ========================================================================
+    fn ui_skins_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Скины", "Skins"),
+            i18n::tr(
+                lang,
+                "Выбери персонажа или создай нового через любую нейросеть по готовому промпту.",
+                "Pick a character or generate a brand-new one with any AI using the built-in prompt.",
+            ),
+        );
+
+        // Delete confirmation card if open
+        if let Some((del_id, del_name)) = self.delete_confirm_skin.clone() {
+            tg_card(
+                ui,
+                pal,
+                i18n::tr(lang, "Удалить скин?", "Delete skin?"),
+                "",
+                |_| {},
+                |ui| {
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!(
+                                "Скин «{del_name}» будет удалён без возможности восстановления."
+                            ),
+                            Lang::En => format!("Skin \"{del_name}\" will be permanently deleted."),
+                        })
+                        .color(pal.ink_secondary),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Удалить", "Delete"),
+                            BtnKind::Danger,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if storage::delete_custom_skin(&del_id).is_ok() {
+                                if self.settings.active_skin_id == del_id {
+                                    self.settings.active_skin_id = "clawd".to_string();
+                                    self.commit_settings();
+                                }
+                                self.skins = load_all_skins();
+                                self.skin_thumbs.clear();
+                                self.bus.send(AppEvent::SkinsUpdated);
+                                self.set_toast(i18n::tr(lang, "Скин удалён", "Skin deleted"));
+                            }
+                            self.delete_confirm_skin = None;
+                        }
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Отмена", "Cancel"),
+                            BtnKind::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.delete_confirm_skin = None;
+                        }
+                    });
+                },
+            );
         }
 
-        // Skin gallery grid (clean 4-column layout)
+        // 4-column flat skin cards (click whole card to activate; circular export/del buttons top-right)
         let skins_clone = self.skins.clone();
         let mut clicked_skin: Option<SkinRecord> = None;
         let mut export_skin: Option<SkinRecord> = None;
         let mut ask_delete: Option<(String, String)> = None;
 
-        egui::Grid::new("skins_gallery_grid")
-            .num_columns(4)
-            .spacing([10.0, 10.0])
+        let avail_w = ui.available_width();
+        let cols = ((avail_w + 12.0) / 162.0).floor().clamp(2.0, 4.0) as usize;
+        let card_w = ((avail_w - 12.0 * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+
+        egui::Grid::new("tg_skins_grid")
+            .num_columns(cols)
+            .spacing([12.0, 12.0])
             .show(ui, |ui| {
                 for (idx, rec) in skins_clone.iter().enumerate() {
                     let tex = self.ensure_skin_thumb(rec);
                     let active = self.settings.active_skin_id == rec.id;
-                    let bg = if dark { Color32::from_rgb(20, 29, 46) } else { Color32::WHITE };
-                    let border = if active {
-                        Stroke::new(2.0, Color32::from_rgb(14, 165, 233))
+
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(card_w, 174.0), Sense::click());
+                    let hovered = resp.hovered();
+
+                    // Top-right circular action buttons hit rects
+                    let exp_r = Rect::from_min_size(
+                        Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
+                        Vec2::new(26.0, 26.0),
+                    );
+                    let del_r = Rect::from_min_size(
+                        Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
+                        Vec2::new(26.0, 26.0),
+                    );
+                    let ptr_pos = ui.ctx().pointer_hover_pos();
+                    let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
+                    let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
+
+                    let bg = if active {
+                        pal.accent_soft
+                    } else if hovered {
+                        pal.surface_hover
                     } else {
-                        Stroke::new(1.0, if dark { Color32::from_rgb(44, 60, 88) } else { Color32::from_rgb(203, 213, 225) })
+                        pal.surface
                     };
-                    egui::Frame::NONE
-                        .fill(bg)
-                        .stroke(border)
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(114.0);
-                            ui.vertical_centered(|ui| {
-                                let img_btn = ui.add(
-                                    egui::Image::new((tex.id(), Vec2::new(82.0, 72.0)))
-                                        .sense(egui::Sense::click()),
-                                );
-                                ui.label(RichText::new(&rec.name).strong().size(12.0));
-                                ui.label(
-                                    RichText::new(if rec.builtin {
-                                        i18n::tr(lang, "Встроенный", "Built-in")
-                                    } else {
-                                        i18n::tr(lang, "Свой", "Custom")
-                                    })
-                                    .weak()
-                                    .size(10.5),
-                                );
-                                if img_btn.clicked() {
-                                    clicked_skin = Some(rec.clone());
-                                }
-                                ui.horizontal(|ui| {
-                                    if ui.small_button(if active { "✓" } else { i18n::tr(lang, "Выбрать", "Use") }).clicked() {
-                                        clicked_skin = Some(rec.clone());
-                                    }
-                                    if ui.small_button("↓").on_hover_text(i18n::tr(lang, "Экспорт .json", "Export .json")).clicked() {
-                                        export_skin = Some(rec.clone());
-                                    }
-                                    if !rec.builtin && ui.small_button("×").on_hover_text(i18n::tr(lang, "Удалить", "Delete")).clicked() {
-                                        ask_delete = Some((rec.id.clone(), rec.name.clone()));
-                                    }
-                                });
-                            });
-                        });
-                    if (idx + 1) % 4 == 0 {
+                    let p = ui.painter();
+                    p.rect_filled(rect, CornerRadius::same(16), bg);
+                    if active {
+                        p.rect_stroke(
+                            rect,
+                            CornerRadius::same(16),
+                            Stroke::new(2.0, pal.accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    // Sprite thumbnail centered
+                    let img_rect = Rect::from_center_size(
+                        Pos2::new(rect.center().x, rect.top() + 66.0),
+                        Vec2::new(114.0, 100.0),
+                    );
+                    p.image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+
+                    // Name + Meta
+                    p.text(
+                        Pos2::new(rect.center().x, rect.bottom() - 36.0),
+                        egui::Align2::CENTER_CENTER,
+                        &rec.name,
+                        egui::FontId::proportional(14.0),
+                        pal.ink,
+                    );
+                    let meta = if rec.builtin {
+                        i18n::tr(lang, "Встроенный", "Built-in")
+                    } else {
+                        i18n::tr(lang, "Пользовательский", "Custom")
+                    };
+                    p.text(
+                        Pos2::new(rect.center().x, rect.bottom() - 17.0),
+                        egui::Align2::CENTER_CENTER,
+                        meta,
+                        egui::FontId::proportional(11.5),
+                        pal.ink_muted,
+                    );
+
+                    // Circular Export button
+                    p.circle_filled(
+                        exp_r.center(),
+                        13.0,
+                        if over_exp { pal.accent } else { pal.field_bg },
+                    );
+                    p.text(
+                        exp_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "↓",
+                        egui::FontId::proportional(13.0),
+                        if over_exp { Color32::WHITE } else { pal.ink_secondary },
+                    );
+
+                    // Circular Delete button (custom skins only)
+                    if !rec.builtin {
+                        p.circle_filled(
+                            del_r.center(),
+                            13.0,
+                            if over_del { pal.danger } else { pal.danger_soft },
+                        );
+                        p.text(
+                            del_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            egui::FontId::proportional(14.0),
+                            if over_del { Color32::WHITE } else { pal.danger },
+                        );
+                    }
+
+                    if resp.clicked() {
+                        if over_exp {
+                            export_skin = Some(rec.clone());
+                        } else if over_del {
+                            ask_delete = Some((rec.id.clone(), rec.name.clone()));
+                        } else {
+                            clicked_skin = Some(rec.clone());
+                        }
+                    }
+
+                    if (idx + 1) % cols == 0 {
                         ui.end_row();
                     }
                 }
@@ -808,7 +1468,10 @@ impl SettingsWindow {
                 .save_file()
             {
                 if std::fs::write(&path, &rec.raw_json).is_ok() {
-                    self.set_toast(format!("Exported {}", rec.name));
+                    self.set_toast(match lang {
+                        Lang::Ru => format!("Скин «{}» выгружен в .json", rec.name),
+                        Lang::En => format!("Exported «{}» as .json", rec.name),
+                    });
                 }
             }
         }
@@ -816,121 +1479,249 @@ impl SettingsWindow {
             self.delete_confirm_skin = Some(d);
         }
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
-        // Skin Studio
-        Self::card(
+        // Studio Card (buttons in header right, 2-col body: JSON left, sunken preview right)
+        let mut do_copy_prompt = false;
+        let mut do_load_file = false;
+        let mut do_save_skin = false;
+        let mut json_changed = false;
+
+        tg_card(
             ui,
+            pal,
             i18n::tr(lang, "Создать или загрузить скин", "Create or Import Skin"),
+            i18n::tr(
+                lang,
+                "Скопируй промпт → отправь в нейросеть с описанием → вставь JSON ниже.",
+                "Copy the prompt → send it to an AI with your description → paste the JSON below.",
+            ),
             |ui| {
-                ui.label(RichText::new(i18n::tr(
-                    lang,
-                    "Скопируй промпт → отправь в нейросеть → вставь JSON ниже.",
-                    "Copy the prompt → send it to an AI → paste the JSON below.",
-                )).weak());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button(i18n::tr(lang, "Скопировать промпт", "Copy Prompt")).clicked() {
-                        if crate::watcher::set_clipboard_text(SKIN_PROMPT).is_ok() {
-                            self.set_toast(i18n::tr(lang, "Промпт скопирован в буфер обмена", "Prompt copied to clipboard"));
-                        }
-                    }
-                    if ui.button(i18n::tr(lang, "Загрузить .json", "Load .json")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("JSON", &["json"])
-                            .pick_file()
-                        {
-                            if let Ok(txt) = std::fs::read_to_string(path) {
-                                self.studio_json = txt;
-                                self.revalidate_studio();
-                            }
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    // Live preview on left
-                    ui.vertical(|ui| {
-                        if let Some(ref tex) = self.studio_tex {
-                            ui.image((tex.id(), Vec2::new(135.0, 118.0)));
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            for (lbl, m) in [
-                                (i18n::tr(lang, "Обыч", "Norm"), CompanionMood::Neutral),
-                                (i18n::tr(lang, "Рад", "Joy"), CompanionMood::Happy),
-                                (i18n::tr(lang, "Вау", "Wow"), CompanionMood::Excited),
-                                (i18n::tr(lang, "Злой", "Mad"), CompanionMood::Angry),
-                                (i18n::tr(lang, "Сон", "Zzz"), CompanionMood::Sleepy),
-                                ("♥", CompanionMood::Heart),
-                            ] {
-                                if ui.small_button(lbl).clicked() {
-                                    self.studio_mood = m;
-                                }
-                            }
-                        });
-                    });
-
-                    // JSON text box on right
-                    ui.vertical(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.studio_json)
-                                .desired_rows(7)
-                                .desired_width(ui.available_width())
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text(i18n::tr(
-                                    lang,
-                                    "Вставь сюда JSON скина...",
-                                    "Paste skin JSON here...",
-                                )),
-                        );
-                        if resp.changed() {
-                            self.revalidate_studio();
-                        }
-                    });
-                });
-
-                if !self.studio_errors.is_empty() {
-                    for e in self.studio_errors.iter().take(4) {
-                        ui.label(RichText::new(format!("✗ {e}")).color(Color32::from_rgb(239, 68, 68)).size(12.0));
-                    }
-                } else if !self.studio_json.trim().is_empty() {
-                    ui.label(
-                        RichText::new(i18n::tr(
-                            lang,
-                            "✓ Скин валиден и готов к сохранению.",
-                            "✓ Skin JSON is valid and ready to save.",
-                        ))
-                        .color(Color32::from_rgb(34, 197, 94)),
-                    );
-                }
-
-                ui.add_space(6.0);
-                let can_save = !self.studio_json.trim().is_empty() && self.studio_errors.is_empty();
-                if ui
-                    .add_enabled(
-                        can_save,
-                        egui::Button::new(i18n::tr(lang, "Сохранить и применить", "Save & Apply")),
-                    )
-                    .clicked()
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Загрузить .json", "Load .json"),
+                    BtnKind::Secondary,
+                    true,
+                )
+                .clicked()
                 {
-                    let res = validate_skin_json(&self.studio_json);
-                    if res.valid {
-                        if let Some(skin) = res.skin {
-                            if let Ok(saved_id) = storage::save_custom_skin(&skin.id, &res.cleaned_json) {
-                                self.settings.active_skin_id = saved_id;
-                                self.skins = load_all_skins();
-                                self.skin_thumbs.clear();
-                                self.studio_json.clear();
-                                self.commit_settings();
-                                self.bus.send(AppEvent::SkinsUpdated);
-                                self.set_toast(i18n::tr(lang, "Скин сохранён и применён", "Skin saved and applied"));
-                            }
-                        }
-                    }
+                    do_load_file = true;
+                }
+                ui.add_space(4.0);
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Скопировать промпт", "Copy Prompt"),
+                    BtnKind::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    do_copy_prompt = true;
                 }
             },
+            |ui| {
+                let total_w = ui.available_width();
+                let preview_w = 224.0;
+                let editor_w = (total_w - preview_w - 16.0).max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left: JSON editor + validation + save button
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(editor_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut self.studio_json)
+                                    .desired_rows(10)
+                                    .desired_width(editor_w)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text(i18n::tr(
+                                        lang,
+                                        "Вставь сюда JSON скина (companion-skin/1)...",
+                                        "Paste skin JSON here (companion-skin/1)...",
+                                    )),
+                            );
+                            if resp.changed() {
+                                json_changed = true;
+                            }
+                            ui.add_space(8.0);
+
+                            if !self.studio_errors.is_empty() {
+                                egui::Frame::NONE
+                                    .fill(pal.danger_soft)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        for e in self.studio_errors.iter().take(4) {
+                                            ui.label(
+                                                RichText::new(format!("• {e}"))
+                                                    .color(pal.danger)
+                                                    .size(12.0),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(8.0);
+                            } else if !self.studio_json.trim().is_empty() {
+                                egui::Frame::NONE
+                                    .fill(pal.success_soft)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(i18n::tr(
+                                                lang,
+                                                "✓ Скин валиден и готов к сохранению.",
+                                                "✓ Skin JSON is valid and ready to save.",
+                                            ))
+                                            .color(pal.success)
+                                            .size(12.0),
+                                        );
+                                    });
+                                ui.add_space(8.0);
+                            }
+
+                            let can_save = !self.studio_json.trim().is_empty()
+                                && self.studio_errors.is_empty();
+                            if tg_capsule_btn(
+                                ui,
+                                pal,
+                                i18n::tr(lang, "Сохранить и применить", "Save & Apply"),
+                                BtnKind::Primary,
+                                can_save,
+                            )
+                            .clicked()
+                            {
+                                do_save_skin = true;
+                            }
+                        },
+                    );
+
+                    ui.add_space(16.0);
+
+                    // Right: Sunken Preview Box + circular mood pills
+                    egui::Frame::NONE
+                        .fill(pal.surface_sunken)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(preview_w - 24.0);
+                            ui.vertical_centered(|ui| {
+                                egui::Frame::NONE
+                                    .fill(pal.bg)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        if let Some(ref tex) = self.studio_tex {
+                                            ui.image((tex.id(), Vec2::new(176.0, 154.0)));
+                                        }
+                                    });
+                                ui.add_space(10.0);
+                                let moods = [
+                                    (i18n::tr(lang, "Обыч", "Norm"), CompanionMood::Neutral),
+                                    (i18n::tr(lang, "Рад", "Joy"), CompanionMood::Happy),
+                                    (i18n::tr(lang, "Вау", "Wow"), CompanionMood::Excited),
+                                    (i18n::tr(lang, "Злой", "Mad"), CompanionMood::Angry),
+                                    (i18n::tr(lang, "Сон", "Zzz"), CompanionMood::Sleepy),
+                                    ("♥", CompanionMood::Heart),
+                                ];
+                                egui::Grid::new("studio_mood_grid")
+                                    .num_columns(3)
+                                    .spacing([6.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for (i, &(lbl, m)) in moods.iter().enumerate() {
+                                            let sel = self.studio_mood == m;
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(56.0, 26.0),
+                                                Sense::click(),
+                                            );
+                                            let p = ui.painter();
+                                            p.rect_filled(
+                                                r,
+                                                CornerRadius::same(13),
+                                                if sel {
+                                                    pal.accent_soft
+                                                } else if resp.hovered() {
+                                                    pal.field_bg_hover
+                                                } else {
+                                                    pal.field_bg
+                                                },
+                                            );
+                                            if sel {
+                                                p.rect_stroke(
+                                                    r,
+                                                    CornerRadius::same(13),
+                                                    Stroke::new(1.5, pal.accent),
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
+                                            p.text(
+                                                r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                lbl,
+                                                egui::FontId::proportional(11.5),
+                                                if sel { pal.accent } else { pal.ink_secondary },
+                                            );
+                                            if resp.clicked() {
+                                                self.studio_mood = m;
+                                            }
+                                            if (i + 1) % 3 == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            });
+                        });
+                });
+            },
         );
+
+        if do_copy_prompt {
+            if crate::watcher::set_clipboard_text(SKIN_PROMPT).is_ok() {
+                self.set_toast(i18n::tr(
+                    lang,
+                    "Промпт скопирован в буфер обмена",
+                    "Prompt copied to clipboard",
+                ));
+            }
+        }
+        if do_load_file {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("JSON", &["json"])
+                .pick_file()
+            {
+                if let Ok(txt) = std::fs::read_to_string(path) {
+                    self.studio_json = txt;
+                    self.revalidate_studio();
+                }
+            }
+        }
+        if json_changed {
+            self.revalidate_studio();
+        }
+        if do_save_skin {
+            let res = validate_skin_json(&self.studio_json);
+            if res.valid {
+                if let Some(skin) = res.skin {
+                    if let Ok(saved_id) = storage::save_custom_skin(&skin.id, &res.cleaned_json) {
+                        self.settings.active_skin_id = saved_id;
+                        self.skins = load_all_skins();
+                        self.skin_thumbs.clear();
+                        self.studio_json.clear();
+                        self.commit_settings();
+                        self.bus.send(AppEvent::SkinsUpdated);
+                        self.set_toast(i18n::tr(
+                            lang,
+                            "Скин сохранён и применён",
+                            "Skin saved and applied",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn revalidate_studio(&mut self) {
@@ -947,243 +1738,610 @@ impl SettingsWindow {
         }
     }
 
-    fn ui_breaks_tab(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        ui.heading(i18n::tr(lang, "Напоминания о перерывах", "Break Reminders"));
-        ui.label(RichText::new(i18n::tr(
-            lang,
-            "Таймер учитывает реальную активность за ПК. Если ты отошёл, он сбросится сам.",
-            "Tracks real active PC time. Stepping away automatically resets the timer.",
-        )).weak());
-        ui.add_space(10.0);
+    // ========================================================================
+    // TAB 2: Breaks
+    // ========================================================================
+    fn ui_breaks_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Напоминания о перерывах", "Break Reminders"),
+            i18n::tr(
+                lang,
+                "Таймер учитывает реальную активность за ПК. Если ты отошёл от клавиатуры и мыши, он сбросится сам.",
+                "Tracks real active PC time. Stepping away from keyboard and mouse automatically resets the timer.",
+            ),
+        );
 
+        let unit_min = i18n::tr(lang, "мин", "min");
         let mut changed = false;
-        Self::card(ui, i18n::tr(lang, "Параметры таймера", "Timer Settings"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Напоминать встать через (мин):", "Remind after (min):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.break_interval_min, 5..=180)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Сброс при простое (мин):", "Away reset after idle (min):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.idle_reset_min, 1..=30)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Настойчивый режим через (мин):", "Escalate if ignored (min):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.escalate_after_min, 1..=30)).changed();
-            });
-            ui.add_space(6.0);
-            changed |= ui
-                .checkbox(
-                    &mut self.settings.sound_enabled,
-                    i18n::tr(lang, "Звуковые сигналы при напоминании и клике", "Sound effects for reminders and clicks"),
-                )
-                .changed();
-        });
 
-        Self::card(ui, i18n::tr(lang, "Сводка дня", "Daily Summary"), |ui| {
-            changed |= ui
-                .checkbox(
-                    &mut self.settings.daily_summary_enabled,
-                    i18n::tr(lang, "Показывать сводку дня", "Show daily summary"),
-                )
-                .changed();
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Время сводки (ЧЧ:ММ):", "Summary time (HH:MM):"));
-                if ui.add(egui::TextEdit::singleline(&mut self.settings.daily_summary_time).desired_width(70.0)).changed() {
-                    changed = true;
-                }
-            });
-        });
-
-        Self::card(ui, i18n::tr(lang, "Проверка", "Test"), |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(i18n::tr(lang, "Мягкое напоминание", "Soft reminder")).clicked() {
-                    self.bus.send(AppEvent::TriggerTestBreak { escalated: false });
-                }
-                if ui.button(i18n::tr(lang, "Настойчивый режим", "Escalated mode")).clicked() {
-                    self.bus.send(AppEvent::TriggerTestBreak { escalated: true });
-                }
-                if ui.button(i18n::tr(lang, "Сбросить таймер", "Reset timer")).clicked() {
-                    self.bus.send(AppEvent::ResetBreakTimer);
-                    self.set_toast(i18n::tr(lang, "Таймер перерыва перезапущен", "Break timer restarted"));
-                }
-            });
-        });
-
-        if changed {
-            self.commit_settings();
-        }
-    }
-
-    fn ui_notifications_tab(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        ui.heading(i18n::tr(lang, "Уведомления Windows", "Windows Notifications"));
-        ui.add_space(10.0);
-
-        let mut changed = false;
-        let mut toast_suppression_changed = false;
-        Self::card(ui, i18n::tr(lang, "Обработка уведомлений", "Notification Handling"), |ui| {
-            changed |= ui
-                .checkbox(
-                    &mut self.settings.notifications_enabled,
-                    i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications"),
-                )
-                .changed();
-            if ui
-                .checkbox(
-                    &mut self.settings.replace_windows_toasts,
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Параметры таймера", "Timer Settings"),
+            "",
+            |_| {},
+            |ui| {
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Напоминать встать через (минут)", "Remind to take a break after (minutes)"),
+                    &mut self.settings.break_interval_min,
+                    5..=180,
+                    unit_min,
+                );
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Считать, что я отошёл, при простое (минут)", "Consider me away after idle (minutes)"),
+                    &mut self.settings.idle_reset_min,
+                    1..=30,
+                    unit_min,
+                );
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Переходить в настойчивый режим при игноре (минут)", "Escalate if ignored for (minutes)"),
+                    &mut self.settings.escalate_after_min,
+                    1..=30,
+                    unit_min,
+                );
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Звуковые сигналы", "Sound effects"),
                     i18n::tr(
                         lang,
-                        "Заменять стандартные всплывающие баннеры Windows 11",
-                        "Replace native Windows 11 toast popups",
+                        "Сигнал при напоминании, уведомлениях и клике",
+                        "Play a subtle sound for reminders, notifications, and clicks",
                     ),
-                )
-                .changed()
-            {
-                changed = true;
-                toast_suppression_changed = true;
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Длительность облачка (сек):", "Bubble duration (sec):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.notification_duration_sec, 2..=20)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Окно группировки (сек):", "Anti-spam grouping (sec):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.notification_group_sec, 1..=15)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Размер шрифта облачка (px):", "Bubble font size (px):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.bubble_font_size, 10..=22)).changed();
-            });
-            ui.add_space(6.0);
-            ui.label(i18n::tr(lang, "Игнорируемые приложения (через запятую):", "Ignored apps (comma-separated):"));
-            if ui.add(egui::TextEdit::singleline(&mut self.ignored_apps_text).desired_width(360.0)).changed() {
-                self.settings.ignored_apps = self
-                    .ignored_apps_text
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                changed = true;
-            }
-            ui.add_space(8.0);
-            if ui.button(i18n::tr(lang, "Проверить уведомление", "Test notification")).clicked() {
-                self.bus.send(AppEvent::TriggerTestNotification);
-            }
-        });
+                    &mut self.settings.sound_enabled,
+                    true,
+                );
+            },
+        );
 
-        if toast_suppression_changed {
-            let _ = crate::win_monitor::set_windows_toasts_suppressed(self.settings.replace_windows_toasts);
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Сводка дня", "Daily summary"),
+            "",
+            |_| {},
+            |ui| {
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Показывать сводку дня", "Show daily summary"),
+                    i18n::tr(
+                        lang,
+                        "Pal расскажет, сколько ты сегодня работал и отдыхал.",
+                        "Pal tells you how much you worked and rested today.",
+                    ),
+                    &mut self.settings.daily_summary_enabled,
+                    false,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Время сводки (ЧЧ:ММ)", "Summary time (HH:MM)"))
+                            .size(13.5)
+                            .color(pal.ink_secondary),
+                    );
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.daily_summary_time)
+                                .desired_width(82.0)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            },
+        );
+
+        let mut test_soft = false;
+        let mut test_esc = false;
+        let mut do_reset = false;
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Проверка", "Test"),
+            "",
+            |_| {},
+            |ui| {
+                ui.horizontal(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Мягкое напоминание", "Soft reminder"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        test_soft = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Настойчивый режим", "Escalated mode"),
+                        BtnKind::DangerSoft,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        test_esc = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Сбросить таймер", "Reset timer"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_reset = true;
+                    }
+                });
+            },
+        );
+
+        if test_soft {
+            self.bus.send(AppEvent::TriggerTestBreak { escalated: false });
+        }
+        if test_esc {
+            self.bus.send(AppEvent::TriggerTestBreak { escalated: true });
+        }
+        if do_reset {
+            self.bus.send(AppEvent::ResetBreakTimer);
+            self.set_toast(i18n::tr(lang, "Таймер перерыва перезапущен", "Break timer restarted"));
         }
         if changed {
             self.commit_settings();
         }
     }
 
-    fn ui_screenshots_tab(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        ui.heading(i18n::tr(lang, "Скриншоты", "Screenshots"));
-        ui.label(RichText::new(i18n::tr(
-            lang,
-            "Выдели область, порисуй поверх и скопируй или сохрани. Щелчок без выделения берёт весь монитор.",
-            "Select an area, draw on top, then copy or save. Click without dragging takes the whole monitor.",
-        )).weak());
-        ui.add_space(10.0);
+    // ========================================================================
+    // TAB 3: Notifications
+    // ========================================================================
+    fn ui_notifications_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Уведомления Windows", "Windows Notifications"),
+            i18n::tr(
+                lang,
+                "Компаньон отслеживает системные уведомления (Telegram, почта, браузер, система) и кратко показывает их в облачке.",
+                "Pixel Pal watches system notifications (Telegram, mail, browser, OS) and previews them in a speech bubble.",
+            ),
+        );
 
-        Self::card(ui, i18n::tr(lang, "Горячие клавиши", "Hotkeys"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Скриншот области:", "Area screenshot:"));
-                let lbl = if self.recording_hotkey == RecordingHotkey::Region {
-                    i18n::tr(lang, "Нажми сочетание…", "Press a combination…").to_string()
-                } else if self.settings.screenshot_hotkey.is_empty() {
-                    i18n::tr(lang, "Не задано", "Not set").to_string()
-                } else {
-                    self.settings.screenshot_hotkey.clone()
-                };
-                if ui.button(lbl).clicked() {
-                    self.recording_hotkey = RecordingHotkey::Region;
+        let unit_sec = i18n::tr(lang, "сек", "sec");
+        let mut changed = false;
+        let mut toast_supp_changed = false;
+        let mut send_test = false;
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Обработка уведомлений", "Notification Handling"),
+            "",
+            |_| {},
+            |ui| {
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications"),
+                    i18n::tr(lang, "Эмоция + облачко с названием приложения и текстом", "Show an expression and bubble with app name and message"),
+                    &mut self.settings.notifications_enabled,
+                    false,
+                );
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Заменять всплывающие баннеры Windows", "Replace native Windows toast popups"),
+                    i18n::tr(
+                        lang,
+                        "Скрывает стандартные тосты Windows, чтобы уведомления показывал только Pixel Pal (восстанавливаются при выходе)",
+                        "Hides Windows popup banners so only Pixel Pal displays them (restored automatically on exit)",
+                    ),
+                    &mut self.settings.replace_windows_toasts,
+                    true,
+                ) {
+                    changed = true;
+                    toast_supp_changed = true;
                 }
-                if ui.small_button(i18n::tr(lang, "Отключить", "Disable")).clicked() {
-                    self.settings.screenshot_hotkey.clear();
-                    self.recording_hotkey = RecordingHotkey::None;
-                    self.commit_settings();
+
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(12.0);
+
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Сколько секунд показывать облачко", "Bubble display duration (seconds)"),
+                    &mut self.settings.notification_duration_sec,
+                    2..=20,
+                    unit_sec,
+                );
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Окно анти-спам группировки (секунд)", "Anti-spam grouping window (seconds)"),
+                    &mut self.settings.notification_group_sec,
+                    1..=15,
+                    unit_sec,
+                );
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Размер шрифта в облачке", "Bubble font size"),
+                    &mut self.settings.bubble_font_size,
+                    10..=22,
+                    "px",
+                );
+
+                ui.label(
+                    RichText::new(i18n::tr(
+                        lang,
+                        "Игнорируемые приложения (через запятую)",
+                        "Ignored apps (comma-separated)",
+                    ))
+                    .size(13.5)
+                    .color(pal.ink_secondary),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.ignored_apps_text)
+                            .desired_width(ui.available_width())
+                            .hint_text(i18n::tr(
+                                lang,
+                                "Например: Discord, Steam, Outlook",
+                                "e.g. Discord, Steam, Outlook",
+                            )),
+                    )
+                    .changed()
+                {
+                    self.settings.ignored_apps = self
+                        .ignored_apps_text
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    changed = true;
                 }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Весь экран:", "Full screen:"));
-                let lbl = if self.recording_hotkey == RecordingHotkey::Full {
-                    i18n::tr(lang, "Нажми сочетание…", "Press a combination…").to_string()
-                } else if self.settings.screenshot_full_hotkey.is_empty() {
-                    i18n::tr(lang, "Не задано", "Not set").to_string()
-                } else {
-                    self.settings.screenshot_full_hotkey.clone()
-                };
-                if ui.button(lbl).clicked() {
-                    self.recording_hotkey = RecordingHotkey::Full;
+                ui.add_space(14.0);
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Проверить уведомление", "Test notification"),
+                    BtnKind::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    send_test = true;
                 }
-                if ui.small_button(i18n::tr(lang, "Отключить", "Disable")).clicked() {
-                    self.settings.screenshot_full_hotkey.clear();
-                    self.recording_hotkey = RecordingHotkey::None;
-                    self.commit_settings();
-                }
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(i18n::tr(lang, "Сделать скриншот сейчас", "Take screenshot now")).clicked() {
-                    self.bus.send(AppEvent::TakeScreenshot { full: false });
-                }
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(i18n::tr(
-                    lang,
-                    "Клавиши в редакторе: B кисть · L линия · A стрелка · F рамка · R заливка · P пиксели · T текст · Shift выравнивание · Ctrl+Z отмена · Ctrl+C / Enter копировать · Ctrl+S сохранить · Esc выход",
-                    "Editor keys: B brush · L line · A arrow · F frame · R fill · P pixelate · T text · Shift snap · Ctrl+Z undo · Ctrl+C / Enter copy · Ctrl+S save · Esc exit",
-                ))
-                .weak()
-                .size(11.5),
+            },
+        );
+
+        if send_test {
+            self.bus.send(AppEvent::TriggerTestNotification);
+        }
+        if toast_supp_changed {
+            let _ = crate::win_monitor::set_windows_toasts_suppressed(
+                self.settings.replace_windows_toasts,
             );
-        });
+        }
+        if changed {
+            self.commit_settings();
+        }
     }
 
-    fn ui_system_tab(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        ui.heading(i18n::tr(lang, "Экран и система", "Display & System"));
-        ui.add_space(10.0);
+    // ========================================================================
+    // TAB 4: Screenshots
+    // ========================================================================
+    fn ui_screenshots_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Скриншоты", "Screenshots"),
+            i18n::tr(
+                lang,
+                "Выдели область, порисуй поверх и скопируй или сохрани. Щелчок без выделения берёт весь монитор.",
+                "Select an area, draw on top, then copy or save. A click without dragging takes the whole monitor.",
+            ),
+        );
+
+        let mut take_now = false;
+        let mut changed = false;
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Горячие клавиши", "Hotkeys"),
+            "",
+            |ui| {
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Сделать скриншот", "Take screenshot"),
+                    BtnKind::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    take_now = true;
+                }
+            },
+            |ui| {
+                // Region hotkey
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Скриншот области", "Area screenshot"))
+                            .size(14.0)
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Отключить", "Disable"),
+                            BtnKind::Secondary,
+                            !self.settings.screenshot_hotkey.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.settings.screenshot_hotkey.clear();
+                            self.recording_hotkey = RecordingHotkey::None;
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        let is_rec = self.recording_hotkey == RecordingHotkey::Region;
+                        let lbl = if is_rec {
+                            i18n::tr(lang, "Нажми сочетание…", "Press a combination…").to_string()
+                        } else if self.settings.screenshot_hotkey.is_empty() {
+                            i18n::tr(lang, "Не задано", "Not set").to_string()
+                        } else {
+                            self.settings.screenshot_hotkey.clone()
+                        };
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            &lbl,
+                            if is_rec { BtnKind::Primary } else { BtnKind::Secondary },
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.recording_hotkey = RecordingHotkey::Region;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(10.0);
+
+                // Fullscreen hotkey
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Скриншот всего экрана", "Full screen screenshot"))
+                            .size(14.0)
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Отключить", "Disable"),
+                            BtnKind::Secondary,
+                            !self.settings.screenshot_full_hotkey.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.settings.screenshot_full_hotkey.clear();
+                            self.recording_hotkey = RecordingHotkey::None;
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        let is_rec = self.recording_hotkey == RecordingHotkey::Full;
+                        let lbl = if is_rec {
+                            i18n::tr(lang, "Нажми сочетание…", "Press a combination…").to_string()
+                        } else if self.settings.screenshot_full_hotkey.is_empty() {
+                            i18n::tr(lang, "Не задано", "Not set").to_string()
+                        } else {
+                            self.settings.screenshot_full_hotkey.clone()
+                        };
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            &lbl,
+                            if is_rec { BtnKind::Primary } else { BtnKind::Secondary },
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.recording_hotkey = RecordingHotkey::Full;
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::tr(
+                            lang,
+                            "Нажми на кнопку и затем нужное сочетание. Esc отменяет запись, Backspace отключает клавишу.",
+                            "Click the button, then press the combination. Esc cancels, Backspace disables the hotkey.",
+                        ))
+                        .size(12.0)
+                        .color(pal.ink_muted),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Клавиши в редакторе", "Editor keys"),
+            "",
+            |_| {},
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::tr(
+                            lang,
+                            "B кисть · L линия · A стрелка · F рамка · R заливка · P пиксели · T текст · Shift ровняет линии и рамки · Ctrl+Z отменить · Ctrl+C или Enter копировать · Ctrl+S сохранить · Esc выйти",
+                            "B brush · L line · A arrow · F frame · R fill · P pixelate · T text · Shift snaps lines and frames · Ctrl+Z undo · Ctrl+C or Enter copy · Ctrl+S save · Esc exit",
+                        ))
+                        .size(13.0)
+                        .color(pal.ink_secondary),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+
+        if take_now {
+            self.bus.send(AppEvent::TakeScreenshot { full: false });
+        }
+        if changed {
+            self.commit_settings();
+        }
+    }
+
+    // ========================================================================
+    // TAB 5: Display & System
+    // ========================================================================
+    fn ui_system_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Экран и система", "Display & System"),
+            i18n::tr(
+                lang,
+                "Компаньона можно перетаскивать мышкой в любое место и менять размер через Ctrl + колесо мыши.",
+                "Drag Pixel Pal anywhere on screen and resize smoothly with Ctrl + Mouse Wheel.",
+            ),
+        );
 
         let mut changed = false;
         let mut autostart_changed = false;
-        Self::card(ui, i18n::tr(lang, "Отображение и поведение", "Appearance & Behavior"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Размер компаньона:", "Companion scale:"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.scale, 0.5..=2.5).step_by(0.05)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Непрозрачность:", "Opacity:"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.opacity, 0.25..=1.0).step_by(0.05)).changed();
-            });
-            ui.add_space(6.0);
-            changed |= ui
-                .checkbox(&mut self.settings.follow_cursor, i18n::tr(lang, "Следить зрачками за курсором", "Track cursor with eyes"))
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.settings.dock_to_taskbar, i18n::tr(lang, "Стоять на панели задач", "Stand on the Taskbar"))
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.settings.hide_in_fullscreen, i18n::tr(lang, "Автоскрытие в полноэкранных играх и видео", "Auto-hide in fullscreen apps"))
-                .changed();
-            if ui
-                .checkbox(&mut self.settings.autostart, i18n::tr(lang, "Запускать вместе с Windows", "Start with Windows"))
-                .changed()
-            {
-                changed = true;
-                autostart_changed = true;
-            }
-            ui.add_space(8.0);
-            if ui.button(i18n::tr(lang, "Вернуть в центр экрана", "Reset to screen center")).clicked() {
-                self.bus.send(AppEvent::ResetWindowPosition);
-                self.set_toast(i18n::tr(lang, "Компаньон возвращён в центр экрана", "Companion moved to screen center"));
-            }
-        });
+        let mut reset_pos = false;
 
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Отображение и поведение", "Appearance & Behavior"),
+            "",
+            |_| {},
+            |ui| {
+                let scale_pct = format!("{}%", (self.settings.scale * 100.0).round() as i32);
+                changed |= tg_slider_row_f64(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Размер компаньона", "Companion size"),
+                    &mut self.settings.scale,
+                    0.5..=2.5,
+                    0.05,
+                    scale_pct,
+                );
+                let op_pct = format!("{}%", (self.settings.opacity * 100.0).round() as i32);
+                changed |= tg_slider_row_f64(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Непрозрачность", "Opacity"),
+                    &mut self.settings.opacity,
+                    0.25..=1.0,
+                    0.05,
+                    op_pct,
+                );
+
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Следить зрачками за курсором", "Track cursor with eyes"),
+                    i18n::tr(
+                        lang,
+                        "Глаза плавно поворачиваются в сторону мыши по всему экрану",
+                        "Pupils smoothly follow your mouse pointer across the screen",
+                    ),
+                    &mut self.settings.follow_cursor,
+                    true,
+                );
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Стоять на панели задач", "Stand on the Taskbar"),
+                    i18n::tr(
+                        lang,
+                        "Питомец стоит прямо на нижней панели (если поднять и отпустить — падает обратно)",
+                        "Keeps the companion perched on the Windows taskbar (lift and drop to watch it fall back down)",
+                    ),
+                    &mut self.settings.dock_to_taskbar,
+                    true,
+                );
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Автоскрытие в полноэкранных играх и видео", "Auto-hide in fullscreen games & videos"),
+                    i18n::tr(
+                        lang,
+                        "Прячется, пока открыто полноэкранное приложение",
+                        "Hides automatically while a fullscreen app is active",
+                    ),
+                    &mut self.settings.hide_in_fullscreen,
+                    true,
+                );
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Запускать вместе с Windows", "Start with Windows"),
+                    i18n::tr(
+                        lang,
+                        "Добавляет Pixel Pal в автозагрузку текущего пользователя",
+                        "Adds Pixel Pal to current user startup",
+                    ),
+                    &mut self.settings.autostart,
+                    true,
+                ) {
+                    changed = true;
+                    autostart_changed = true;
+                }
+
+                ui.add_space(6.0);
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Вернуть в центр экрана", "Reset to screen center"),
+                    BtnKind::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    reset_pos = true;
+                }
+            },
+        );
+
+        if reset_pos {
+            self.bus.send(AppEvent::ResetWindowPosition);
+            self.set_toast(i18n::tr(
+                lang,
+                "Компаньон возвращён в центр экрана",
+                "Companion moved to screen center",
+            ));
+        }
         if autostart_changed {
             let _ = crate::win_monitor::set_autostart(self.settings.autostart);
         }
@@ -1192,108 +2350,286 @@ impl SettingsWindow {
         }
     }
 
-    fn ui_monitor_tab(&mut self, ui: &mut egui::Ui, lang: Lang, dark: bool) {
-        ui.heading(i18n::tr(lang, "Мониторинг ПК", "PC Monitor"));
-        ui.label(RichText::new(i18n::tr(
-            lang,
-            "Компактная пиксельная панелька над головой помощника с живыми показателями системы.",
-            "A compact pixel-art HUD above your companion with live system telemetry.",
-        )).weak());
-        ui.add_space(10.0);
-
-        let mut changed = false;
-        Self::card(ui, i18n::tr(lang, "Основные параметры", "General"), |ui| {
-            changed |= ui
-                .checkbox(
-                    &mut self.settings.sys_monitor_enabled,
-                    i18n::tr(lang, "Показывать панельку над головой", "Show HUD panel above companion"),
-                )
-                .changed();
-            ui.horizontal(|ui| {
-                ui.label(i18n::tr(lang, "Интервал обновления (сек):", "Refresh interval (sec):"));
-                changed |= ui.add(egui::Slider::new(&mut self.settings.sys_monitor_interval_sec, 1..=5)).changed();
-            });
-
-            ui.add_space(8.0);
-            ui.label(RichText::new(i18n::tr(lang, "Живой предпросмотр", "Live preview")).strong().size(12.5));
-            ui.add_space(4.0);
-
-            let rows = build_hud_rows(
-                self.last_metrics.as_ref(),
-                &self.settings.sys_monitor_metrics,
+    // ========================================================================
+    // TAB 6: PC Monitor (2-col top with live pixel HUD + 9 switch_rows)
+    // ========================================================================
+    fn ui_monitor_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Мониторинг ПК", "PC Monitor"),
+            i18n::tr(
                 lang,
-                true,
-            );
-            let hud_bg = if dark { Color32::from_rgb(12, 18, 32) } else { Color32::from_rgb(241, 245, 249) };
-            let hud_border = if dark { Color32::from_rgb(56, 76, 108) } else { Color32::from_rgb(148, 163, 184) };
-            egui::Frame::NONE
-                .fill(hud_bg)
-                .stroke(Stroke::new(2.0, hud_border))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(230.0);
-                    if rows.is_empty() {
-                        ui.label(RichText::new(i18n::tr(lang, "Сбор данных...", "Reading sensors...")).monospace().weak());
-                    } else {
-                        for row in &rows {
-                            let seg_col = match row.level {
-                                LevelClass::Crit => Color32::from_rgb(239, 68, 68),
-                                LevelClass::Warn => Color32::from_rgb(245, 158, 11),
-                                LevelClass::Good => Color32::from_rgb(34, 197, 94),
-                                LevelClass::Ok => Color32::from_rgb(56, 189, 248),
-                            };
-                            let off_col = if dark { Color32::from_rgb(45, 58, 78) } else { Color32::from_rgb(203, 213, 225) };
-                            ui.horizontal(|ui| {
-                                ui.add_sized([34.0, 14.0], egui::Label::new(RichText::new(&row.label).monospace().strong().size(11.5)));
-                                if row.is_bar {
-                                    let filled = row
-                                        .pct
-                                        .map(|p| ((p.clamp(0.0, 100.0) / 100.0) * 8.0).round() as usize)
-                                        .unwrap_or(0);
-                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(62.0, 10.0), egui::Sense::hover());
-                                    let p = ui.painter();
-                                    for s in 0..8 {
-                                        let r = Rect::from_min_size(
-                                            Pos2::new(rect.min.x + (s as f32) * 7.5, rect.min.y + 1.0),
-                                            Vec2::new(5.5, 8.0),
+                "Компактная пиксельная панелька над головой помощника с живыми показателями системы. Прозрачна для кликов и временно скрывается под облачками.",
+                "A compact pixel-art HUD above your companion with live system telemetry. Click-through and automatically hides behind bubbles.",
+            ),
+        );
+
+        let unit_sec = i18n::tr(lang, "сек", "sec");
+        let mut changed = false;
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Основные параметры", "General"),
+            "",
+            |_| {},
+            |ui| {
+                let total_w = ui.available_width();
+                let prev_w = 248.0;
+                let left_w = (total_w - prev_w - 18.0).max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left column: main toggle + refresh interval
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            changed |= tg_switch_row(
+                                ui,
+                                pal,
+                                i18n::tr(lang, "Показывать панельку над головой", "Show HUD panel above companion"),
+                                i18n::tr(
+                                    lang,
+                                    "Отображает выбранные показатели системы над помощником (скрывается во сне и под облачками)",
+                                    "Displays selected system metrics above the companion (hides while sleeping or behind bubbles)",
+                                ),
+                                &mut self.settings.sys_monitor_enabled,
+                                false,
+                            );
+                            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(left_w, 1.0), Sense::hover());
+                            ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                            ui.add_space(12.0);
+                            changed |= tg_slider_row_u32(
+                                ui,
+                                pal,
+                                i18n::tr(lang, "Интервал обновления (секунд)", "Refresh interval (seconds)"),
+                                &mut self.settings.sys_monitor_interval_sec,
+                                1..=5,
+                                unit_sec,
+                            );
+                        },
+                    );
+
+                    ui.add_space(18.0);
+
+                    // Right column: Live Pixel HUD preview matching .monitor-preview-box + .monitor-preview-hud
+                    egui::Frame::NONE
+                        .fill(pal.surface_sunken)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin {
+                            left: 14,
+                            right: 14,
+                            top: 12,
+                            bottom: 18,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(prev_w - 28.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        i18n::tr(lang, "ЖИВОЙ ПРЕДПРОСМОТР", "LIVE PREVIEW"),
+                                    )
+                                    .size(11.0)
+                                    .strong()
+                                    .color(pal.ink_muted),
+                                );
+                                ui.add_space(8.0);
+
+                                let rows = build_hud_rows(
+                                    self.last_metrics.as_ref(),
+                                    &self.settings.sys_monitor_metrics,
+                                    lang,
+                                    true,
+                                );
+                                let hud_w = 216.0;
+                                let row_h = 16.0;
+                                let hud_h = 14.0 + (rows.len().max(1) as f32) * row_h;
+                                let (hud_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(hud_w, hud_h + 6.0),
+                                    Sense::hover(),
+                                );
+                                let card_r = Rect::from_min_size(hud_rect.min, Vec2::new(hud_w, hud_h));
+                                let p = ui.painter();
+                                // 4px shadow + 2px #070b13 outline + #101624 fill + 2px #38bdf8 border
+                                p.rect_filled(
+                                    card_r.translate(Vec2::new(4.0, 4.0)),
+                                    0.0,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                                );
+                                p.rect_filled(
+                                    card_r.expand(2.0),
+                                    0.0,
+                                    Color32::from_rgb(7, 11, 19),
+                                );
+                                p.rect_filled(card_r, 0.0, Color32::from_rgb(16, 22, 36));
+                                p.rect_stroke(
+                                    card_r,
+                                    0.0,
+                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    StrokeKind::Inside,
+                                );
+                                // Pixel tail
+                                let cx = card_r.center().x;
+                                let by = card_r.bottom();
+                                p.rect_filled(
+                                    Rect::from_min_size(Pos2::new(cx - 4.0, by - 2.0), Vec2::new(8.0, 4.0)),
+                                    0.0,
+                                    Color32::from_rgb(16, 22, 36),
+                                );
+                                p.rect_filled(
+                                    Rect::from_min_size(Pos2::new(cx - 2.0, by + 2.0), Vec2::new(4.0, 2.0)),
+                                    0.0,
+                                    Color32::from_rgb(56, 189, 248),
+                                );
+
+                                if rows.is_empty() {
+                                    p.text(
+                                        card_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        i18n::tr(lang, "Сбор данных...", "Reading sensors..."),
+                                        egui::FontId::monospace(11.0),
+                                        Color32::from_rgb(148, 163, 184),
+                                    );
+                                } else {
+                                    for (i, row) in rows.iter().enumerate() {
+                                        let ry = card_r.top() + 7.0 + (i as f32) * row_h + row_h * 0.5;
+                                        p.text(
+                                            Pos2::new(card_r.left() + 9.0, ry),
+                                            egui::Align2::LEFT_CENTER,
+                                            &row.label,
+                                            egui::FontId::monospace(11.0),
+                                            Color32::from_rgb(125, 211, 252),
                                         );
-                                        p.rect_filled(r, 0.0, if s < filled { seg_col } else { off_col });
+                                        if row.is_bar {
+                                            let seg_col = match row.level {
+                                                LevelClass::Crit => Color32::from_rgb(248, 113, 113),
+                                                LevelClass::Warn => Color32::from_rgb(251, 191, 36),
+                                                LevelClass::Good => Color32::from_rgb(74, 222, 128),
+                                                LevelClass::Ok => Color32::from_rgb(56, 189, 248),
+                                            };
+                                            let filled = row
+                                                .pct
+                                                .map(|v| ((v.clamp(0.0, 100.0) / 100.0) * 8.0).round() as usize)
+                                                .unwrap_or(0);
+                                            for s in 0..8 {
+                                                let sr = Rect::from_min_size(
+                                                    Pos2::new(card_r.left() + 44.0 + (s as f32) * 8.5, ry - 3.5),
+                                                    Vec2::new(6.5, 7.0),
+                                                );
+                                                p.rect_filled(
+                                                    sr,
+                                                    0.0,
+                                                    if s < filled {
+                                                        seg_col
+                                                    } else {
+                                                        Color32::from_rgb(30, 41, 59)
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        p.text(
+                                            Pos2::new(card_r.right() - 9.0, ry),
+                                            egui::Align2::RIGHT_CENTER,
+                                            &row.value,
+                                            egui::FontId::monospace(11.0),
+                                            Color32::from_rgb(226, 232, 240),
+                                        );
                                     }
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(&row.value).monospace().size(11.5));
-                                });
                             });
-                        }
-                    }
+                        });
                 });
-        });
+            },
+        );
 
-        Self::card(ui, i18n::tr(lang, "Отображаемые показатели", "Visible metrics"), |ui| {
-            let m = &mut self.settings.sys_monitor_metrics;
-            changed |= ui.checkbox(&mut m.cpu, i18n::tr(lang, "Процессор (CPU)", "Processor (CPU)")).changed();
-            changed |= ui.checkbox(&mut m.ram, i18n::tr(lang, "Память (RAM)", "Memory (RAM)")).changed();
-            changed |= ui.checkbox(&mut m.gpu, i18n::tr(lang, "Видеокарта (GPU)", "Graphics (GPU)")).changed();
-            changed |= ui.checkbox(&mut m.vram, i18n::tr(lang, "Видеопамять (VRAM)", "Video Memory (VRAM)")).changed();
-            changed |= ui.checkbox(&mut m.disk_io, i18n::tr(lang, "Диск (чтение / запись)", "Disk I/O (Read / Write)")).changed();
-            changed |= ui.checkbox(&mut m.disk_space, i18n::tr(lang, "Место на диске", "Disk Space")).changed();
-            ui.horizontal(|ui| {
-                ui.add_space(22.0);
-                ui.label(i18n::tr(lang, "Диск:", "Drive:"));
-                egui::ComboBox::from_id_salt("disk_drive_combo")
-                    .selected_text(&self.settings.sys_monitor_disk)
-                    .show_ui(ui, |ui| {
-                        for d in &self.local_drives {
-                            if ui.selectable_value(&mut self.settings.sys_monitor_disk, d.clone(), d).changed() {
-                                changed = true;
-                            }
-                        }
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Отображаемые показатели", "Visible metrics"),
+            "",
+            |_| {},
+            |ui| {
+                let m = &mut self.settings.sys_monitor_metrics;
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Процессор (CPU)", "Processor (CPU)"),
+                    i18n::tr(lang, "Общая загрузка процессора в процентах", "Total CPU utilization percentage"),
+                    &mut m.cpu, false,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Память (RAM)", "Memory (RAM)"),
+                    i18n::tr(lang, "Занято / всего ГБ и процент загрузки", "Used / total GB and load percentage"),
+                    &mut m.ram, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Видеокарта (GPU)", "Graphics (GPU)"),
+                    i18n::tr(lang, "Загрузка графического процессора (NVIDIA / AMD / Intel)", "GPU engine load (NVIDIA / AMD / Intel)"),
+                    &mut m.gpu, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Видеопамять (VRAM)", "Video Memory (VRAM)"),
+                    i18n::tr(lang, "Занятая выделенная видеопамять из доступной", "Dedicated video memory used out of total"),
+                    &mut m.vram, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Диск (чтение / запись)", "Disk I/O (Read / Write)"),
+                    i18n::tr(lang, "Текущая скорость чтения и записи дисков (МБ/с)", "Current disk read and write throughput (MB/s)"),
+                    &mut m.disk_io, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Место на диске", "Disk Space"),
+                    i18n::tr(lang, "Занятость и свободное место выбранного диска", "Usage percentage and free space on selected drive"),
+                    &mut m.disk_space, true,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Диск для проверки свободного места", "Drive for disk space"))
+                            .size(13.0)
+                            .color(pal.ink_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("tg_disk_combo")
+                            .selected_text(&self.settings.sys_monitor_disk)
+                            .show_ui(ui, |ui| {
+                                for d in &self.local_drives {
+                                    if ui
+                                        .selectable_value(&mut self.settings.sys_monitor_disk, d.clone(), d)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
                     });
-            });
-            changed |= ui.checkbox(&mut m.net, i18n::tr(lang, "Сеть (↓ / ↑)", "Network (↓ / ↑)")).changed();
-            changed |= ui.checkbox(&mut m.battery, i18n::tr(lang, "Батарея (автоскрытие без АКБ)", "Battery (auto-hidden on desktops)")).changed();
-            changed |= ui.checkbox(&mut m.uptime, i18n::tr(lang, "Время работы (Uptime)", "System Uptime")).changed();
-        });
+                });
+                ui.add_space(6.0);
+                let m = &mut self.settings.sys_monitor_metrics;
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Сеть (↓ / ↑)", "Network (↓ / ↑)"),
+                    i18n::tr(lang, "Текущая скорость входящего и исходящего трафика", "Current download and upload speed"),
+                    &mut m.net, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Батарея", "Battery"),
+                    i18n::tr(lang, "Уровень заряда и питание (автоскрытие на ПК без АКБ)", "Charge level & AC status (auto-hidden on desktops)"),
+                    &mut m.battery, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Время работы (Uptime)", "System Uptime"),
+                    i18n::tr(lang, "Сколько прошло с запуска Windows", "Time elapsed since Windows booted"),
+                    &mut m.uptime, true,
+                );
+            },
+        );
 
         if changed {
             self.commit_settings();
@@ -1301,188 +2637,401 @@ impl SettingsWindow {
         }
     }
 
-    fn ui_achievements_tab(&mut self, ui: &mut egui::Ui, lang: Lang, dark: bool) {
-        ui.heading(i18n::tr(lang, "Ачивки и фишки", "Achievements & Extras"));
-        ui.add_space(10.0);
+    // ========================================================================
+    // TAB 7: Achievements & Smart Features
+    // ========================================================================
+    fn ui_achievements_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Ачивки и аксессуары", "Achievements & Accessories"),
+            i18n::tr(
+                lang,
+                "Открывай пиксельные аксессуары за привычки за ПК и надевай их поверх любого скина.",
+                "Unlock pixel-art accessories through your daily PC habits and wear them on top of any skin.",
+            ),
+        );
 
         let mut equip_action: Option<Option<String>> = None;
-        Self::card(ui, i18n::tr(lang, "Достижения и аксессуары", "Achievements & Accessories"), |ui| {
-            egui::Grid::new("achievements_grid")
-                .num_columns(2)
-                .spacing([10.0, 10.0])
-                .show(ui, |ui| {
-                    for (idx, def) in ACHIEVEMENTS.iter().enumerate() {
-                        let unlocked = self.achievements.unlocked.iter().any(|u| u == def.id);
-                        let equipped = self.achievements.equipped_accessory.as_deref() == Some(def.accessory);
-                        let tex = self.ensure_acc_thumb(def.accessory);
-                        let bg = if dark { Color32::from_rgb(15, 22, 36) } else { Color32::from_rgb(248, 250, 252) };
-                        let border = if equipped {
-                            Stroke::new(2.0, Color32::from_rgb(251, 191, 36))
-                        } else {
-                            Stroke::new(1.0, if dark { Color32::from_rgb(44, 60, 88) } else { Color32::from_rgb(203, 213, 225) })
-                        };
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(border)
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_width(245.0);
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.image((tex.id(), Vec2::new(60.0, 52.0)));
-                                        ui.vertical(|ui| {
-                                            ui.label(RichText::new(def.title(lang.as_str())).strong().size(12.5));
-                                            ui.label(RichText::new(def.accessory_name(lang.as_str())).weak().size(11.0));
-                                            ui.label(RichText::new(def.format_progress(&self.achievements.stats, lang.as_str())).size(11.0));
+        let card_w = ((ui.available_width() - 40.0 - 12.0) * 0.5).max(180.0);
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Достижения", "Achievements"),
+            "",
+            |_| {},
+            |ui| {
+                egui::Grid::new("tg_ach_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 12.0])
+                    .show(ui, |ui| {
+                        for (idx, def) in ACHIEVEMENTS.iter().enumerate() {
+                            let unlocked = self.achievements.unlocked.iter().any(|u| u == def.id);
+                            let equipped =
+                                self.achievements.equipped_accessory.as_deref() == Some(def.accessory);
+                            let tex = self.ensure_acc_thumb(def.accessory, unlocked);
+                            let cur = def.current(&self.achievements.stats).min(def.target);
+                            let frac = (cur as f32 / def.target.max(1) as f32).clamp(0.0, 1.0);
+
+                            let fill = if equipped {
+                                pal.accent_soft
+                            } else {
+                                pal.field_bg
+                            };
+                            let border = if equipped {
+                                Stroke::new(1.5, pal.primary)
+                            } else if unlocked {
+                                Stroke::new(1.5, pal.primary.gamma_multiply(0.45))
+                            } else {
+                                Stroke::NONE
+                            };
+
+                            egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(border)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w - 24.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            // Rounded dark preview box
+                                            let (pr, _) = ui.allocate_exact_size(
+                                                Vec2::new(62.0, 56.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                pr,
+                                                CornerRadius::same(10),
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 130),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                pr,
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(def.title(lang.as_str()))
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(pal.ink),
+                                                );
+                                                ui.label(
+                                                    RichText::new(def.accessory_name(lang.as_str()))
+                                                        .size(12.0)
+                                                        .color(pal.primary),
+                                                );
+                                            });
                                         });
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.add(egui::Label::new(RichText::new(def.desc(lang.as_str())).weak().size(10.5)).wrap());
-                                    ui.add_space(6.0);
-                                    if unlocked {
-                                        let lbl = if equipped {
-                                            i18n::tr(lang, "✓ Надето (снять)", "✓ Equipped (remove)")
-                                        } else {
-                                            i18n::tr(lang, "Надеть", "Equip")
-                                        };
-                                        if ui.small_button(lbl).clicked() {
-                                            equip_action = Some(if equipped { None } else { Some(def.accessory.to_string()) });
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(def.desc(lang.as_str()))
+                                                    .size(12.0)
+                                                    .color(pal.ink_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(8.0);
+
+                                        // Progress text + pill bar
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(def.format_progress(
+                                                    &self.achievements.stats,
+                                                    lang.as_str(),
+                                                ))
+                                                .size(11.5)
+                                                .color(pal.ink_secondary),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(if unlocked {
+                                                            if equipped {
+                                                                i18n::tr(lang, "Надето", "Equipped")
+                                                            } else {
+                                                                "✓"
+                                                            }
+                                                        } else {
+                                                            i18n::tr(lang, "Закрыто", "Locked")
+                                                        })
+                                                        .size(11.5)
+                                                        .color(if unlocked {
+                                                            pal.success
+                                                        } else {
+                                                            pal.ink_muted
+                                                        }),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        let (bar_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 6.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar_r,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgba_unmultiplied(148, 163, 184, 56),
+                                        );
+                                        if frac > 0.0 {
+                                            let fill_r = Rect::from_min_size(
+                                                bar_r.min,
+                                                Vec2::new((bar_r.width() * frac).max(6.0), 6.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                fill_r,
+                                                CornerRadius::same(3),
+                                                if unlocked {
+                                                    Color32::from_rgb(74, 222, 128)
+                                                } else {
+                                                    pal.primary
+                                                },
+                                            );
                                         }
-                                    } else {
-                                        ui.label(RichText::new(i18n::tr(lang, "Закрыто", "Locked")).weak().size(11.0));
-                                    }
+
+                                        ui.add_space(8.0);
+                                        if unlocked {
+                                            let lbl = if equipped {
+                                                i18n::tr(lang, "Снять аксессуар", "Remove accessory")
+                                            } else {
+                                                i18n::tr(lang, "Надеть", "Equip")
+                                            };
+                                            if tg_capsule_btn(
+                                                ui,
+                                                pal,
+                                                lbl,
+                                                if equipped {
+                                                    BtnKind::Secondary
+                                                } else {
+                                                    BtnKind::Primary
+                                                },
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                equip_action = Some(if equipped {
+                                                    None
+                                                } else {
+                                                    Some(def.accessory.to_string())
+                                                });
+                                            }
+                                        }
+                                    });
                                 });
-                            });
-                        if (idx + 1) % 2 == 0 {
-                            ui.end_row();
+
+                            if (idx + 1) % 2 == 0 {
+                                ui.end_row();
+                            }
                         }
-                    }
-                });
-        });
+                    });
+            },
+        );
 
         if let Some(next_acc) = equip_action {
             self.achievements.equipped_accessory = next_acc;
             let _ = storage::save_achievements(&self.achievements);
-            self.bus.send(AppEvent::AchievementsUpdated(self.achievements.clone()));
+            self.bus
+                .send(AppEvent::AchievementsUpdated(self.achievements.clone()));
         }
 
         let mut changed = false;
-        Self::card(ui, i18n::tr(lang, "Умные фишки", "Smart Features"), |ui| {
-            changed |= ui.checkbox(&mut self.settings.mini_player_enabled, i18n::tr(lang, "Мини-плеер при наведении (|◄ ►|| ►|)", "Hover Mini-Player (Prev / Play / Next)")).changed();
-            changed |= ui.checkbox(&mut self.settings.audio_reactive, i18n::tr(lang, "Реакция на реальный бит музыки и эквалайзер", "Real-Time Audio Beat & Equalizer")).changed();
-            changed |= ui.checkbox(&mut self.settings.drop_to_trash, i18n::tr(lang, "Корзина по перетаскиванию (Drop Zone)", "Drop Zone (Recycle Bin & Skins)")).changed();
-            changed |= ui.checkbox(&mut self.settings.watcher_enabled, i18n::tr(lang, "Караульный загрузок и тяжёлых процессов", "Download & Process Watcher")).changed();
-            changed |= ui.checkbox(&mut self.settings.clipboard_helper, i18n::tr(lang, "Умные реакции на буфер обмена", "Smart Clipboard Reactions")).changed();
-        });
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Умные фишки", "Smart Features"),
+            "",
+            |_| {},
+            |ui| {
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Мини-плеер при наведении", "Hover Mini-Player"),
+                    i18n::tr(lang, "Показывает название трека и кнопки управления при наведении на помощника", "Shows track title and playback controls when hovering over the companion"),
+                    &mut self.settings.mini_player_enabled, false,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Реакция на реальный бит музыки", "Real-Time Audio Beat & Equalizer"),
+                    i18n::tr(lang, "Помощник прыгает в такт системному звуку и рисует пиксельный эквалайзер", "Bounces to real system audio bass and draws a 5-bar pixel equalizer"),
+                    &mut self.settings.audio_reactive, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Корзина по перетаскиванию (Drop Zone)", "Drop Zone (Recycle Bin & Skins)"),
+                    i18n::tr(lang, "Перетащи файл на помощника, чтобы отправить его в Корзину (а .json — примерить скин)", "Drop any file onto the companion to send it to Recycle Bin (or drop a .json skin)"),
+                    &mut self.settings.drop_to_trash, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Караульный загрузок и процессов", "Download & Process Watcher"),
+                    i18n::tr(lang, "Следит за долгими загрузками и тяжёлыми процессами (FFmpeg, Blender, Cargo и др.)", "Watches long browser downloads and heavy processes (FFmpeg, Blender, Cargo, etc.)"),
+                    &mut self.settings.watcher_enabled, true,
+                );
+                changed |= tg_switch_row(
+                    ui, pal,
+                    i18n::tr(lang, "Умные реакции на буфер обмена", "Smart Clipboard Reactions"),
+                    i18n::tr(lang, "Цвета (HEX/RGB/HSL), Unix-даты, калькулятор, JSON, JWT, Base64, Cron, IP/CIDR, UUID, ошибки и др.", "Colors, Unix dates, math calculator, JSON, JWT, Base64, Cron, IP/CIDR, UUID, errors & more"),
+                    &mut self.settings.clipboard_helper, true,
+                );
+            },
+        );
 
         if changed {
             self.commit_settings();
         }
     }
 
-    fn ui_updates_tab(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        ui.heading(i18n::tr(lang, "Обновления", "Updates"));
-        ui.add_space(10.0);
+    // ========================================================================
+    // TAB 8: Updates
+    // ========================================================================
+    fn ui_updates_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Обновления", "Updates"),
+            i18n::tr(
+                lang,
+                "Проверка новых версий Pixel Pal на GitHub и автоматическое обновление в один клик.",
+                "Check GitHub Releases for new versions of Pixel Pal and update in one click.",
+            ),
+        );
 
         let mut changed = false;
         let status = self.update_status.lock().unwrap().clone();
-        Self::card(ui, i18n::tr(lang, "Версия приложения", "Application Version"), |ui| {
-            ui.label(format!(
-                "{}: v{} (Native Rust)",
-                i18n::tr(lang, "Текущая версия", "Current version"),
-                env!("CARGO_PKG_VERSION")
-            ));
-            ui.add_space(6.0);
-            changed |= ui
-                .checkbox(
-                    &mut self.settings.auto_check_updates,
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Обновления", "Updates"),
+            "",
+            |_| {},
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Текущая версия", "Current version"))
+                            .size(14.0)
+                            .color(pal.ink_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("v{} (Native Rust)", env!("CARGO_PKG_VERSION")))
+                                .size(14.0)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
                     i18n::tr(lang, "Автопроверка обновлений при запуске", "Auto-check for updates on startup"),
-                )
-                .changed();
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
+                    i18n::tr(lang, "Автоматически проверять новые релизы на GitHub", "Automatically check GitHub Releases for new versions"),
+                    &mut self.settings.auto_check_updates,
+                    true,
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    let check_lbl = if status.checking {
+                        i18n::tr(lang, "Проверяю...", "Checking...")
+                    } else {
+                        i18n::tr(lang, "Проверить обновления", "Check for updates")
+                    };
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        check_lbl,
+                        BtnKind::Primary,
                         !status.checking && !status.installing,
-                        egui::Button::new(if status.checking {
-                            i18n::tr(lang, "Проверяю...", "Checking...")
-                        } else {
-                            i18n::tr(lang, "Проверить обновления", "Check for updates")
-                        }),
                     )
                     .clicked()
-                {
-                    let st_arc = self.update_status.clone();
                     {
-                        let mut g = st_arc.lock().unwrap();
-                        g.checking = true;
-                        g.error = None;
-                    }
-                    std::thread::spawn(move || {
-                        let res = updater::check_for_updates();
-                        let mut g = st_arc.lock().unwrap();
-                        g.checking = false;
-                        match res {
-                            Ok(info) => g.info = Some(info),
-                            Err(e) => g.error = Some(e),
+                        let st_arc = self.update_status.clone();
+                        {
+                            let mut g = st_arc.lock().unwrap();
+                            g.checking = true;
+                            g.error = None;
                         }
-                    });
-                }
+                        std::thread::spawn(move || {
+                            let res = updater::check_for_updates();
+                            let mut g = st_arc.lock().unwrap();
+                            g.checking = false;
+                            match res {
+                                Ok(info) => g.info = Some(info),
+                                Err(e) => g.error = Some(e),
+                            }
+                        });
+                    }
 
-                if let Some(ref info) = status.info {
-                    if info.has_update {
-                        if let Some(ref url) = info.download_url {
-                            let url_c = url.clone();
-                            if ui
-                                .add_enabled(
+                    if let Some(ref info) = status.info {
+                        if info.has_update {
+                            if let Some(ref url) = info.download_url {
+                                let url_c = url.clone();
+                                let inst_lbl = if status.installing {
+                                    i18n::tr(lang, "Скачиваю обновление...", "Downloading update...")
+                                } else {
+                                    i18n::tr(lang, "Скачать и установить", "Download & Install")
+                                };
+                                if tg_capsule_btn(
+                                    ui,
+                                    pal,
+                                    inst_lbl,
+                                    BtnKind::Primary,
                                     !status.installing,
-                                    egui::Button::new(if status.installing {
-                                        i18n::tr(lang, "Скачиваю...", "Downloading...")
-                                    } else {
-                                        i18n::tr(lang, "Скачать и установить", "Download & Install")
-                                    }),
                                 )
                                 .clicked()
-                            {
-                                let bus = self.bus.clone();
-                                let st_arc = self.update_status.clone();
-                                st_arc.lock().unwrap().installing = true;
-                                std::thread::spawn(move || {
-                                    if let Err(e) = updater::install_update(&bus, url_c) {
-                                        let mut g = st_arc.lock().unwrap();
-                                        g.installing = false;
-                                        g.error = Some(e);
-                                    }
-                                });
+                                {
+                                    let bus = self.bus.clone();
+                                    let st_arc = self.update_status.clone();
+                                    st_arc.lock().unwrap().installing = true;
+                                    std::thread::spawn(move || {
+                                        if let Err(e) = updater::install_update(&bus, url_c) {
+                                            let mut g = st_arc.lock().unwrap();
+                                            g.installing = false;
+                                            g.error = Some(e);
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
 
-            ui.add_space(6.0);
-            if let Some(ref err) = status.error {
-                ui.label(RichText::new(err).color(Color32::from_rgb(239, 68, 68)));
-            } else if let Some(ref info) = status.info {
-                if info.has_update {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} v{}",
-                            i18n::tr(lang, "Доступна новая версия", "New version available"),
-                            info.latest_version
-                        ))
-                        .color(Color32::from_rgb(56, 189, 248))
-                        .strong(),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(i18n::tr(lang, "Установлена последняя версия", "You are on the latest version"))
-                            .color(Color32::from_rgb(34, 197, 94)),
-                    );
+                ui.add_space(10.0);
+                if let Some(ref err) = status.error {
+                    ui.label(RichText::new(err).color(pal.danger));
+                } else if let Some(ref info) = status.info {
+                    if info.has_update {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} v{}",
+                                i18n::tr(lang, "Доступна новая версия", "New version available"),
+                                info.latest_version
+                            ))
+                            .color(pal.accent)
+                            .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(i18n::tr(
+                                lang,
+                                "Установлена последняя версия",
+                                "You are on the latest version",
+                            ))
+                            .color(pal.success),
+                        );
+                    }
                 }
-            }
-        });
+            },
+        );
 
         if changed {
             self.commit_settings();
@@ -1493,12 +3042,10 @@ impl SettingsWindow {
         if self.recording_hotkey == RecordingHotkey::None {
             return false;
         }
-        // Ignore pure modifier keys
         if matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
             return true;
         }
         if vk == 0x1B {
-            // Esc cancels
             self.recording_hotkey = RecordingHotkey::None;
             return true;
         }
@@ -1535,6 +3082,25 @@ impl SettingsWindow {
         self.set_toast(i18n::tr(lang, "Горячая клавиша сохранена", "Hotkey saved"));
         true
     }
+}
+
+fn sidebar_footer_btn(ui: &mut egui::Ui, pal: Palette, icon: NavIcon, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(212.0, 32.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(8), pal.surface_hover);
+    }
+    let fg = if resp.hovered() { pal.ink } else { pal.ink_secondary };
+    let ir = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::new(15.0, 15.0));
+    draw_nav_icon(p, ir, icon, fg);
+    p.text(
+        Pos2::new(rect.left() + 36.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        fg,
+    );
+    resp.clicked()
 }
 
 fn current_modifiers() -> Modifiers {
@@ -1617,7 +3183,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     if nw > 0 && nh > 0 {
                         win.width = nw;
                         win.height = nh;
-                        win.fb.resize(nw * nh, [20, 24, 34, 255]);
+                        win.fb.resize(nw * nh, [39, 30, 21, 255]);
                         win.dirty = true;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -1753,7 +3319,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         return;
                     }
                     let mods = current_modifiers();
-                    // Handle Ctrl+V paste natively from Windows clipboard!
                     if pressed && mods.ctrl && vk == 0x56 {
                         if let Some(clip) = read_clipboard_text_simple() {
                             win.pending_events.push(Event::Paste(clip));

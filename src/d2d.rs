@@ -397,7 +397,9 @@ impl LayeredSurface {
         }
     }
 
-    /// Draws a pixel-art style card (2px crisp border + 3px offset hard shadow + optional tail notch).
+    /// Draws an authentic Pixel Pal crisp pixel-art card matching companion.css:
+    /// 4px hard shadow + 2px outer dark outline (#070b13) + fill (#101624) + 2px bright border (#38bdf8)
+    /// + 2px top inner highlight + stepped pixel tail.
     pub fn draw_pixel_card(
         &self,
         x: f32,
@@ -410,16 +412,25 @@ impl LayeredSurface {
         tail_x: Option<f32>,
         tail_top: bool,
     ) {
-        // Hard 3px pixel drop shadow
-        self.fill_rect(x + 3.0, y + 3.0, w, h, shadow);
-        // Main body
+        let outer = ColorF::rgb(7, 11, 19);
+        // 4px hard pixel drop shadow
+        self.fill_rect(x + 4.0, y + 4.0, w, h, shadow);
+        // 2px outer black pixel outline (box-shadow: 0 0 0 2px #070b13)
+        self.fill_rect(x - 2.0, y - 2.0, w + 4.0, h + 4.0, outer);
+        // Main body fill
         self.fill_rect(x, y, w, h, bg);
-        // Crisp 2px pixel border
+        // Subtle 2px top inner highlight (inset 0 2px 0 rgba(255,255,255,0.08))
+        self.fill_rect(x + 2.0, y + 2.0, (w - 4.0).max(0.0), 2.0, ColorF::rgba(255, 255, 255, 22));
+        // Crisp 2px bright border
         self.stroke_rect(x, y, w, h, 2.0, border);
         // Stepped pixel tail pointing toward pet
         if let Some(tx) = tail_x {
-            let cx = tx.clamp(x + 12.0, x + w - 12.0).round();
+            let cx = tx.clamp(x + 14.0, x + w - 14.0).round();
             if tail_top {
+                self.fill_rect(cx - 7.0, y - 4.0, 14.0, 4.0, outer);
+                self.fill_rect(cx - 5.0, y - 6.0, 10.0, 2.0, outer);
+                self.fill_rect(cx - 3.0, y - 8.0, 6.0, 2.0, outer);
+
                 self.fill_rect(cx - 5.0, y - 2.0, 10.0, 4.0, bg);
                 self.fill_rect(cx - 5.0, y - 2.0, 2.0, 2.0, border);
                 self.fill_rect(cx + 3.0, y - 2.0, 2.0, 2.0, border);
@@ -428,6 +439,10 @@ impl LayeredSurface {
                 self.fill_rect(cx + 1.0, y - 4.0, 2.0, 2.0, border);
                 self.fill_rect(cx - 1.0, y - 6.0, 2.0, 2.0, border);
             } else {
+                self.fill_rect(cx - 7.0, y + h, 14.0, 4.0, outer);
+                self.fill_rect(cx - 5.0, y + h + 4.0, 10.0, 2.0, outer);
+                self.fill_rect(cx - 3.0, y + h + 6.0, 6.0, 2.0, outer);
+
                 self.fill_rect(cx - 5.0, y + h - 2.0, 10.0, 4.0, bg);
                 self.fill_rect(cx - 5.0, y + h, 2.0, 2.0, border);
                 self.fill_rect(cx + 3.0, y + h, 2.0, 2.0, border);
