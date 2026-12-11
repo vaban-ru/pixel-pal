@@ -41,6 +41,7 @@ use crate::daily_stats::{
 };
 use crate::events::{AppEvent, EventBus};
 use crate::i18n::{self, Lang};
+use crate::remote_display::RemoteServerHandle;
 use crate::skin_engine::{render_skin, CompiledSkin, CompanionMood, PixelStage, RenderState};
 use crate::skins::{load_all_skins, validate_skin_json, SkinRecord, SKIN_PROMPT};
 use crate::storage::{self, AchievementsData, AppSettings};
@@ -135,6 +136,7 @@ pub enum SettingsTab {
     Screenshots,
     System,
     Monitor,
+    Remote,
     Stats,
     Achievements,
     Updates,
@@ -148,6 +150,7 @@ impl SettingsTab {
             "screenshots" => Self::Screenshots,
             "system" => Self::System,
             "monitor" => Self::Monitor,
+            "remote" => Self::Remote,
             "stats" => Self::Stats,
             "achievements" => Self::Achievements,
             "updates" => Self::Updates,
@@ -179,6 +182,7 @@ enum NavIcon {
     Screenshots,
     System,
     Monitor,
+    Remote,
     Stats,
     Achievements,
     Updates,
@@ -192,6 +196,8 @@ struct SettingsWindow {
     shared_settings: Arc<Mutex<AppSettings>>,
     preview_flag: Arc<AtomicBool>,
     force_metrics_flag: Arc<AtomicBool>,
+    remote: RemoteServerHandle,
+    qr_cache: Option<(String, TextureHandle)>,
 
     ctx: Context,
     sw: EguiSoftwareRender,
@@ -252,6 +258,17 @@ pub fn push_sys_metrics(m: &SysMetricsPayload) {
                 unsafe {
                     let _ = InvalidateRect(win.hwnd, None, false);
                 }
+            }
+        }
+    });
+}
+
+pub fn notify_remote_changed() {
+    SETTINGS_WIN.with(|c| {
+        if let Some(win) = c.borrow_mut().as_mut() {
+            win.dirty = true;
+            unsafe {
+                let _ = InvalidateRect(win.hwnd, None, false);
             }
         }
     });
@@ -346,6 +363,7 @@ pub fn open_or_focus(
     shared_settings: Arc<Mutex<AppSettings>>,
     preview_flag: Arc<AtomicBool>,
     force_metrics_flag: Arc<AtomicBool>,
+    remote: RemoteServerHandle,
     achievements: AchievementsData,
     last_metrics: Option<SysMetricsPayload>,
     initial_tab: Option<&str>,
@@ -490,6 +508,8 @@ pub fn open_or_focus(
             shared_settings,
             preview_flag,
             force_metrics_flag,
+            remote,
+            qr_cache: None,
             ctx,
             sw,
             fb: vec![[39, 30, 21, 255]; w * h],
@@ -634,6 +654,12 @@ fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
                 Pos2::new(c.x + 6.5, c.y),
             ];
             p.add(Shape::line(pts.to_vec(), s));
+        }
+        NavIcon::Remote => {
+            // Smartphone / external screen icon
+            let r = Rect::from_center_size(c, Vec2::new(9.2, 13.6));
+            p.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Middle);
+            p.circle_filled(Pos2::new(c.x, r.bottom() - 2.3), 1.0, color);
         }
         NavIcon::Stats => {
             // 3-bar chart icon
@@ -1490,6 +1516,7 @@ impl SettingsWindow {
                             (SettingsTab::Screenshots, NavIcon::Screenshots, i18n::tr(lang, "Скриншоты", "Screenshots")),
                             (SettingsTab::System, NavIcon::System, i18n::tr(lang, "Экран и система", "Display & System")),
                             (SettingsTab::Monitor, NavIcon::Monitor, i18n::tr(lang, "Мониторинг ПК", "PC Monitor")),
+                            (SettingsTab::Remote, NavIcon::Remote, i18n::tr(lang, "Внешний экран", "External Display")),
                             (SettingsTab::Stats, NavIcon::Stats, i18n::tr(lang, "Статистика", "Statistics")),
                             (SettingsTab::Achievements, NavIcon::Achievements, i18n::tr(lang, "Ачивки и фишки", "Achievements & Extras")),
                             (SettingsTab::Updates, NavIcon::Updates, i18n::tr(lang, "Обновления", "Updates")),
@@ -1636,6 +1663,7 @@ impl SettingsWindow {
                                     }
                                     SettingsTab::System => self.ui_system_tab(ui, pal, lang),
                                     SettingsTab::Monitor => self.ui_monitor_tab(ui, pal, lang),
+                                    SettingsTab::Remote => self.ui_remote_tab(ui, pal, lang),
                                     SettingsTab::Stats => self.ui_stats_tab(ui, pal, lang),
                                     SettingsTab::Achievements => {
                                         self.ui_achievements_tab(ui, pal, lang)
@@ -3972,6 +4000,331 @@ impl SettingsWindow {
                         );
                     }
                 }
+            },
+        );
+
+        if changed {
+            self.commit_settings();
+        }
+    }
+
+    // ========================================================================
+    // TAB: External Display (Android)
+    // ========================================================================
+    fn ensure_qr_texture(&mut self, uri: &str) -> Option<TextureHandle> {
+        if let Some((ref cached_uri, ref tex)) = self.qr_cache {
+            if cached_uri == uri {
+                return Some(tex.clone());
+            }
+        }
+        let code = qrcode::QrCode::new(uri.as_bytes()).ok()?;
+        let modules = code.width();
+        let quiet = 4usize;
+        let scale = 6usize;
+        let img_dim = (modules + quiet * 2) * scale;
+        let mut pixels = vec![Color32::WHITE; img_dim * img_dim];
+        for y in 0..modules {
+            for x in 0..modules {
+                if code[(x, y)] == qrcode::Color::Dark {
+                    let px0 = (x + quiet) * scale;
+                    let py0 = (y + quiet) * scale;
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            pixels[(py0 + dy) * img_dim + (px0 + dx)] = Color32::from_rgb(16, 20, 28);
+                        }
+                    }
+                }
+            }
+        }
+        let color_img = ColorImage {
+            size: [img_dim, img_dim],
+            source_size: Vec2::new(img_dim as f32, img_dim as f32),
+            pixels,
+        };
+        let tex = self
+            .ctx
+            .load_texture("remote_qr", color_img, TextureOptions::NEAREST);
+        self.qr_cache = Some((uri.to_string(), tex.clone()));
+        Some(tex)
+    }
+
+    fn ui_remote_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Внешний экран (Android)", "External Display (Android)"),
+            i18n::tr(
+                lang,
+                "Выведите помощника на старый Android-телефон или планшет по локальной сети Wi-Fi.",
+                "Show your companion on an old Android phone or tablet over local Wi-Fi.",
+            ),
+        );
+
+        let mut changed = false;
+        let st = self.remote.status();
+
+        // Card 1: Connection & Pairing
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Подключение по Wi-Fi", "Wi-Fi Connection"),
+            "",
+            |ui| {
+                let (dot_col, lbl) = if let Some(ref dev) = st.connected_device {
+                    (
+                        pal.success,
+                        format!(
+                            "{}: {}",
+                            i18n::tr(lang, "Подключено", "Connected"),
+                            dev
+                        ),
+                    )
+                } else if st.enabled && st.running {
+                    (
+                        pal.accent,
+                        i18n::tr(lang, "Ожидание устройства", "Waiting for device").to_string(),
+                    )
+                } else {
+                    (
+                        pal.ink_muted,
+                        i18n::tr(lang, "Выключено", "Disabled").to_string(),
+                    )
+                };
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot_col);
+                    ui.label(RichText::new(lbl).size(12.5).color(dot_col).strong());
+                });
+            },
+            |ui| {
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Включить сервер внешнего экрана", "Enable external display server"),
+                    i18n::tr(
+                        lang,
+                        "Открыть локальный WebSocket и автообнаружение в домашней Wi-Fi сети",
+                        "Expose local WebSocket & LAN auto-discovery on your home Wi-Fi",
+                    ),
+                    &mut self.settings.remote_display_enabled,
+                    true,
+                );
+
+                if let Some(ref err) = st.last_error {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            i18n::tr(lang, "Ошибка запуска сервера", "Server error"),
+                            err
+                        ))
+                        .size(12.5)
+                        .color(pal.danger),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                if self.settings.remote_display_enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        // Left: QR code
+                        if let Some(tex) = self.ensure_qr_texture(&st.qr_uri) {
+                            egui::Frame::NONE
+                                .fill(Color32::WHITE)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.image((tex.id(), Vec2::new(164.0, 164.0)));
+                                });
+                        }
+                        ui.add_space(18.0);
+                        // Right: PIN, IP, instructions, buttons
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    lang,
+                                    "Отсканируйте QR в приложении Pixel Pal на Android или выберите этот ПК из списка в сети и введите код:",
+                                    "Scan the QR code in Pixel Pal on Android, or pick this PC from LAN discovery and enter the code:",
+                                ))
+                                .size(13.0)
+                                .color(pal.ink_secondary),
+                            );
+                            ui.add_space(10.0);
+
+                            // Big 6-digit PIN badge
+                            let spaced_pin = if st.pin.len() == 6 {
+                                format!("{} {}", &st.pin[..3], &st.pin[3..])
+                            } else {
+                                st.pin.clone()
+                            };
+                            egui::Frame::NONE
+                                .fill(pal.surface_sunken)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
+                                                .size(12.5)
+                                                .color(pal.ink_muted),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(spaced_pin)
+                                                .size(20.0)
+                                                .strong()
+                                                .monospace()
+                                                .color(pal.accent),
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(8.0);
+                            let addr_list = st
+                                .local_ips
+                                .iter()
+                                .take(2)
+                                .map(|ip| format!("{ip}:{}", st.port))
+                                .collect::<Vec<_>>()
+                                .join("  ·  ");
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    i18n::tr(lang, "Адрес в сети", "LAN address"),
+                                    addr_list
+                                ))
+                                .size(12.5)
+                                .monospace()
+                                .color(pal.ink_muted),
+                            );
+
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if tg_capsule_btn(
+                                    ui,
+                                    pal,
+                                    i18n::tr(lang, "Обновить код", "New PIN"),
+                                    BtnKind::Secondary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.remote.regenerate_pin();
+                                    self.qr_cache = None;
+                                    self.set_toast(i18n::tr(
+                                        lang,
+                                        "Код привязки обновлён",
+                                        "Pairing PIN updated",
+                                    ));
+                                }
+                                ui.add_space(6.0);
+                                if tg_capsule_btn(
+                                    ui,
+                                    pal,
+                                    i18n::tr(lang, "Отвязать устройство", "Unpair device"),
+                                    BtnKind::DangerSoft,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    let (new_tok, _new_pin) = self.remote.unpair_and_reset();
+                                    self.settings.remote_display_token = new_tok;
+                                    self.qr_cache = None;
+                                    changed = true;
+                                    self.set_toast(i18n::tr(
+                                        lang,
+                                        "Устройство отвязано",
+                                        "Device unpaired",
+                                    ));
+                                }
+                            });
+                        });
+                    });
+                }
+            },
+        );
+
+        ui.add_space(14.0);
+
+        // Card 2: Display Mode & Sound Routing
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Режим отображения и звук", "Display Mode & Audio"),
+            "",
+            |_| {},
+            |ui| {
+                ui.label(
+                    RichText::new(i18n::tr(lang, "Где показывать помощника", "Where to show the companion"))
+                        .size(13.5)
+                        .strong()
+                        .color(pal.ink),
+                );
+                ui.add_space(6.0);
+                let modes = [
+                    (
+                        "auto",
+                        i18n::tr(lang, "Авто (скрыть на ПК при подключении)", "Auto (hide on PC when connected)"),
+                    ),
+                    (
+                        "phone_only",
+                        i18n::tr(lang, "Всегда скрывать на ПК", "Always hide on PC"),
+                    ),
+                    (
+                        "both",
+                        i18n::tr(lang, "Оба экрана", "Both screens"),
+                    ),
+                ];
+                ui.horizontal_wrapped(|ui| {
+                    for (id, label) in modes {
+                        let sel = self.settings.remote_display_mode == id;
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            label,
+                            if sel { BtnKind::Primary } else { BtnKind::Secondary },
+                            true,
+                        )
+                        .clicked()
+                            && !sel
+                        {
+                            self.settings.remote_display_mode = id.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new(i18n::tr(lang, "Где проигрывать звуки при подключении", "Audio output when connected"))
+                        .size(13.5)
+                        .strong()
+                        .color(pal.ink),
+                );
+                ui.add_space(6.0);
+                let sounds = [
+                    ("pc", i18n::tr(lang, "На ПК", "On PC")),
+                    ("phone", i18n::tr(lang, "На телефоне", "On Phone")),
+                    ("both", i18n::tr(lang, "На обоих", "Both")),
+                ];
+                ui.horizontal_wrapped(|ui| {
+                    for (id, label) in sounds {
+                        let sel = self.settings.remote_display_sound == id;
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            label,
+                            if sel { BtnKind::Primary } else { BtnKind::Secondary },
+                            true,
+                        )
+                        .clicked()
+                            && !sel
+                        {
+                            self.settings.remote_display_sound = id.to_string();
+                            changed = true;
+                        }
+                    }
+                });
             },
         );
 

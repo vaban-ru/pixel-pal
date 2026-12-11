@@ -15,6 +15,7 @@ use crate::daily_stats::{
 use crate::events::{AppEvent, EventBus};
 use crate::i18n::{self, Lang};
 use crate::notifications::WinNotification;
+use crate::remote_display::RemoteServerHandle;
 use crate::skin_engine::{
     render_skin, CompiledSkin, CompanionMood, IdleSceneKind, PixelStage, RenderState, STAGE_H,
     STAGE_W,
@@ -189,6 +190,8 @@ pub struct CompanionState {
     pub dpi_scale: f32,
     pub user_hidden: bool,
     pub hidden_for_fs: bool,
+    pub remote_hidden: bool,
+    pub remote_handle: Option<RemoteServerHandle>,
 
     // Live interaction & physics
     pub hovered_pet: bool,
@@ -352,6 +355,8 @@ impl CompanionState {
             dpi_scale,
             user_hidden: false,
             hidden_for_fs: false,
+            remote_hidden: false,
+            remote_handle: None,
             hovered_pet: false,
             hovered_ui: false,
             hovered_radial: false,
@@ -511,16 +516,51 @@ impl CompanionState {
         }
     }
 
+    pub fn is_desktop_hidden(&self) -> bool {
+        self.user_hidden || self.hidden_for_fs || self.remote_hidden
+    }
+
     pub fn reload_skin(&mut self) {
         let skin = load_single_skin(&self.settings.active_skin_id);
+        let skin_name = skin.name.clone();
         self.compiled_skin = CompiledSkin::compile(skin);
+        if let Some(ref rh) = self.remote_handle {
+            rh.set_skin_name(skin_name);
+        }
         self.needs_redraw = true;
     }
 
     pub fn play_sfx(&self, kind: SoundKind) {
-        if self.settings.sound_enabled && !self.settings.dnd {
-            sound::play_sound(kind);
+        if !self.settings.sound_enabled || self.settings.dnd {
+            return;
         }
+        let connected = self
+            .remote_handle
+            .as_ref()
+            .map(|r| r.is_connected())
+            .unwrap_or(false);
+        if connected {
+            match self.settings.remote_display_sound.as_str() {
+                "phone" => {
+                    if let Some(ref rh) = self.remote_handle {
+                        rh.push_sound(kind);
+                    }
+                    return;
+                }
+                "both" => {
+                    sound::play_sound(kind);
+                    if let Some(ref rh) = self.remote_handle {
+                        rh.push_sound(kind);
+                    }
+                    return;
+                }
+                _ => {
+                    sound::play_sound(kind);
+                    return;
+                }
+            }
+        }
+        sound::play_sound(kind);
     }
 
     pub fn spawn_particle(&mut self, sym: &str, color: ColorF) {
@@ -693,6 +733,7 @@ impl CompanionState {
         self.settings.sys_monitor_enabled
             && !self.user_hidden
             && !self.hidden_for_fs
+            && !self.remote_hidden
             && !self.sleeping
             && !self.has_visible_bubbles()
             && !self.hub_open
@@ -1090,7 +1131,10 @@ impl CompanionState {
                     });
                 }
             }
-            AppEvent::OpenSettings(_) | AppEvent::TakeScreenshot { .. } | AppEvent::Quit => {}
+            AppEvent::OpenSettings(_)
+            | AppEvent::TakeScreenshot { .. }
+            | AppEvent::RemoteCommand(_)
+            | AppEvent::Quit => {}
         }
     }
 
@@ -2338,8 +2382,8 @@ impl CompanionState {
                         self.shake_until = Some(now + Duration::from_millis(180));
                         self.fly_impact_until = Some(now + Duration::from_millis(260));
                         self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
-                        if self.settings.sound_enabled && !self.settings.dnd && self.fly_bounces <= 3 {
-                            sound::play_sound(SoundKind::Click);
+                        if self.fly_bounces <= 3 {
+                            self.play_sfx(SoundKind::Click);
                         }
                     } else {
                         self.fly_vx = 0.0;
@@ -2352,8 +2396,8 @@ impl CompanionState {
                         self.shake_until = Some(now + Duration::from_millis(180));
                         self.fly_impact_until = Some(now + Duration::from_millis(260));
                         self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
-                        if self.settings.sound_enabled && !self.settings.dnd && self.fly_bounces <= 3 {
-                            sound::play_sound(SoundKind::Click);
+                        if self.fly_bounces <= 3 {
+                            self.play_sfx(SoundKind::Click);
                         }
                     } else {
                         self.fly_vx = 0.0;
@@ -2386,12 +2430,10 @@ impl CompanionState {
                         self.shake_until = Some(now + Duration::from_millis(150));
                         self.fly_impact_until = Some(now + Duration::from_millis(220));
                         self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
-                        if self.settings.sound_enabled
-                            && !self.settings.dnd
-                            && self.fly_bounces == 1
+                        if self.fly_bounces == 1
                             && self.fly_init_speed > 500.0 * d
                         {
-                            sound::play_sound(SoundKind::Click);
+                            self.play_sfx(SoundKind::Click);
                         }
                     } else {
                         self.fly_vy = 0.0;
@@ -3319,13 +3361,9 @@ impl CompanionState {
         }
     }
 
-    /// Renders the complete `main` companion window (pet + bubble OR Pixel Hub + mini-player)
-    /// into `surf` and populates `self.hit_zones`.
-    pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
-        self.hit_zones.clear();
-        let sc = self.effective_scale() as f32 * self.dpi_scale;
-        let w = surf.width as f32;
-        let h = surf.height as f32;
+    /// Renders only the 180x158 pixel-art stage into `self.skin_stage` (fast CPU blitting,
+    /// no Direct2D/HWND needed). Returns `true` if the pet is currently in a sleep/DND state.
+    pub fn render_skin_stage(&mut self) -> bool {
         let now = Instant::now();
         let vfx_time = now.duration_since(self.start_time).as_secs_f32();
         let glitch = if self.glitch_until.map(|u| now < u).unwrap_or(false) {
@@ -3432,6 +3470,310 @@ impl CompanionState {
         };
 
         render_skin(&mut self.skin_stage, &self.compiled_skin, &render_state);
+        is_asleep
+    }
+
+    pub fn trigger_remote_shake(&mut self) {
+        let now = Instant::now();
+        let lang = self.lang();
+        self.shake_until = Some(now + Duration::from_millis(650));
+        self.set_mood(CompanionMood::Dizzy, 4000);
+        self.play_sfx(SoundKind::Click);
+        self.spawn_particle("💫", ColorF::rgb(250, 204, 21));
+        self.show_bubble(BubbleState {
+            badge: i18n::tr(lang, "Укачало!", "So Dizzy!").to_string(),
+            title: String::new(),
+            text: i18n::pick_lang(lang, i18n::DIZZY_RU, i18n::DIZZY_EN).to_string(),
+            color_swatch: None,
+            accent_border: None,
+            actions: Vec::new(),
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(now + Duration::from_secs(4)),
+            is_break: false,
+        });
+    }
+
+    pub fn build_remote_state_json(&self) -> String {
+        let now = Instant::now();
+        let lang = self.lang();
+        let is_asleep = self.sleeping || self.settings.dnd;
+        let skin_accent = self
+            .compiled_skin
+            .skin
+            .accent
+            .clone()
+            .unwrap_or_else(|| "#50a8eb".to_string());
+
+        let bubbles: Vec<serde_json::Value> = self
+            .bubbles
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| {
+                let style = match b.style() {
+                    BubbleStyle::Normal => "normal",
+                    BubbleStyle::Escalated => "escalated",
+                    BubbleStyle::Achievement => "achievement",
+                    BubbleStyle::Bsod => "bsod",
+                };
+                let accent_hex = b.accent_border.map(|c| {
+                    format!(
+                        "#{:02x}{:02x}{:02x}",
+                        (c.r * 255.0).round() as u8,
+                        (c.g * 255.0).round() as u8,
+                        (c.b * 255.0).round() as u8
+                    )
+                });
+                let actions: Vec<serde_json::Value> = b
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        serde_json::json!({
+                            "id": a.id,
+                            "label": a.label,
+                            "primary": a.primary,
+                        })
+                    })
+                    .collect();
+                let copied = self
+                    .copied_bubble
+                    .map(|(ci, until)| ci == idx && now < until)
+                    .unwrap_or(false);
+                let clickable = b.click_notif.is_some()
+                    || b.click_open_settings_tab.is_some()
+                    || b.click_open_hub_tab.is_some();
+                serde_json::json!({
+                    "index": idx,
+                    "badge": b.badge,
+                    "title": b.title,
+                    "text": b.text,
+                    "style": style,
+                    "colorSwatch": b.color_swatch,
+                    "accentBorder": accent_hex,
+                    "actions": actions,
+                    "copyableText": b.copyable_text,
+                    "clickable": clickable,
+                    "isBreak": b.is_break,
+                    "copied": copied,
+                })
+            })
+            .collect();
+
+        let hud_rows: Vec<serde_json::Value> = if self.settings.sys_monitor_enabled
+            && has_any_enabled_metric(&self.settings.sys_monitor_metrics)
+        {
+            build_hud_rows(
+                self.last_sys_metrics.as_ref(),
+                &self.settings.sys_monitor_metrics,
+                lang,
+                false,
+            )
+            .into_iter()
+            .map(|r| {
+                let lvl = match r.level {
+                    LevelClass::Ok => "ok",
+                    LevelClass::Warn => "warn",
+                    LevelClass::Crit => "crit",
+                    LevelClass::Good => "good",
+                };
+                serde_json::json!({
+                    "label": r.label,
+                    "pct": r.pct,
+                    "value": r.value,
+                    "level": lvl,
+                    "isBar": r.is_bar,
+                })
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+
+        let particles: Vec<serde_json::Value> = self
+            .particles
+            .iter()
+            .map(|p| {
+                let age_ms = now.duration_since(p.born).as_millis() as u64;
+                let color_hex = format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (p.color.r * 255.0).round() as u8,
+                    (p.color.g * 255.0).round() as u8,
+                    (p.color.b * 255.0).round() as u8
+                );
+                serde_json::json!({
+                    "sym": p.sym,
+                    "color": color_hex,
+                    "xOffset": (p.x_offset * 100.0).round() / 100.0,
+                    "ageMs": (age_ms / 40) * 40,
+                })
+            })
+            .collect();
+
+        let bands: [u8; 5] = [
+            (self.audio_bands[0].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (self.audio_bands[1].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (self.audio_bands[2].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (self.audio_bands[3].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (self.audio_bands[4].clamp(0.0, 1.0) * 100.0).round() as u8,
+        ];
+
+        serde_json::json!({
+            "type": "state",
+            "lang": self.settings.language,
+            "pcDarkTheme": self.is_dark_theme(),
+            "skinId": self.settings.active_skin_id,
+            "skinName": self.compiled_skin.skin.name,
+            "skinAccent": skin_accent,
+            "sleeping": is_asleep,
+            "dnd": self.settings.dnd,
+            "awayActive": self.away_started_at.is_some(),
+            "soundMode": self.settings.remote_display_sound,
+            "miniPlayerEnabled": self.settings.mini_player_enabled,
+            "sysMonitorEnabled": self.settings.sys_monitor_enabled,
+            "activity": {
+                "kind": self.activity.activity,
+                "appName": self.activity.app_name,
+                "isTyping": self.activity.is_typing,
+                "isMusic": self.activity.is_music,
+                "isWatching": self.activity.is_watching,
+                "isInCall": self.activity.is_in_call,
+                "hasMediaSession": self.activity.has_media_session,
+                "mediaPlaying": self.activity.media_playing,
+                "mediaTitle": self.activity.media_title,
+                "mediaArtist": self.activity.media_artist,
+            },
+            "audioBands": bands,
+            "bubbles": bubbles,
+            "hudRows": hud_rows,
+            "particles": particles,
+            "notifCount": self.notif_history.len(),
+            "clipCount": self.clip_history.len(),
+        })
+        .to_string()
+    }
+
+    pub fn build_remote_skin_sync_json(&self) -> String {
+        serde_json::json!({
+            "type": "skin_sync",
+            "skinId": self.settings.active_skin_id,
+            "skinName": self.compiled_skin.skin.name,
+            "equippedAccessory": self.achievements.equipped_accessory,
+            "skinJson": &*self.compiled_skin.skin,
+        })
+        .to_string()
+    }
+
+    pub fn build_remote_hub_json(&self) -> String {
+        let now = Instant::now();
+        let lang_str = self.settings.language.as_str();
+
+        let notifs: Vec<serde_json::Value> = self
+            .notif_history
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| {
+                let copied = self
+                    .copied_notif
+                    .map(|(ci, u)| ci == idx && now < u)
+                    .unwrap_or(false);
+                serde_json::json!({
+                    "index": idx,
+                    "appName": n.app_name,
+                    "title": n.title,
+                    "body": n.body,
+                    "timeStr": n.time_str,
+                    "copied": copied,
+                })
+            })
+            .collect();
+
+        let clips: Vec<serde_json::Value> = self
+            .clip_history
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let copied = self
+                    .copied_clip
+                    .map(|(ci, u)| ci == idx && now < u)
+                    .unwrap_or(false);
+                serde_json::json!({
+                    "index": idx,
+                    "text": c.text,
+                    "timeStr": c.time_str,
+                    "copied": copied,
+                })
+            })
+            .collect();
+
+        let today = &self.daily_stats.data.today;
+        let history: Vec<serde_json::Value> = self
+            .daily_stats
+            .data
+            .history
+            .iter()
+            .take(7)
+            .map(|d| {
+                serde_json::json!({
+                    "date": crate::daily_stats::format_day_label(&d.date, lang_str),
+                    "workSec": d.work_sec,
+                    "workText": format_duration(d.work_sec, lang_str),
+                    "restSec": d.rest_sec,
+                    "restText": format_duration(d.rest_sec, lang_str),
+                    "breaks": d.breaks,
+                })
+            })
+            .collect();
+
+        let top_typing: Vec<serde_json::Value> = self
+            .daily_stats
+            .data
+            .top_typing
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "cpm": r.cpm,
+                    "keys": r.keys,
+                    "durationSec": (r.duration_ms + 500) / 1000,
+                    "timeStr": format_epoch_ms_short(r.at, lang_str),
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "type": "hub",
+            "notifs": notifs,
+            "clips": clips,
+            "stats": {
+                "workSec": today.work_sec,
+                "workText": format_duration(today.work_sec, lang_str),
+                "restSec": today.rest_sec,
+                "restText": format_duration(today.rest_sec, lang_str),
+                "breaks": today.breaks,
+                "activeWorkMin": self.active_work_sec / 60,
+                "breakIntervalMin": self.settings.break_interval_min,
+                "history": history,
+            },
+            "typing": {
+                "todayAvgCpm": avg_cpm(today),
+                "todayBestCpm": today.best_cpm,
+                "todaySessions": today.typing_sessions,
+                "top": top_typing,
+            },
+        })
+        .to_string()
+    }
+
+    /// Renders the complete `main` companion window (pet + bubble OR Pixel Hub + mini-player)
+    /// into `surf` and populates `self.hit_zones`.
+    pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
+        self.hit_zones.clear();
+        let sc = self.effective_scale() as f32 * self.dpi_scale;
+        let w = surf.width as f32;
+        let h = surf.height as f32;
+        let now = Instant::now();
+        let is_asleep = self.render_skin_stage();
         self.skin_stage.to_pbgra32(&mut self.pbgra_buf);
 
         // Compute pet stage placement at bottom-center of main window

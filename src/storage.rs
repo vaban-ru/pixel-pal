@@ -184,6 +184,16 @@ pub struct AppSettings {
     pub sys_monitor_disk: String,
     #[serde(default)]
     pub sys_monitor_metrics: SysMonitorMetrics,
+    #[serde(default = "default_true")]
+    pub remote_display_enabled: bool,
+    #[serde(default = "default_remote_display_mode")]
+    pub remote_display_mode: String,
+    #[serde(default = "default_remote_display_sound")]
+    pub remote_display_sound: String,
+    #[serde(default = "default_remote_display_port")]
+    pub remote_display_port: u16,
+    #[serde(default)]
+    pub remote_display_token: String,
 }
 
 fn default_skin_id() -> String {
@@ -212,6 +222,15 @@ fn default_notif_dur() -> u32 {
 }
 fn default_notif_group() -> u32 {
     4
+}
+fn default_remote_display_mode() -> String {
+    "auto".to_string()
+}
+fn default_remote_display_sound() -> String {
+    "pc".to_string()
+}
+fn default_remote_display_port() -> u16 {
+    47831
 }
 
 impl Default for AppSettings {
@@ -262,6 +281,11 @@ impl Default for AppSettings {
             sys_monitor_interval_sec: default_sys_monitor_interval(),
             sys_monitor_disk: default_sys_monitor_disk(),
             sys_monitor_metrics: SysMonitorMetrics::default(),
+            remote_display_enabled: true,
+            remote_display_mode: default_remote_display_mode(),
+            remote_display_sound: default_remote_display_sound(),
+            remote_display_port: default_remote_display_port(),
+            remote_display_token: String::new(),
         }
     }
 }
