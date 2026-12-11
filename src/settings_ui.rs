@@ -214,6 +214,7 @@ struct SettingsWindow {
     delete_confirm_skin: Option<(String, String)>,
     ignored_apps_text: String,
     local_drives: Vec<String>,
+    disk_select_open: bool,
     last_metrics: Option<SysMetricsPayload>,
     recording_hotkey: RecordingHotkey,
     update_status: Arc<Mutex<UpdateUiStatus>>,
@@ -255,6 +256,20 @@ pub fn push_achievements(data: &AchievementsData) {
             win.dirty = true;
             unsafe {
                 let _ = InvalidateRect(win.hwnd, None, false);
+            }
+        }
+    });
+}
+
+pub fn push_dnd(dnd: bool) {
+    SETTINGS_WIN.with(|c| {
+        if let Some(win) = c.borrow_mut().as_mut() {
+            if win.settings.dnd != dnd {
+                win.settings.dnd = dnd;
+                win.dirty = true;
+                unsafe {
+                    let _ = InvalidateRect(win.hwnd, None, false);
+                }
             }
         }
     });
@@ -436,6 +451,7 @@ pub fn open_or_focus(
             delete_confirm_skin: None,
             ignored_apps_text,
             local_drives: sys_monitor::list_local_drives(),
+            disk_select_open: false,
             last_metrics,
             recording_hotkey: RecordingHotkey::None,
             update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
@@ -698,6 +714,257 @@ fn tg_capsule_btn(
     resp
 }
 
+/// Crisp custom Telegram/Chrome-style range slider (perfectly circular thumb + aligned 4px track).
+fn tg_slider_f64(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    width: f32,
+    val: &mut f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> bool {
+    let thumb_r: f32 = 7.5;
+    let desired = Vec2::new(width.max(60.0), 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let track_l = rect.left() + thumb_r + 1.0;
+    let track_r = (rect.right() - thumb_r - 1.0).max(track_l + 1.0);
+    let track_w = track_r - track_l;
+
+    let mut changed = false;
+    if (resp.clicked() || resp.dragged()) && max > min {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track_l) / track_w).clamp(0.0, 1.0) as f64;
+            let raw = min + t * (max - min);
+            let snapped = if step > 0.0 {
+                let n = ((raw - min) / step).round();
+                (min + n * step).clamp(min, max)
+            } else {
+                raw.clamp(min, max)
+            };
+            // Avoid float drift like 0.30000000000000004
+            let clean = (snapped * 10000.0).round() / 10000.0;
+            if (clean - *val).abs() > 1e-6 {
+                *val = clean;
+                changed = true;
+                resp.mark_changed();
+            }
+        }
+    }
+
+    let frac = if max > min {
+        ((*val - min) / (max - min)).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let cy = rect.center().y;
+    let thumb_x = track_l + frac * track_w;
+    let track_h = 4.0;
+    let track_rect = Rect::from_min_max(
+        Pos2::new(track_l, cy - track_h * 0.5),
+        Pos2::new(track_r, cy + track_h * 0.5),
+    );
+    let active_rect = Rect::from_min_max(
+        Pos2::new(track_l, cy - track_h * 0.5),
+        Pos2::new(thumb_x.max(track_l), cy + track_h * 0.5),
+    );
+    let track_bg = if pal.dark {
+        Color32::from_rgb(0x2d, 0x3a, 0x49)
+    } else {
+        Color32::from_rgb(0xd4, 0xd8, 0xde)
+    };
+
+    let p = ui.painter();
+    p.rect_filled(track_rect, CornerRadius::same(2), track_bg);
+    if active_rect.width() > 0.5 {
+        p.rect_filled(active_rect, CornerRadius::same(2), pal.accent);
+    }
+
+    let hot = resp.hovered() || resp.dragged();
+    let cur_r = if resp.dragged() {
+        8.5
+    } else if resp.hovered() {
+        8.0
+    } else {
+        thumb_r
+    };
+    if hot {
+        p.circle_filled(
+            Pos2::new(thumb_x, cy),
+            cur_r + 4.0,
+            pal.accent.gamma_multiply(0.22),
+        );
+    }
+    let thumb_col = if hot { pal.primary_hover } else { pal.accent };
+    p.circle_filled(Pos2::new(thumb_x, cy), cur_r, thumb_col);
+    p.circle_stroke(
+        Pos2::new(thumb_x, cy),
+        cur_r,
+        Stroke::new(
+            1.0,
+            if pal.dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 55)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+            },
+        ),
+    );
+
+    changed
+}
+
+/// Custom Telegram/Vaban `.base-input.base-select` dropdown (36px height, 10px radius, crisp vector chevron).
+fn tg_select(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    id: &str,
+    width: f32,
+    selected: &mut String,
+    options: &[String],
+    open: &mut bool,
+) -> bool {
+    let mut changed = false;
+    let desired = Vec2::new(width.max(96.0), 36.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if resp.clicked() {
+        *open = !*open;
+    }
+
+    let bg = if *open {
+        pal.surface_sunken
+    } else if resp.hovered() {
+        pal.field_bg_hover
+    } else {
+        pal.field_bg
+    };
+    let border_col = if *open {
+        pal.accent
+    } else if resp.hovered() {
+        pal.border_control.gamma_multiply(0.55)
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    if border_col != Color32::TRANSPARENT {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, border_col),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Selected text (left padding 12px)
+    p.text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        selected.as_str(),
+        egui::FontId::proportional(13.5),
+        pal.ink,
+    );
+
+    // Crisp vector chevron (flips upward when open)
+    let cx = rect.right() - 16.0;
+    let cy = rect.center().y;
+    let chev = Stroke::new(1.5, if *open { pal.accent } else { pal.ink_secondary });
+    if *open {
+        p.line_segment([Pos2::new(cx - 4.0, cy + 2.0), Pos2::new(cx, cy - 2.0)], chev);
+        p.line_segment([Pos2::new(cx, cy - 2.0), Pos2::new(cx + 4.0, cy + 2.0)], chev);
+    } else {
+        p.line_segment([Pos2::new(cx - 4.0, cy - 2.0), Pos2::new(cx, cy + 2.0)], chev);
+        p.line_segment([Pos2::new(cx, cy + 2.0), Pos2::new(cx + 4.0, cy - 2.0)], chev);
+    }
+
+    // Floating dropdown menu anchored right below button (auto-flips upward if near bottom of window)
+    if *open {
+        let est_h = (options.len().max(1) as f32) * 32.0 + 10.0;
+        let win_bottom = ui.ctx().content_rect().bottom();
+        let popup_pos = if rect.bottom() + 4.0 + est_h > win_bottom - 8.0 && rect.top() - 4.0 - est_h >= 8.0 {
+            Pos2::new(rect.left(), rect.top() - est_h - 4.0)
+        } else {
+            Pos2::new(rect.left(), rect.bottom() + 4.0)
+        };
+        let area_resp = egui::Area::new(egui::Id::new(id))
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(4))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { 110 } else { 36 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(width - 8.0);
+                        ui.set_max_width(width - 8.0);
+                        for opt in options {
+                            let is_sel = opt == selected;
+                            let (item_r, mut item_resp) =
+                                ui.allocate_exact_size(Vec2::new(width - 8.0, 32.0), Sense::click());
+                            item_resp = item_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let item_bg = if is_sel {
+                                pal.accent_soft
+                            } else if item_resp.hovered() {
+                                pal.surface_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let ip = ui.painter();
+                            if item_bg != Color32::TRANSPARENT {
+                                ip.rect_filled(item_r, CornerRadius::same(7), item_bg);
+                            }
+                            ip.text(
+                                Pos2::new(item_r.left() + 10.0, item_r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                opt.as_str(),
+                                egui::FontId::proportional(13.5),
+                                if is_sel { pal.accent } else { pal.ink },
+                            );
+                            if is_sel {
+                                // Crisp vector checkmark
+                                let kx = item_r.right() - 14.0;
+                                let ky = item_r.center().y;
+                                let ks = Stroke::new(1.6, pal.accent);
+                                ip.line_segment([Pos2::new(kx - 4.0, ky), Pos2::new(kx - 1.0, ky + 3.0)], ks);
+                                ip.line_segment([Pos2::new(kx - 1.0, ky + 3.0), Pos2::new(kx + 4.5, ky - 3.0)], ks);
+                            }
+                            if item_resp.clicked() {
+                                if !is_sel {
+                                    *selected = opt.clone();
+                                    changed = true;
+                                }
+                                *open = false;
+                            }
+                        }
+                    });
+            });
+
+        // Close dropdown when clicking outside button & popup or pressing Escape
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let clicked_outside = ui.input(|i| i.pointer.any_pressed())
+            && !resp.hovered()
+            && !area_resp.response.rect.contains(
+                ui.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::new(-9999.0, -9999.0))),
+            );
+        if esc || clicked_outside {
+            *open = false;
+        }
+    }
+
+    changed
+}
+
 fn tg_slider_row_u32(
     ui: &mut egui::Ui,
     pal: Palette,
@@ -711,10 +978,14 @@ fn tg_slider_row_u32(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let slider_w = (ui.available_width() - 74.0).max(120.0);
-        ui.spacing_mut().slider_width = slider_w;
-        changed |= ui
-            .add(egui::Slider::new(val, range).show_value(false))
-            .changed();
+        let mut fval = *val as f64;
+        if tg_slider_f64(ui, pal, slider_w, &mut fval, *range.start() as f64, *range.end() as f64, 1.0) {
+            let next = (fval.round() as u32).clamp(*range.start(), *range.end());
+            if next != *val {
+                *val = next;
+                changed = true;
+            }
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{val} {unit}"))
@@ -742,10 +1013,7 @@ fn tg_slider_row_f64(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let slider_w = (ui.available_width() - 74.0).max(120.0);
-        ui.spacing_mut().slider_width = slider_w;
-        changed |= ui
-            .add(egui::Slider::new(val, range).step_by(step).show_value(false))
-            .changed();
+        changed |= tg_slider_f64(ui, pal, slider_w, val, *range.start(), *range.end(), step);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(display)
@@ -2773,28 +3041,22 @@ impl SettingsWindow {
                 ui.add_space(6.0);
                 let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(i18n::tr(lang, "Диск для проверки свободного места", "Drive for disk space"))
-                            .size(13.0)
-                            .color(pal.ink_secondary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("tg_disk_combo")
-                            .selected_text(&self.settings.sys_monitor_disk)
-                            .show_ui(ui, |ui| {
-                                for d in &self.local_drives {
-                                    if ui
-                                        .selectable_value(&mut self.settings.sys_monitor_disk, d.clone(), d)
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    });
-                });
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(i18n::tr(lang, "Диск для проверки свободного места", "Drive for disk space"))
+                        .size(13.5)
+                        .color(pal.ink_secondary),
+                );
+                ui.add_space(6.0);
+                changed |= tg_select(
+                    ui,
+                    pal,
+                    "tg_disk_select_popup",
+                    160.0,
+                    &mut self.settings.sys_monitor_disk,
+                    &self.local_drives,
+                    &mut self.disk_select_open,
+                );
             },
         );
 

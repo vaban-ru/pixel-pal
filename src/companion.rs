@@ -284,6 +284,8 @@ pub struct CompanionState {
     pub pending_drop_skin: Option<(String, String)>, // (id, raw_json)
     pub pending_trash_files: Vec<PathBuf>,
     pub pending_update: Option<UpdateInfo>,
+    pub file_drag_over: bool,
+    pub drop_glow: f32,
 
     // Notification grouping
     pub notif_group_app: String,
@@ -316,6 +318,11 @@ impl CompanionState {
         let compiled_skin = CompiledSkin::compile(skin);
         let now = Instant::now();
         let (win_w, win_h) = compute_main_window_size(settings.scale, dpi_scale);
+        let init_mood = if settings.dnd {
+            CompanionMood::Sleepy
+        } else {
+            CompanionMood::Neutral
+        };
         let mut s = Self {
             bus,
             settings,
@@ -360,7 +367,7 @@ impl CompanionState {
             eating_cursor_until: None,
             last_punish_idx: 0,
             start_time: now,
-            mood: CompanionMood::Neutral,
+            mood: init_mood,
             mood_until: None,
             blink_stage: 0,
             blink_timer: now,
@@ -437,6 +444,8 @@ impl CompanionState {
             pending_drop_skin: None,
             pending_trash_files: Vec::new(),
             pending_update: None,
+            file_drag_over: false,
+            drop_glow: 0.0,
             notif_group_app: String::new(),
             notif_group_count: 0,
             notif_group_at: now - Duration::from_secs(60),
@@ -596,11 +605,47 @@ impl CompanionState {
         });
     }
 
+    pub fn apply_dnd_transition(&mut self, prev_dnd: bool) {
+        if self.settings.dnd && !prev_dnd {
+            self.clear_bubble();
+            self.idle_scene = IdleSceneKind::None;
+            self.target_gaze_x = 0.0;
+            self.target_gaze_y = 0.0;
+            self.gaze_x = 0.0;
+            self.gaze_y = 0.0;
+            self.blink_stage = 0;
+            if !self.break_reminded {
+                self.mood = CompanionMood::Sleepy;
+                self.mood_until = None;
+            }
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+        } else if !self.settings.dnd && prev_dnd {
+            if !self.sleeping && !self.break_reminded {
+                self.mood = CompanionMood::Neutral;
+                self.mood_until = None;
+            }
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+        }
+    }
+
+    pub fn set_file_drag_over(&mut self, over: bool) {
+        if self.file_drag_over != over {
+            self.file_drag_over = over;
+            self.needs_redraw = true;
+        }
+        if over && !self.break_reminded {
+            self.set_mood(CompanionMood::Excited, 1200);
+        }
+    }
+
     pub fn handle_event(&mut self, ev: AppEvent, wa: MonitorWorkArea) {
         let now = Instant::now();
         let lang = self.lang();
         match ev {
             AppEvent::SettingsUpdated(new_s) => {
+                let prev_dnd = self.settings.dnd;
                 let skin_changed = new_s.active_skin_id != self.settings.active_skin_id;
                 let scale_changed = (new_s.scale - self.settings.scale).abs() > 0.001;
                 let dock_turned_on = new_s.dock_to_taskbar && !self.settings.dock_to_taskbar;
@@ -609,13 +654,24 @@ impl CompanionState {
                     self.reload_skin();
                 }
                 if scale_changed {
+                    let old_w = self.win_w;
+                    let old_h = self.win_h;
                     let (nw, nh) = compute_main_window_size(self.effective_scale(), self.dpi_scale);
+                    self.win_x += (old_w - nw) / 2;
+                    self.win_y += old_h - nh;
                     self.win_w = nw;
                     self.win_h = nh;
+                    let min_x = wa.work.x - (nw * 33 / 100);
+                    let max_x = wa.work.x + wa.work.w - (nw * 67 / 100);
+                    let min_y = wa.work.y - (nh * 64 / 100);
+                    let max_y = wa.monitor.y + wa.monitor.h - nh + 16;
+                    self.win_x = self.win_x.clamp(min_x, max_x.max(min_x));
+                    self.win_y = self.win_y.clamp(min_y, max_y.max(min_y));
                 }
                 if dock_turned_on || (self.settings.dock_to_taskbar && (scale_changed || skin_changed)) {
                     self.snap_to_taskbar(wa);
                 }
+                self.apply_dnd_transition(prev_dnd);
                 self.needs_redraw = true;
                 self.hud_needs_redraw = true;
             }
@@ -1654,7 +1710,7 @@ impl CompanionState {
         if let Some(until) = self.mood_until {
             if now >= until {
                 self.mood_until = None;
-                self.mood = if self.sleeping {
+                self.mood = if self.sleeping || self.settings.dnd {
                     CompanionMood::Sleepy
                 } else {
                     CompanionMood::Neutral
@@ -1702,7 +1758,7 @@ impl CompanionState {
         }
 
         // 3. Gaze tracking toward cursor
-        if self.settings.follow_cursor && !self.sleeping {
+        if self.settings.follow_cursor && !self.sleeping && !self.settings.dnd {
             let pet_cx = self.win_x + self.win_w / 2;
             let pet_cy = self.win_y + self.win_h - (PET_BASE_H * self.effective_scale() as f32 * self.dpi_scale * 0.5) as i32;
             let dx = (cursor_pos.0 - pet_cx) as f32;
@@ -1724,7 +1780,7 @@ impl CompanionState {
         }
 
         // 4. Blinking state machine
-        if !self.sleeping {
+        if !self.sleeping && !self.settings.dnd {
             if self.blink_stage == 0 && now >= self.next_blink_at {
                 self.blink_stage = 1;
                 self.blink_timer = now + Duration::from_millis(45);
@@ -1777,6 +1833,18 @@ impl CompanionState {
         let t = now.duration_since(self.start_time).as_secs_f32();
         let now_ms = now.duration_since(self.start_time).as_millis() as u64;
         let is_asleep = self.sleeping || self.settings.dnd;
+
+        // Smooth 0.14s file drop-target glow transition (exact CSS `transition: transform 0.14s ease, filter 0.14s ease`)
+        let target_glow = if self.file_drag_over { 1.0f32 } else { 0.0f32 };
+        if (self.drop_glow - target_glow).abs() > 0.001 {
+            let step = dt / 0.14;
+            if self.drop_glow < target_glow {
+                self.drop_glow = (self.drop_glow + step).min(1.0);
+            } else {
+                self.drop_glow = (self.drop_glow - step).max(0.0);
+            }
+            self.needs_redraw = true;
+        }
 
         // Prune expired floating particles (1.3s lifetime)
         if !self.particles.is_empty() {
@@ -2124,7 +2192,7 @@ impl CompanionState {
             if self.sleeping {
                 self.mood = CompanionMood::Sleepy;
                 self.mood_until = None;
-            } else if self.mood == CompanionMood::Sleepy {
+            } else if self.mood == CompanionMood::Sleepy && !self.settings.dnd {
                 self.mood = CompanionMood::Neutral;
             }
             self.needs_redraw = true;
@@ -2797,19 +2865,28 @@ impl CompanionState {
             0.0
         };
 
-        let eff_mood = if self.mood_until.is_some() || self.break_reminded || self.sleeping || self.settings.dnd {
+        let is_asleep = self.sleeping || self.settings.dnd;
+        let eff_mood = if self.file_drag_over {
+            CompanionMood::Excited
+        } else if self.break_reminded {
+            self.mood
+        } else if is_asleep && self.mood_until.is_none() {
+            CompanionMood::Sleepy
+        } else if self.mood_until.is_some() {
             self.mood
         } else if let Some(sm) = self.scene_mood {
             sm
         } else {
             self.mood
         };
-        let (eff_gx, eff_gy) = if let Some((sgx, sgy)) = self.scene_gaze {
+        let (eff_gx, eff_gy) = if is_asleep && !self.file_drag_over {
+            (0.0, 0.0)
+        } else if let Some((sgx, sgy)) = self.scene_gaze {
             (sgx, sgy)
         } else {
             (self.gaze_x, self.gaze_y)
         };
-        let eff_body_frame = if self.sleeping || eff_mood == CompanionMood::Sleepy {
+        let eff_body_frame = if (is_asleep && !self.file_drag_over) || eff_mood == CompanionMood::Sleepy {
             "sleep"
         } else if eff_mood == CompanionMood::Angry || self.break_escalated {
             if ((vfx_time * 4.5) as i32) % 2 == 0 { "angry" } else { "bounce" }
@@ -2825,7 +2902,7 @@ impl CompanionState {
 
         let render_state = RenderState {
             mood: eff_mood,
-            blink_stage: self.blink_stage,
+            blink_stage: if is_asleep && !self.file_drag_over { 0 } else { self.blink_stage },
             talk_phase: self.talk_phase,
             gaze_x: eff_gx,
             gaze_y: eff_gy,
@@ -2840,7 +2917,7 @@ impl CompanionState {
                 "M"
             },
             body_frame: eff_body_frame,
-            idle_scene: self.idle_scene,
+            idle_scene: if is_asleep { IdleSceneKind::None } else { self.idle_scene },
             scene_progress: scene_p,
             butterfly_pos: self.butterfly_pos,
             stroll_dir: self.walk_dir,
@@ -2849,25 +2926,25 @@ impl CompanionState {
             petting_level: 0.0,
             vfx_time,
             show_shadow: !self.dragging,
-            show_pillow: self.sleeping || self.settings.dnd || self.idle_scene == IdleSceneKind::NapPillow,
+            show_pillow: is_asleep || self.idle_scene == IdleSceneKind::NapPillow,
             docked_floor: self.settings.dock_to_taskbar && !self.dragging && !self.flying && !self.gravity_dropping,
             prefer_left: self.prefer_left,
-            activity: self.activity.activity.clone(),
-            is_typing: self.activity.is_typing,
-            is_music: self.activity.is_music,
-            is_watching: self.activity.is_watching,
-            is_cleaning: self.activity.is_cleaning,
-            is_in_call: self.activity.is_in_call,
+            activity: if is_asleep { "idle".to_string() } else { self.activity.activity.clone() },
+            is_typing: !is_asleep && self.activity.is_typing,
+            is_music: !is_asleep && self.activity.is_music,
+            is_watching: !is_asleep && self.activity.is_watching,
+            is_cleaning: !is_asleep && self.activity.is_cleaning,
+            is_in_call: !is_asleep && self.activity.is_in_call,
             eating_cursor: self.eating_cursor_until.map(|u| now < u).unwrap_or(false),
             fly_vel: if self.flying {
                 Some([(self.fly_vx / 28.0).clamp(-1.0, 1.0), (self.fly_vy / 28.0).clamp(-1.0, 1.0)])
             } else {
                 None
             },
-            is_watching_task: self.watcher_status.active,
+            is_watching_task: !is_asleep && self.watcher_status.active,
             anim_frame: self.anim_frame,
-            show_headphones: self.activity.is_music,
-            audio_bands: self.audio_bands,
+            show_headphones: !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
+            audio_bands: if is_asleep { [0.0; 5] } else { self.audio_bands },
             equipped_accessory: self.achievements.equipped_accessory.clone(),
         };
 
@@ -2885,23 +2962,55 @@ impl CompanionState {
 
         let head_top_v = self.compiled_skin.head_top_virtual_y(
             self.achievements.equipped_accessory.as_deref(),
-            self.activity.is_music,
+            !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
         ) as f32;
         let head_top_px = (pet_y + head_top_v * px_scale).round();
 
         surf.begin_draw();
 
-        // 1. Draw pet sprite
-        surf.draw_pbgra_nearest(
-            STAGE_W as u32,
-            STAGE_H as u32,
-            &self.pbgra_buf,
-            pet_x,
-            pet_y,
-            draw_w,
-            draw_h,
-            1.0,
-        );
+        // 1. Draw pet sprite (+ exact v1.8.2 `.pet-wrap.drop-target` cyan Gaussian glow & scale(1.05) on file hover!)
+        if self.drop_glow > 0.001 {
+            let gt = self.drop_glow * self.drop_glow * (3.0 - 2.0 * self.drop_glow);
+            let scale_mul = 1.0 + 0.05 * gt;
+            let eff_w = draw_w * scale_mul;
+            let eff_h = draw_h * scale_mul;
+            let eff_x = pet_x - (eff_w - draw_w) * 0.5;
+            let eff_y = pet_y - (eff_h - draw_h) * 0.5;
+
+            let (gw, gh, pad, glow_buf) = build_drop_target_glow(&self.pbgra_buf, STAGE_W, STAGE_H, gt);
+            let pad_px = (pad * 2) as f32 * (eff_w / STAGE_W as f32);
+            surf.draw_pbgra_linear(
+                gw as u32,
+                gh as u32,
+                &glow_buf,
+                eff_x - pad_px,
+                eff_y - pad_px,
+                eff_w + pad_px * 2.0,
+                eff_h + pad_px * 2.0,
+                1.0,
+            );
+            surf.draw_pbgra_nearest(
+                STAGE_W as u32,
+                STAGE_H as u32,
+                &self.pbgra_buf,
+                eff_x,
+                eff_y,
+                eff_w,
+                eff_h,
+                1.0,
+            );
+        } else {
+            surf.draw_pbgra_nearest(
+                STAGE_W as u32,
+                STAGE_H as u32,
+                &self.pbgra_buf,
+                pet_x,
+                pet_y,
+                draw_w,
+                draw_h,
+                1.0,
+            );
+        }
 
         // 1b. Draw floating particles above pet (exact .particle @keyframes floatUp 1.3s from companion.css!)
         if !self.particles.is_empty() {
@@ -3001,12 +3110,19 @@ impl CompanionState {
         self.cursor_local.map(|(cx, cy)| r.contains(cx, cy)).unwrap_or(false)
     }
 
+    /// Minimum window-local Y for overlays so cards NEVER clip above the top edge of the monitor.
+    fn overlay_min_y(&self) -> f32 {
+        let d = self.dpi_scale;
+        let mon_top = self.last_wa.work.y as f32;
+        (mon_top - self.win_y as f32 + 8.0 * d).max(6.0 * d)
+    }
+
     /// Computes horizontal shift & visible width limit so overlays NEVER clip off screen edges
     /// (exact match to companion.ts `updateOverlayPlacement`).
     fn overlay_x_and_max_w(&self, win_w: f32, box_w: f32) -> (f32, f32) {
         let d = self.dpi_scale;
         let margin = (10.0 * d).round();
-        let pad_win = (6.0 * d).round();
+        let pad_win = (8.0 * d).round();
         let mon_left = self.last_wa.work.x as f32;
         let mon_right = if self.last_wa.work.w > 0 {
             (self.last_wa.work.x + self.last_wa.work.w) as f32
@@ -3015,7 +3131,7 @@ impl CompanionState {
         };
         let visible_left = (self.win_x as f32 + pad_win).max(mon_left + margin);
         let visible_right = (self.win_x as f32 + win_w - pad_win).min(mon_right - margin);
-        let max_vis_w = (visible_right - visible_left).max(210.0 * d);
+        let max_vis_w = (visible_right - visible_left).max(180.0 * d);
 
         let w = box_w.min(win_w - pad_win * 2.0);
         let centered_x = (win_w - w) * 0.5;
@@ -3095,11 +3211,13 @@ impl CompanionState {
             (9.0 * d + btn_fs * 1.1 + 18.0 * d).round()
         };
 
+        let min_y = self.overlay_min_y();
+        let avail_h = (head_top_px - min_y - 6.0 * d).max(52.0 * d);
         let card_h = (pad_t + header_h + header_gap + title_h + body_h + actions_h + pad_b)
-            .min((head_top_px - 14.0 * d).max(52.0 * d))
+            .min(avail_h)
             .round();
         let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
-        let card_y = (head_top_px - card_h - 6.0 * d).max(6.0 * d).round();
+        let card_y = (head_top_px - card_h - 6.0 * d).max(min_y).round();
         let card_rect = UiRect {
             x: card_x,
             y: card_y,
@@ -3394,13 +3512,15 @@ impl CompanionState {
         let desired_w = (self.settings.hub_width.map(|v| v as f32).unwrap_or(default_w_css)) * d;
         let desired_h = (self.settings.hub_height.map(|v| v as f32).unwrap_or(default_h_css)) * d;
 
+        let min_y = self.overlay_min_y();
         let (_, max_vis_w) = self.overlay_x_and_max_w(win_w, desired_w);
-        let max_w = (win_w * 0.96).min(max_vis_w).max(210.0 * d);
-        let max_h = (head_top_px - 14.0 * d).max(130.0 * d);
-        let card_w = desired_w.clamp(210.0 * d, max_w).round();
+        let max_w = (win_w * 0.96).min(max_vis_w).max(180.0 * d);
+        let avail_h = (head_top_px - min_y - 6.0 * d).max(130.0 * d);
+        let max_h = (head_top_px - 14.0 * d).min(avail_h).max(130.0 * d);
+        let card_w = desired_w.clamp(180.0 * d, max_w).round();
         let card_h = desired_h.clamp(130.0 * d, max_h).round();
         let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
-        let card_y = (head_top_px - card_h - 6.0 * d).max(6.0 * d).round();
+        let card_y = (head_top_px - card_h - 6.0 * d).max(min_y).round();
 
         let card_rect = UiRect {
             x: card_x,
@@ -4345,7 +4465,8 @@ impl CompanionState {
         let mp_w = (win_w * 0.48).clamp(190.0 * d, win_w - 16.0 * d).round();
         let mp_h = (66.0 * d).round();
         let (mp_x, _) = self.overlay_x_and_max_w(win_w, mp_w);
-        let mp_y = (head_top_px - mp_h - 6.0 * d).max(6.0 * d).round();
+        let min_y = self.overlay_min_y();
+        let mp_y = (head_top_px - mp_h - 6.0 * d).max(min_y).round();
 
         surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(win_w * 0.5), false, d);
 
@@ -4584,5 +4705,142 @@ fn notif_combined_text(item: &NotifHistoryItem) -> String {
         item.title.clone()
     } else {
         format!("{}: {}", item.title, item.body)
+    }
+}
+
+/// Builds a smooth half-resolution Gaussian-blurred cyan glow halo matching CSS
+/// `filter: drop-shadow(0 0 12px rgba(56, 189, 248, 0.85))` in <0.1 ms.
+fn build_drop_target_glow(pbgra: &[u8], src_w: usize, src_h: usize, intensity: f32) -> (usize, usize, usize, Vec<u8>) {
+    const PAD: usize = 10;
+    const RAD: usize = 9;
+    let hw = src_w / 2;
+    let hh = src_h / 2;
+    let gw = hw + PAD * 2;
+    let gh = hh + PAD * 2;
+
+    let mut a0 = vec![0.0f32; gw * gh];
+    for y in 0..hh {
+        let sy0 = y * 2;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        for x in 0..hw {
+            let sx0 = x * 2;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let s = pbgra[(sy0 * src_w + sx0) * 4 + 3] as f32
+                + pbgra[(sy0 * src_w + sx1) * 4 + 3] as f32
+                + pbgra[(sy1 * src_w + sx0) * 4 + 3] as f32
+                + pbgra[(sy1 * src_w + sx1) * 4 + 3] as f32;
+            a0[(y + PAD) * gw + (x + PAD)] = s * (1.0 / (4.0 * 255.0));
+        }
+    }
+
+    // 1D Gaussian kernel (sigma = 3.0 on half-res == 6.0 CSS px == CSS 12px drop-shadow blur)
+    let sigma = 3.0f32;
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    let mut kern = [0.0f32; RAD * 2 + 1];
+    let mut ksum = 0.0f32;
+    for i in 0..kern.len() {
+        let d = i as f32 - RAD as f32;
+        let w = (-d * d * inv2s2).exp();
+        kern[i] = w;
+        ksum += w;
+    }
+    for w in &mut kern {
+        *w /= ksum;
+    }
+
+    // Horizontal blur
+    let mut a1 = vec![0.0f32; gw * gh];
+    for y in 0..gh {
+        let row = y * gw;
+        for x in 0..gw {
+            let mut acc = 0.0f32;
+            for k in 0..kern.len() {
+                let xx = x as isize + k as isize - RAD as isize;
+                if xx >= 0 && (xx as usize) < gw {
+                    acc += a0[row + xx as usize] * kern[k];
+                }
+            }
+            a1[row + x] = acc;
+        }
+    }
+
+    // Vertical blur + tint to premultiplied PBGRA32 (#38bdf8 = rgb(56, 189, 248))
+    let mut out = vec![0u8; gw * gh * 4];
+    let gain = 0.92 * intensity.clamp(0.0, 1.0);
+    for y in 0..gh {
+        for x in 0..gw {
+            let mut acc = 0.0f32;
+            for k in 0..kern.len() {
+                let yy = y as isize + k as isize - RAD as isize;
+                if yy >= 0 && (yy as usize) < gh {
+                    acc += a1[yy as usize * gw + x] * kern[k];
+                }
+            }
+            let a = (acc * gain).clamp(0.0, 1.0);
+            let off = (y * gw + x) * 4;
+            out[off] = (248.0 * a).round() as u8;     // B
+            out[off + 1] = (189.0 * a).round() as u8; // G
+            out[off + 2] = (56.0 * a).round() as u8;  // R
+            out[off + 3] = (255.0 * a).round() as u8; // A
+        }
+    }
+
+    (gw, gh, PAD, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win_monitor::MonitorRect;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn verifies_drop_glow_dnd_sleep_and_overlay_screen_clamping() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let d2d = D2dContext::new().expect("D2dContext::new");
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.scale = 1.3;
+        settings.hub_width = Some(523);
+        settings.hub_height = Some(394);
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.25);
+        comp.last_wa = MonitorWorkArea {
+            monitor: MonitorRect { x: 0, y: 0, w: 2560, h: 1440 },
+            work: MonitorRect { x: 0, y: 0, w: 2560, h: 1380 },
+        };
+
+        // 1. Top + Right edge clamping: pet dragged near top-right corner
+        comp.win_x = 2023;
+        comp.win_y = -220;
+        comp.hub_open = true;
+        let mut surf = LayeredSurface::new(&d2d, comp.win_w, comp.win_h).expect("LayeredSurface");
+        comp.render_main(&d2d, &mut surf);
+        let hr = comp.hub_rect.expect("hub_rect must be set");
+        let screen_top = comp.win_y as f32 + hr.y;
+        let screen_right = comp.win_x as f32 + hr.x + hr.w;
+        assert!(screen_top >= 0.0, "Hub clipped off top of monitor: screen_top={screen_top}");
+        assert!(screen_right <= 2560.0, "Hub clipped off right of monitor: screen_right={screen_right}");
+
+        // 2. DND immediately puts companion to sleep
+        comp.hub_open = false;
+        let prev = comp.settings.dnd;
+        comp.settings.dnd = true;
+        comp.apply_dnd_transition(prev);
+        assert_eq!(comp.mood, CompanionMood::Sleepy);
+        assert!(comp.bubble.is_none());
+
+        // 3. File drag-over glow builds non-empty cyan halo around sprite
+        comp.set_file_drag_over(true);
+        comp.drop_glow = 1.0;
+        assert_eq!(comp.mood, CompanionMood::Excited);
+        comp.render_main(&d2d, &mut surf);
+        let (_, _, _, glow) = build_drop_target_glow(&comp.pbgra_buf, STAGE_W, STAGE_H, 1.0);
+        let cyan_pixels = glow
+            .chunks_exact(4)
+            .filter(|px| px[3] > 20 && px[0] > px[2]) // B > R => cyan tint
+            .count();
+        assert!(cyan_pixels > 200, "Expected visible cyan drop-target glow, got {cyan_pixels} px");
     }
 }

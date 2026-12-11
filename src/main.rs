@@ -30,10 +30,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::core::{implement, w};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM};
+use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{
+    IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
+};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -99,6 +104,149 @@ thread_local! {
     static APP: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
 }
 
+fn hdrop_formatetc() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+fn data_object_has_files(obj: &IDataObject) -> bool {
+    unsafe { obj.QueryGetData(&hdrop_formatetc()).is_ok() }
+}
+
+fn extract_dropped_paths(obj: &IDataObject) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let Ok(mut stg) = (unsafe { obj.GetData(&hdrop_formatetc()) }) else {
+        return paths;
+    };
+    unsafe {
+        let hglobal = stg.u.hGlobal;
+        if !hglobal.is_invalid() {
+            let hdrop = HDROP(hglobal.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])));
+                    }
+                }
+            }
+        }
+        ReleaseStgMedium(&mut stg);
+    }
+    paths
+}
+
+#[implement(IDropTarget)]
+struct CompanionDropTarget {
+    hwnd: HWND,
+    has_files: Cell<bool>,
+}
+
+use std::cell::Cell;
+
+impl IDropTarget_Impl for CompanionDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: Option<&IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let ok = pdataobj.map(data_object_has_files).unwrap_or(false);
+        self.has_files.set(ok);
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+            }
+        }
+        if ok {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.companion.set_file_drag_over(true);
+                    app.adjust_timer_rate();
+                    app.present_main();
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let ok = self.has_files.get();
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+            }
+        }
+        if ok {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if !app.companion.file_drag_over {
+                        app.companion.set_file_drag_over(true);
+                        app.adjust_timer_rate();
+                        app.present_main();
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        self.has_files.set(false);
+        APP.with(|cell| {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                app.companion.set_file_drag_over(false);
+                app.adjust_timer_rate();
+                app.present_main();
+            }
+        });
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: Option<&IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        self.has_files.set(false);
+        let paths = pdataobj.map(extract_dropped_paths).unwrap_or_default();
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = if paths.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+            }
+        }
+        APP.with(|cell| {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                app.companion.set_file_drag_over(false);
+                app.adjust_timer_rate();
+                if !paths.is_empty() {
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.hwnd);
+                    app.companion.handle_event(AppEvent::FilesDropped(paths), wa);
+                }
+                app.present_main();
+                app.update_hud();
+            }
+        });
+        Ok(())
+    }
+}
+
 fn parse_cli_settings_arg() -> Option<Option<String>> {
     for arg in std::env::args().skip(1) {
         if arg == "--settings" {
@@ -131,7 +279,7 @@ fn parse_cli_hub_arg() -> Option<HubTab> {
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let mut settings = storage::load_settings();
@@ -215,7 +363,14 @@ fn main() {
             return;
         };
 
-        DragAcceptFiles(main_hwnd, true);
+        let drop_target: IDropTarget = CompanionDropTarget {
+            hwnd: main_hwnd,
+            has_files: Cell::new(false),
+        }
+        .into();
+        if RegisterDragDrop(main_hwnd, &drop_target).is_err() {
+            DragAcceptFiles(main_hwnd, true);
+        }
         bus.bind_hwnd(main_hwnd);
 
         let dpi = GetDpiForWindow(main_hwnd);
@@ -226,12 +381,16 @@ fn main() {
         };
         let mut companion = CompanionState::new(bus.clone(), settings.clone(), achievements, dpi_scale);
 
-        // Initial position
+        // Initial position (clamped to current monitor work area so pet & overlays never start off-screen)
         let wa = win_monitor::get_monitor_work_area_for_hwnd(main_hwnd);
         companion.last_wa = wa;
         if let (Some(px), Some(py)) = (settings.pos_x, settings.pos_y) {
-            companion.win_x = px.clamp(wa.work.x - companion.win_w / 2, wa.work.x + wa.work.w - 40);
-            companion.win_y = py.clamp(wa.work.y - companion.win_h / 2, wa.work.y + wa.work.h - 40);
+            let min_x = wa.work.x - (companion.win_w * 33 / 100);
+            let max_x = wa.work.x + wa.work.w - (companion.win_w * 67 / 100);
+            let min_y = wa.work.y - (companion.win_h * 64 / 100);
+            let max_y = wa.monitor.y + wa.monitor.h - companion.win_h + 16;
+            companion.win_x = px.clamp(min_x, max_x.max(min_x));
+            companion.win_y = py.clamp(min_y, max_y.max(min_y));
         } else {
             companion.win_x = wa.work.x + wa.work.w - companion.win_w - 28;
             companion.win_y = wa.work.y + wa.work.h - companion.win_h - 10;
@@ -330,6 +489,7 @@ fn main() {
         }
 
         // Clean shutdown
+        let _ = RevokeDragDrop(main_hwnd);
         remove_tray_icon(main_hwnd);
         APP.with(|cell| {
             if let Some(mut app) = cell.borrow_mut().take() {
@@ -340,6 +500,7 @@ fn main() {
                 }
             }
         });
+        OleUninitialize();
     }
 }
 
@@ -402,6 +563,10 @@ impl AppRuntime {
         if self.companion.user_hidden || self.companion.hidden_for_fs {
             return;
         }
+        self.companion.last_wa = win_monitor::get_monitor_work_area_for_point(
+            self.companion.win_x + self.companion.win_w / 2,
+            self.companion.win_y + self.companion.win_h / 2,
+        );
         if self
             .main_surf
             .resize_if_needed(&self.d2d, self.companion.win_w, self.companion.win_h)
@@ -475,12 +640,15 @@ impl AppRuntime {
     }
 
     fn adjust_timer_rate(&mut self) {
+        let glow_anim = self.companion.file_drag_over
+            || (self.companion.drop_glow > 0.001 && self.companion.drop_glow < 0.999);
         let desired_ms = if self.companion.dragging
             || self.companion.flying
             || self.companion.gravity_dropping
+            || glow_anim
         {
             16
-        } else if self.companion.sleeping
+        } else if (self.companion.sleeping || self.companion.settings.dnd)
             && self.companion.bubble.is_none()
             && !self.companion.hub_open
         {
@@ -617,9 +785,15 @@ impl AppRuntime {
                     self.update_hud();
                 }
                 TRAY_CMD_DND => {
-                    self.companion.settings.dnd = !self.companion.settings.dnd;
+                    let prev_dnd = self.companion.settings.dnd;
+                    self.companion.settings.dnd = !prev_dnd;
                     let _ = storage::save_settings(&self.companion.settings);
                     *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                    settings_ui::push_dnd(self.companion.settings.dnd);
+                    self.companion.apply_dnd_transition(prev_dnd);
+                    self.present_main();
+                    self.update_hud();
+                    self.adjust_timer_rate();
                 }
                 TRAY_CMD_SCREENSHOT => {
                     self.start_screenshot(false);
@@ -993,13 +1167,18 @@ unsafe extern "system" fn main_wnd_proc(
 
                 if app.companion.dragging {
                     let cur = win_monitor::get_cursor_pos();
+                    let wa = win_monitor::get_monitor_work_area_for_point(cur.0, cur.1);
                     let dx = cur.0 - app.companion.drag_start_cursor.0;
                     let dy = cur.1 - app.companion.drag_start_cursor.1;
                     if (dx as f32).hypot(dy as f32) > 4.0 {
                         app.companion.drag_moved = true;
                     }
-                    app.companion.win_x = app.companion.drag_start_win.0 + dx;
-                    app.companion.win_y = app.companion.drag_start_win.1 + dy;
+                    let min_x = wa.work.x - (app.companion.win_w * 33 / 100);
+                    let max_x = wa.work.x + wa.work.w - (app.companion.win_w * 67 / 100);
+                    let min_y = wa.work.y - (app.companion.win_h * 64 / 100);
+                    let max_y = wa.monitor.y + wa.monitor.h - app.companion.win_h + 16;
+                    app.companion.win_x = (app.companion.drag_start_win.0 + dx).clamp(min_x, max_x.max(min_x));
+                    app.companion.win_y = (app.companion.drag_start_win.1 + dy).clamp(min_y, max_y.max(min_y));
 
                     // Track shake velocity for dizzy easter egg & throw velocity
                     let now = Instant::now();
