@@ -88,10 +88,9 @@ Want your own character, pet, game hero or mascot? An AI chatbot can draw one fo
 Go to the [Releases](https://github.com/vaban-ru/pixel-pal/releases/latest) page and download one of:
 
 - **`Pixel-Pal_x.y.z_x64-setup.exe`**: a regular installer (recommended).
-- **`Pixel-Pal_x.y.z_x64_en-US.msi`**: an installer for those who prefer MSI.
 - **`pixel-pal.exe`**: a portable version, no installation needed.
 
-Works on Windows 10 and 11, nothing else to install.
+Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native Rust (Direct2D / Win32, no WebView2 or browser runtime) — using ~16 MB RAM and 0 MB GPU VRAM in idle.
 
 ---
 
@@ -105,14 +104,13 @@ Works on Windows 10 and 11, nothing else to install.
 
 ## For developers
 
-You'll need Windows 10/11, Node.js 18+, Rust and Visual Studio C++ Build Tools.
+You'll need Windows 10/11, Rust (MSVC toolchain) and Visual Studio C++ Build Tools (Node.js is no longer required).
 
 ```bash
 git clone https://github.com/vaban-ru/pixel-pal.git
 cd pixel-pal
-npm install
-npm run tauri dev      # run in dev mode
-npm run tauri build    # build the installers into src-tauri/target/release/bundle/
+cargo run --release     # run native release build
+cargo build --release   # build target/release/pixel-pal.exe
 ```
 
 ---

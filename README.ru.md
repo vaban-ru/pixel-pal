@@ -88,10 +88,9 @@ Pixel Pal сидит поверх окон, следит глазами за к�
 Откройте страницу [Releases](https://github.com/vaban-ru/pixel-pal/releases/latest) и скачайте один из файлов:
 
 - **`Pixel-Pal_x.y.z_x64-setup.exe`**: обычный установщик (советую его).
-- **`Pixel-Pal_x.y.z_x64_en-US.msi`**: установщик для тех, кому привычнее MSI.
 - **`pixel-pal.exe`**: портативная версия, устанавливать не нужно.
 
-Работает на Windows 10 и 11, больше ничего устанавливать не придётся.
+Работает на Windows 10 и 11. Начиная с v2.0.0 Pixel Pal полностью написан на нативном Rust (Direct2D / Win32, без WebView2 и лишних зависимостей) — потребляет ~16 МБ оперативной памяти и 0 МБ видеопамяти в простое.
 
 ---
 
@@ -105,14 +104,13 @@ Pixel Pal сидит поверх окон, следит глазами за к�
 
 ## Для разработчиков
 
-Понадобятся Windows 10/11, Node.js 18+, Rust и Visual Studio C++ Build Tools.
+Понадобятся Windows 10/11, Rust (MSVC toolchain) и Visual Studio C++ Build Tools (Node.js больше не требуется).
 
 ```bash
 git clone https://github.com/vaban-ru/pixel-pal.git
 cd pixel-pal
-npm install
-npm run tauri dev      # запуск в режиме разработки
-npm run tauri build    # сборка установщиков в src-tauri/target/release/bundle/
+cargo run --release     # запуск нативной релизной сборки
+cargo build --release   # сборка target/release/pixel-pal.exe
 ```
 
 ---
