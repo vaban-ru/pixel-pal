@@ -30,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadIconW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, CS_DBLCLKS,
     CW_USEDEFAULT, IDC_ARROW, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::achievements::ACHIEVEMENTS;
@@ -295,6 +295,20 @@ pub fn push_quick_toggles(sys_monitor_enabled: bool, dock_to_taskbar: bool) {
                     unsafe {
                         let _ = InvalidateRect(win.hwnd, None, false);
                     }
+                }
+            }
+        }
+    });
+}
+
+pub fn push_toast(msg: String) {
+    SETTINGS_WIN.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.set_toast(msg);
+                win.dirty = true;
+                unsafe {
+                    let _ = InvalidateRect(win.hwnd, None, false);
                 }
             }
         }
@@ -1139,11 +1153,21 @@ impl SettingsWindow {
         self.toast = Some((msg.into(), Instant::now() + std::time::Duration::from_secs(3)));
     }
 
+    fn set_recording_hotkey(&mut self, next: RecordingHotkey) {
+        let was_rec = self.recording_hotkey != RecordingHotkey::None;
+        let now_rec = next != RecordingHotkey::None;
+        self.recording_hotkey = next;
+        if was_rec != now_rec {
+            self.bus.send(AppEvent::SetHotkeyRecording(now_rec));
+        }
+    }
+
     fn commit_settings(&mut self) {
         self.settings.scale = self.settings.scale.clamp(0.5, 2.5);
         self.settings.opacity = self.settings.opacity.clamp(0.25, 1.0);
         self.settings.break_interval_min = self.settings.break_interval_min.clamp(1, 240);
         self.settings.idle_reset_min = self.settings.idle_reset_min.clamp(1, 30);
+        self.settings.min_break_min = self.settings.min_break_min.clamp(1, 15);
         self.settings.escalate_after_min = self.settings.escalate_after_min.clamp(1, 60);
         self.settings.bubble_font_size = self.settings.bubble_font_size.clamp(10, 22);
         self.settings.sys_monitor_interval_sec = self.settings.sys_monitor_interval_sec.clamp(1, 5);
@@ -1481,7 +1505,7 @@ impl SettingsWindow {
                             );
                             if resp.clicked() {
                                 self.tab = t;
-                                self.recording_hotkey = RecordingHotkey::None;
+                                self.set_recording_hotkey(RecordingHotkey::None);
                                 if t == SettingsTab::Stats {
                                     self.daily_stats = DailyStatsStore::load().data;
                                 }
@@ -2180,6 +2204,31 @@ impl SettingsWindow {
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
+                    i18n::tr(
+                        lang,
+                        "Мин. перерыв для «Ухожу на перерыв» (минут)",
+                        "Min. break for \"Stepping away\" (minutes)",
+                    ),
+                    &mut self.settings.min_break_min,
+                    1..=15,
+                    unit_min,
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::tr(
+                            lang,
+                            "После нажатия «Ухожу на перерыв» (в трее или Хабе) даётся 15 сек на завершение дел. Если вернуться раньше минимума — помощник поворчит и не сбросит таймер.",
+                            "After clicking \"Stepping away\" (in tray or Hub), you get a 15s grace window. Returning before the minimum makes Pal grumble without resetting the timer.",
+                        ))
+                        .size(12.0)
+                        .color(pal.ink_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                changed |= tg_slider_row_u32(
+                    ui,
+                    pal,
                     i18n::tr(lang, "Переходить в настойчивый режим при игноре (минут)", "Escalate if ignored for (minutes)"),
                     &mut self.settings.escalate_after_min,
                     1..=30,
@@ -2243,6 +2292,7 @@ impl SettingsWindow {
         let mut test_soft = false;
         let mut test_esc = false;
         let mut do_reset = false;
+        let mut do_away = false;
         tg_card(
             ui,
             pal,
@@ -2250,7 +2300,18 @@ impl SettingsWindow {
             "",
             |_| {},
             |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Ухожу на перерыв", "Stepping away"),
+                        BtnKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_away = true;
+                    }
                     if tg_capsule_btn(
                         ui,
                         pal,
@@ -2287,6 +2348,15 @@ impl SettingsWindow {
                 });
             },
         );
+
+        if do_away {
+            self.bus.send(AppEvent::ToggleAwayBreak);
+            self.set_toast(i18n::tr(
+                lang,
+                "Перерыв запущен — у тебя 15 сек доделать дела",
+                "Break started — 15s grace period to wrap up",
+            ));
+        }
 
         if test_soft {
             self.bus.send(AppEvent::TriggerTestBreak { escalated: false });
@@ -2496,7 +2566,7 @@ impl SettingsWindow {
                         .clicked()
                         {
                             self.settings.screenshot_hotkey.clear();
-                            self.recording_hotkey = RecordingHotkey::None;
+                            self.set_recording_hotkey(RecordingHotkey::None);
                             changed = true;
                         }
                         ui.add_space(6.0);
@@ -2517,7 +2587,11 @@ impl SettingsWindow {
                         )
                         .clicked()
                         {
-                            self.recording_hotkey = RecordingHotkey::Region;
+                            self.set_recording_hotkey(if is_rec {
+                                RecordingHotkey::None
+                            } else {
+                                RecordingHotkey::Region
+                            });
                         }
                     });
                 });
@@ -2546,7 +2620,7 @@ impl SettingsWindow {
                         .clicked()
                         {
                             self.settings.screenshot_full_hotkey.clear();
-                            self.recording_hotkey = RecordingHotkey::None;
+                            self.set_recording_hotkey(RecordingHotkey::None);
                             changed = true;
                         }
                         ui.add_space(6.0);
@@ -2567,7 +2641,11 @@ impl SettingsWindow {
                         )
                         .clicked()
                         {
-                            self.recording_hotkey = RecordingHotkey::Full;
+                            self.set_recording_hotkey(if is_rec {
+                                RecordingHotkey::None
+                            } else {
+                                RecordingHotkey::Full
+                            });
                         }
                     });
                 });
@@ -3868,20 +3946,35 @@ impl SettingsWindow {
         if self.recording_hotkey == RecordingHotkey::None {
             return false;
         }
+        // Ignore pure modifier keys while user holds them down
         if matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
             return true;
         }
+        // Escape cancels recording and restores active hotkeys
         if vk == 0x1B {
-            self.recording_hotkey = RecordingHotkey::None;
+            self.set_recording_hotkey(RecordingHotkey::None);
             return true;
         }
         let target = self.recording_hotkey;
-        self.recording_hotkey = RecordingHotkey::None;
+        let lang = self.lang();
         let combo = if vk == 0x08 {
             String::new()
         } else {
-            let mut parts: Vec<String> = Vec::new();
+            let Some(name) = vk_to_hotkey_name(vk) else {
+                return true;
+            };
             let mods = current_modifiers();
+            let has_mod = mods.ctrl || mods.alt || mods.shift;
+            let standalone_ok = matches!(vk, 0x2C | 0x13 | 0x91 | 0x2D | 0x70..=0x87);
+            if !has_mod && !standalone_ok {
+                self.set_toast(i18n::tr(
+                    lang,
+                    "Добавь Ctrl, Alt или Shift (либо нажми F1–F12 / PrtSc)",
+                    "Hold Ctrl, Alt, or Shift (or press F1–F12 / PrtSc)",
+                ));
+                return true;
+            }
+            let mut parts: Vec<String> = Vec::new();
             if mods.ctrl {
                 parts.push("Ctrl".into());
             }
@@ -3891,21 +3984,24 @@ impl SettingsWindow {
             if mods.shift {
                 parts.push("Shift".into());
             }
-            if let Some(name) = vk_to_hotkey_name(vk) {
-                parts.push(name);
-            } else {
-                return true;
-            }
+            parts.push(name);
             parts.join("+")
         };
+        self.recording_hotkey = RecordingHotkey::None;
         match target {
-            RecordingHotkey::Region => self.settings.screenshot_hotkey = combo,
-            RecordingHotkey::Full => self.settings.screenshot_full_hotkey = combo,
+            RecordingHotkey::Region => self.settings.screenshot_hotkey = combo.clone(),
+            RecordingHotkey::Full => self.settings.screenshot_full_hotkey = combo.clone(),
             RecordingHotkey::None => {}
         }
         self.commit_settings();
-        let lang = self.lang();
-        self.set_toast(i18n::tr(lang, "Горячая клавиша сохранена", "Hotkey saved"));
+        if combo.is_empty() {
+            self.set_toast(i18n::tr(lang, "Горячая клавиша отключена", "Hotkey disabled"));
+        } else {
+            self.set_toast(match lang {
+                Lang::Ru => format!("Горячая клавиша: {}", format_hotkey_display(&combo)),
+                Lang::En => format!("Hotkey saved: {}", format_hotkey_display(&combo)),
+            });
+        }
         true
     }
 }
@@ -4059,9 +4155,28 @@ fn vk_to_hotkey_name(vk: u32) -> Option<String> {
         0x23 => Some("End".into()),
         0x21 => Some("PageUp".into()),
         0x22 => Some("PageDown".into()),
+        0x13 => Some("Pause".into()),
+        0x91 => Some("ScrollLock".into()),
+        0x20 => Some("Space".into()),
+        0x26 => Some("Up".into()),
+        0x28 => Some("Down".into()),
+        0x25 => Some("Left".into()),
+        0x27 => Some("Right".into()),
+        0x60..=0x69 => Some(format!("Num{}", vk - 0x60)),
         0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
         0x30..=0x39 => Some(((vk as u8) as char).to_string()),
         0x41..=0x5A => Some(((vk as u8) as char).to_string()),
+        0xBD => Some("-".into()),
+        0xBB => Some("=".into()),
+        0xDB => Some("[".into()),
+        0xDD => Some("]".into()),
+        0xDC => Some("\\".into()),
+        0xBA => Some(";".into()),
+        0xDE => Some("'".into()),
+        0xBC => Some(",".into()),
+        0xBE => Some(".".into()),
+        0xBF => Some("/".into()),
+        0xC0 => Some("`".into()),
         _ => None,
     }
 }
@@ -4226,39 +4341,69 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_KEYDOWN | WM_KEYUP => {
-            let pressed = msg == WM_KEYDOWN;
+        WM_SYSCHAR => {
+            // Suppress Windows menu-beep when recording Alt+key hotkeys
+            let suppress = SETTINGS_WIN.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|w| w.recording_hotkey != RecordingHotkey::None))
+                    .unwrap_or(false)
+            });
+            if suppress {
+                return LRESULT(0);
+            }
+        }
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
             let vk = wparam.0 as u32;
+            let mut handled = false;
             SETTINGS_WIN.with(|cell| {
-                if let Some(win) = cell.borrow_mut().as_mut() {
-                    if pressed && win.handle_hotkey_record(vk) {
-                        win.dirty = true;
-                        let _ = InvalidateRect(hwnd, None, false);
-                        return;
-                    }
-                    let mods = current_modifiers();
-                    if pressed && mods.ctrl && vk == 0x56 {
-                        if let Some(clip) = read_clipboard_text_simple() {
-                            win.pending_events.push(Event::Paste(clip));
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        // Windows delivers PrintScreen (0x2C) only on KEYUP, and Alt+key / F10 via WM_SYSKEYDOWN!
+                        let trigger_record = pressed || vk == 0x2C;
+                        if trigger_record && win.handle_hotkey_record(vk) {
                             win.dirty = true;
                             let _ = InvalidateRect(hwnd, None, false);
+                            handled = true;
                             return;
                         }
-                    }
-                    if let Some(key) = vk_to_egui_key(vk) {
-                        win.pending_events.push(Event::Key {
-                            key,
-                            physical_key: Some(key),
-                            pressed,
-                            repeat: false,
-                            modifiers: mods,
-                        });
-                        win.dirty = true;
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if win.recording_hotkey != RecordingHotkey::None {
+                            handled = true;
+                            return;
+                        }
+                        if is_sys {
+                            return;
+                        }
+                        let mods = current_modifiers();
+                        if pressed && mods.ctrl && vk == 0x56 {
+                            if let Some(clip) = read_clipboard_text_simple() {
+                                win.pending_events.push(Event::Paste(clip));
+                                win.dirty = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                                handled = true;
+                                return;
+                            }
+                        }
+                        if let Some(key) = vk_to_egui_key(vk) {
+                            win.pending_events.push(Event::Key {
+                                key,
+                                physical_key: Some(key),
+                                pressed,
+                                repeat: false,
+                                modifiers: mods,
+                            });
+                            win.dirty = true;
+                            let _ = InvalidateRect(hwnd, None, false);
+                            handled = true;
+                        }
                     }
                 }
             });
-            return LRESULT(0);
+            if handled || !is_sys {
+                return LRESULT(0);
+            }
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -4309,6 +4454,9 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = KillTimer(hwnd, SETTINGS_TIMER_ID);
             SETTINGS_WIN.with(|cell| {
                 if let Some(win) = cell.borrow_mut().take() {
+                    if win.recording_hotkey != RecordingHotkey::None {
+                        win.bus.send(AppEvent::SetHotkeyRecording(false));
+                    }
                     win.preview_flag.store(false, Ordering::Relaxed);
                 }
             });

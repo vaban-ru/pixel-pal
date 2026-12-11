@@ -152,6 +152,101 @@ pub const RETURN_EN: &[&str] = &[
     "You survived stepping away! Hope you drank some water.",
 ];
 
+pub const AWAY_START_RU: &[&str] = &[
+    "Понял, жду! У тебя 15 сек доделать дела — время уже пошло.",
+    "Окей, засёк перерыв! 15 сек на завершение кликов, потом жду возвращения.",
+    "Засекаю! Есть 15 сек закрыть дела и встать — потом честно жду, пока вернёшься.",
+];
+pub const AWAY_START_EN: &[&str] = &[
+    "Got it! You have 15s to wrap up — break timer started.",
+    "Break tracking started! 15s grace period to finish clicking, then I'll wait until you're back.",
+    "Timer running! Finish up within 15s and step away — I'll count until your next input.",
+];
+
+pub fn format_short_sec(sec: u64, lang: Lang) -> String {
+    if sec < 60 {
+        match lang {
+            Lang::Ru => format!("{sec} сек"),
+            Lang::En => format!("{sec}s"),
+        }
+    } else {
+        let m = sec / 60;
+        let s = sec % 60;
+        match lang {
+            Lang::Ru => {
+                if s == 0 {
+                    format!("{m} мин")
+                } else {
+                    format!("{m} мин {s} сек")
+                }
+            }
+            Lang::En => {
+                if s == 0 {
+                    format!("{m}m")
+                } else {
+                    format!("{m}m {s}s")
+                }
+            }
+        }
+    }
+}
+
+pub fn format_away_short(elapsed_sec: u64, min_min: u32, lang: Lang) -> String {
+    let dur = format_short_sec(elapsed_sec, lang);
+    let ru = [
+        format!("Всего {dur}?! Это не перерыв — нужно хотя бы {min_min} мин. Таймер не сбрасываю!"),
+        format!("Эй, {dur} — даже чайник не успел закипеть! Минимум {min_min} мин, без халтуры."),
+        format!("Уже обратно через {dur}? Не засчитано — встань нормально хотя бы на {min_min} мин!"),
+        format!("Ха, {dur} — и типа отдохнул? Нужно от {min_min} мин, продолжаю считать работу!"),
+    ];
+    let en = [
+        format!("Only {dur}?! That's not a break — need at least {min_min} min. Timer stays!"),
+        format!("Hey, {dur} wasn't even long enough to stretch! Need {min_min} min minimum."),
+        format!("Back after {dur}? Doesn't count — step away for at least {min_min} min!"),
+        format!("Nice try, {dur} doesn't fool me. Rest at least {min_min} min to reset!"),
+    ];
+    match lang {
+        Lang::Ru => ru[(rand_u64() as usize) % ru.len()].clone(),
+        Lang::En => en[(rand_u64() as usize) % en.len()].clone(),
+    }
+}
+
+pub fn format_away_done(elapsed_sec: u64, lang: Lang) -> String {
+    let dur = format_short_sec(elapsed_sec, lang);
+    let ru = [
+        format!("Отдохнул {dur} — засчитано! Таймер перерыва сброшен."),
+        format!("С возвращением! {dur} без экрана — то что надо, таймер обнулил."),
+        format!("Красава, {dur} честного перерыва! Счётчик работы пошёл с нуля."),
+    ];
+    let en = [
+        format!("Rested for {dur} — counted! Break timer reset."),
+        format!("Welcome back! {dur} away from the screen — timer restarted."),
+        format!("Nice! {dur} of real break time — work timer back to zero."),
+    ];
+    match lang {
+        Lang::Ru => ru[(rand_u64() as usize) % ru.len()].clone(),
+        Lang::En => en[(rand_u64() as usize) % en.len()].clone(),
+    }
+}
+
+pub fn format_idle_short_grumble(idle_sec: u64, limit_min: u32, lang: Lang) -> String {
+    let dur = format_short_sec(idle_sec, lang);
+    let ru = [
+        format!("Ты отошёл всего на {dur} — маловато! Чтобы сбросить таймер, отдохни хотя бы {limit_min} мин."),
+        format!("{dur} простоя — и уже за комп? Не-а, для нормального перерыва нужно {limit_min} мин!"),
+        format!("Слишком быстрый перерыв ({dur})! Дай глазам хотя бы {limit_min} мин."),
+    ];
+    let en = [
+        format!("You only stepped away for {dur} — need at least {limit_min} min to reset!"),
+        format!("Back after {dur} idle? Nope, take at least {limit_min} min to really rest!"),
+        format!("Too short ({dur})! Give your eyes at least {limit_min} min."),
+    ];
+    match lang {
+        Lang::Ru => ru[(rand_u64() as usize) % ru.len()].clone(),
+        Lang::En => en[(rand_u64() as usize) % en.len()].clone(),
+    }
+}
+
 pub const SNOOZE_RU: &[&str] = &[
     "Хорошо, напомню через 10 минут!",
     "Классическое «ещё 10 минуточек»... Ладно, записал.",

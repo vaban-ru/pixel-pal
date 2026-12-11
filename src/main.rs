@@ -83,6 +83,7 @@ const TRAY_CMD_TEST_BREAK: u32 = 1006;
 const TRAY_CMD_RESET_TIMER: u32 = 1007;
 const TRAY_CMD_RESET_POS: u32 = 1008;
 const TRAY_CMD_QUIT: u32 = 1009;
+const TRAY_CMD_AWAY_BREAK: u32 = 1010;
 
 struct AppRuntime {
     main_hwnd: HWND,
@@ -882,6 +883,11 @@ impl AppRuntime {
                 self.present_main();
                 self.update_hud();
             }
+            TRAY_CMD_AWAY_BREAK => {
+                self.companion.toggle_away_break();
+                self.present_main();
+                self.update_hud();
+            }
             TRAY_CMD_RESET_POS => {
                 let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                 self.companion.handle_event(AppEvent::ResetWindowPosition, wa);
@@ -930,12 +936,30 @@ impl AppRuntime {
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
                 }
+                AppEvent::SetHotkeyRecording(active) => {
+                    if active {
+                        screenshot::unregister_hotkeys(self.main_hwnd);
+                    } else {
+                        let _ = screenshot::apply_hotkeys(
+                            self.main_hwnd,
+                            &self.companion.settings.screenshot_hotkey,
+                            &self.companion.settings.screenshot_full_hotkey,
+                        );
+                    }
+                }
                 AppEvent::SettingsUpdated(ref s) => {
-                    let _ = screenshot::apply_hotkeys(
+                    if let Err(err) = screenshot::apply_hotkeys(
                         self.main_hwnd,
                         &s.screenshot_hotkey,
                         &s.screenshot_full_hotkey,
-                    );
+                    ) {
+                        let lang = self.companion.lang();
+                        let msg = match lang {
+                            i18n::Lang::Ru => format!("Сочетание занято в системе: {err}"),
+                            i18n::Lang::En => format!("Shortcut already in use: {err}"),
+                        };
+                        settings_ui::push_toast(msg);
+                    }
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
                 }
@@ -987,11 +1011,12 @@ fn show_tray_menu_safe(hwnd: HWND) {
                     app.companion.settings.sys_monitor_enabled,
                     app.companion.settings.dnd,
                     app.companion.user_hidden,
+                    app.companion.away_started_at.is_some(),
                 )
             })
         })
     });
-    let Some((lang, sys_mon_enabled, dnd, user_hidden)) = menu_state else {
+    let Some((lang, sys_mon_enabled, dnd, user_hidden, away_active)) = menu_state else {
         return;
     };
 
@@ -1024,6 +1049,11 @@ fn show_tray_menu_safe(hwnd: HWND) {
             TRAY_CMD_DND,
             i18n::tr(lang, "Режим «Не беспокоить»", "Do Not Disturb"),
             Some(dnd),
+        );
+        add_item(
+            TRAY_CMD_AWAY_BREAK,
+            i18n::tr(lang, "Ухожу на перерыв", "Stepping away for a break"),
+            Some(away_active),
         );
         add_item(
             TRAY_CMD_RESET_TIMER,
@@ -1358,6 +1388,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitAction::HubClear
                             | HitAction::HubSettings
                             | HitAction::HubOpenStats
+                            | HitAction::HubToggleAway
                             | HitAction::HubClose
                             | HitAction::HubNotifClick(_)
                             | HitAction::HubNotifCopy(_)

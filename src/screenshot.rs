@@ -288,8 +288,8 @@ pub fn parse_hotkey(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     for raw in trimmed.split('+') {
         let tok = raw.trim().to_ascii_lowercase();
         match tok.as_str() {
-            "ctrl" | "control" => mods |= MOD_CONTROL,
-            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" | "commandorcontrol" | "cmdorctrl" => mods |= MOD_CONTROL,
+            "alt" | "option" => mods |= MOD_ALT,
             "shift" => mods |= MOD_SHIFT,
             "super" | "win" | "meta" | "cmd" => mods |= MOD_WIN,
             "printscreen" | "prtsc" | "snapshot" | "print" => vk = Some(0x2C),
@@ -309,6 +309,41 @@ pub fn parse_hotkey(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             "down" | "arrowdown" => vk = Some(0x28),
             "left" | "arrowleft" => vk = Some(0x25),
             "right" | "arrowright" => vk = Some(0x27),
+            "minus" => vk = Some(0xBD),
+            "equal" => vk = Some(0xBB),
+            "bracketleft" => vk = Some(0xDB),
+            "bracketright" => vk = Some(0xDD),
+            "backslash" => vk = Some(0xDC),
+            "semicolon" => vk = Some(0xBA),
+            "quote" => vk = Some(0xDE),
+            "comma" => vk = Some(0xBC),
+            "period" => vk = Some(0xBE),
+            "slash" => vk = Some(0xBF),
+            "backquote" => vk = Some(0xC0),
+            s if s.starts_with("key") && s.len() == 4 => {
+                let b = s.as_bytes()[3];
+                if b.is_ascii_lowercase() {
+                    vk = Some((b - b'a' + b'A') as u32);
+                }
+            }
+            s if s.starts_with("digit") && s.len() == 6 => {
+                let b = s.as_bytes()[5];
+                if b.is_ascii_digit() {
+                    vk = Some(b as u32);
+                }
+            }
+            s if s.starts_with("numpad") && s.len() == 7 => {
+                let b = s.as_bytes()[6];
+                if b.is_ascii_digit() {
+                    vk = Some(0x60 + (b - b'0') as u32);
+                }
+            }
+            s if s.starts_with("num") && s.len() == 4 => {
+                let b = s.as_bytes()[3];
+                if b.is_ascii_digit() {
+                    vk = Some(0x60 + (b - b'0') as u32);
+                }
+            }
             s if s.starts_with('f') && s.len() >= 2 && s.len() <= 3 => {
                 if let Ok(n) = s[1..].parse::<u32>() {
                     if (1..=24).contains(&n) {
@@ -346,6 +381,14 @@ pub fn parse_hotkey(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     vk.map(|v| (mods, v))
 }
 
+/// Temporarily unregisters both screenshot hotkeys (e.g. while recording a new shortcut in Settings).
+pub fn unregister_hotkeys(hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_REGION);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_FULL);
+    }
+}
+
 /// Registers (or re-registers) both screenshot hotkeys on the main message-loop HWND.
 pub fn apply_hotkeys(hwnd: HWND, region: &str, full: &str) -> Result<(), String> {
     unsafe {
@@ -372,5 +415,29 @@ pub fn apply_hotkeys(hwnd: HWND, region: &str, full: &str) -> Result<(), String>
         } else {
             Err(errors.join("; "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_and_native_screenshot_hotkeys() {
+        let (m1, vk1) = parse_hotkey("Alt+Shift+KeyS").expect("Alt+Shift+KeyS");
+        assert_eq!(vk1, b'S' as u32);
+        assert!(m1.contains(MOD_ALT) && m1.contains(MOD_SHIFT));
+
+        let (m2, vk2) = parse_hotkey("CommandOrControl+Shift+Digit4").expect("Ctrl+Shift+4");
+        assert_eq!(vk2, b'4' as u32);
+        assert!(m2.contains(MOD_CONTROL) && m2.contains(MOD_SHIFT));
+
+        let (m3, vk3) = parse_hotkey("PrintScreen").expect("PrintScreen");
+        assert_eq!(vk3, 0x2C);
+        assert_eq!(m3, MOD_NOREPEAT);
+
+        let (m4, vk4) = parse_hotkey("Alt+F10").expect("Alt+F10");
+        assert_eq!(vk4, 0x79);
+        assert!(m4.contains(MOD_ALT));
     }
 }

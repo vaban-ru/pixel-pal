@@ -37,6 +37,8 @@ pub enum AppEvent {
     TriggerTestBreak { escalated: bool },
     TriggerTestNotification,
     ResetBreakTimer,
+    ToggleAwayBreak,
+    SetHotkeyRecording(bool),
     ResetWindowPosition,
     TakeScreenshot { full: bool },
     ScreenshotDone { saved: bool },
