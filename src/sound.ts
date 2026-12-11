@@ -1,13 +1,27 @@
 let audioCtx: AudioContext | null = null;
+let closeTimer: number | null = null;
+
+function scheduleIdleClose() {
+  if (closeTimer !== null) window.clearTimeout(closeTimer);
+  closeTimer = window.setTimeout(() => {
+    closeTimer = null;
+    if (audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      void ctx.close().catch(() => {});
+    }
+  }, 5000);
+}
 
 function getCtx(): AudioContext | null {
   try {
-    if (!audioCtx) {
+    if (!audioCtx || audioCtx.state === "closed") {
       audioCtx = new AudioContext();
     }
     if (audioCtx.state === "suspended") {
       void audioCtx.resume();
     }
+    scheduleIdleClose();
     return audioCtx;
   } catch {
     return null;

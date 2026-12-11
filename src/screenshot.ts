@@ -1058,4 +1058,14 @@ window.addEventListener("resize", () => {
   if (active) requestRender();
 });
 
-void loadLanguage();
+void (async () => {
+  await loadLanguage();
+  try {
+    const pending = await invoke<ShotStart | null>("shot_get_start");
+    if (pending) {
+      await begin(pending);
+    }
+  } catch {
+    // ignore
+  }
+})();

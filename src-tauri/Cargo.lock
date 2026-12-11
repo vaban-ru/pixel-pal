@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-pal"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "png 0.17.16",
  "quick-xml 0.37.5",

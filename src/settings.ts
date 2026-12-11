@@ -10,6 +10,11 @@ import {
 import { loadAllSkins } from "./skins";
 import { getStrings } from "./i18n";
 import { ACHIEVEMENTS, DEFAULT_ACHIEVEMENTS } from "./achievements";
+import {
+  hasAnyEnabledMetric,
+  normalizeSysMonitorMetrics,
+  renderSysMonitorRows,
+} from "./sysMonitorHud";
 import type {
   AccessoryId,
   AchievementsData,
@@ -18,6 +23,8 @@ import type {
   CompanionMood,
   SkinJson,
   SkinRecord,
+  SysMetricsPayload,
+  SysMonitorMetrics,
 } from "./types";
 
 let settings: AppSettings;
@@ -25,6 +32,9 @@ let skins: SkinRecord[] = [];
 let achievements: AchievementsData = structuredClone(DEFAULT_ACHIEVEMENTS);
 let draftSkin: SkinJson | null = null;
 let previewMood: CompanionMood = "neutral";
+let activeTab = "skins";
+let lastMonitorMetrics: SysMetricsPayload | null = null;
+let availableDrives: string[] = ["C:"];
 
 const toastEl = document.getElementById("toast") as HTMLDivElement;
 let toastTimer: number | null = null;
@@ -105,18 +115,61 @@ btnLangToggle?.addEventListener("click", () => {
 });
 
 // Tabs
+function syncMonitorPreviewState() {
+  void invoke("set_sys_monitor_preview", { active: activeTab === "monitor" }).catch(() => {});
+}
+
+let previewTimerId: number | null = null;
+let previewRafId: number | null = null;
+
+function stopPreviewLoop() {
+  if (previewTimerId !== null) {
+    window.clearTimeout(previewTimerId);
+    previewTimerId = null;
+  }
+  if (previewRafId !== null) {
+    cancelAnimationFrame(previewRafId);
+    previewRafId = null;
+  }
+}
+
+function syncPreviewLoop() {
+  if (activeTab === "skins" && !document.hidden) {
+    if (previewTimerId === null && previewRafId === null) {
+      previewRafId = requestAnimationFrame(animatePreview);
+    }
+  } else {
+    stopPreviewLoop();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  syncPreviewLoop();
+});
+
 function switchToTab(tabId: string) {
   const btn = document.querySelector<HTMLButtonElement>(`.nav-item[data-tab="${tabId}"]`);
   const target = document.getElementById(`tab-${tabId}`);
   if (!btn || !target) return;
+  activeTab = tabId;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
   btn.classList.add("active");
   target.classList.add("active");
+  syncMonitorPreviewState();
+  syncPreviewLoop();
   if (tabId === "achievements") {
     renderAchievementsGrid();
+  } else if (tabId === "monitor") {
+    renderMonitorPreview();
   }
 }
+
+window.addEventListener("focus", () => {
+  if (activeTab === "monitor") {
+    syncMonitorPreviewState();
+  }
+});
 
 document.querySelectorAll<HTMLButtonElement>(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -175,6 +228,52 @@ const dailySummaryTime = document.getElementById("daily-summary-time") as HTMLIn
 const achievementsGrid = document.getElementById("achievements-grid") as HTMLDivElement;
 const btnUnequipAcc = document.getElementById("btn-unequip-acc") as HTMLButtonElement;
 
+// PC Monitor controls
+const sysMonitorEnabledEl = document.getElementById("sys-monitor-enabled") as HTMLInputElement;
+const sysMonitorIntervalEl = document.getElementById("sys-monitor-interval") as HTMLInputElement;
+const sysMonitorIntervalValEl = document.getElementById("sys-monitor-interval-val") as HTMLSpanElement;
+const sysMonitorDiskEl = document.getElementById("sys-monitor-disk") as HTMLSelectElement;
+const monitorPreviewHudEl = document.getElementById("monitor-preview-hud") as HTMLDivElement;
+const smCheckboxes: Record<keyof SysMonitorMetrics, HTMLInputElement> = {
+  cpu: document.getElementById("sm-cpu") as HTMLInputElement,
+  ram: document.getElementById("sm-ram") as HTMLInputElement,
+  gpu: document.getElementById("sm-gpu") as HTMLInputElement,
+  vram: document.getElementById("sm-vram") as HTMLInputElement,
+  diskIo: document.getElementById("sm-disk-io") as HTMLInputElement,
+  diskSpace: document.getElementById("sm-disk-space") as HTMLInputElement,
+  net: document.getElementById("sm-net") as HTMLInputElement,
+  battery: document.getElementById("sm-battery") as HTMLInputElement,
+  uptime: document.getElementById("sm-uptime") as HTMLInputElement,
+};
+
+function renderDriveOptions() {
+  if (!sysMonitorDiskEl) return;
+  const current = settings?.sysMonitorDisk || availableDrives[0] || "C:";
+  const list = availableDrives.includes(current) ? availableDrives : [current, ...availableDrives];
+  sysMonitorDiskEl.innerHTML = "";
+  for (const drive of list) {
+    const opt = document.createElement("option");
+    opt.value = drive;
+    opt.textContent = drive;
+    sysMonitorDiskEl.appendChild(opt);
+  }
+  sysMonitorDiskEl.value = current;
+}
+
+function renderMonitorPreview() {
+  if (!monitorPreviewHudEl || !settings) return;
+  const metrics = normalizeSysMonitorMetrics(settings.sysMonitorMetrics);
+  const s = t();
+  if (!hasAnyEnabledMetric(metrics)) {
+    monitorPreviewHudEl.innerHTML = `<div class="sm-empty">${s.monitorPreviewEmpty}</div>`;
+    return;
+  }
+  renderSysMonitorRows(monitorPreviewHudEl, lastMonitorMetrics, metrics, getLang(), {
+    showBatteryHintWhenAbsent: true,
+    noBatteryLabel: s.smNoBattery,
+  });
+}
+
 async function commitSettings(patch: Partial<AppSettings>) {
   settings = { ...settings, ...patch };
   syncFormFromSettings();
@@ -228,6 +327,19 @@ function syncFormFromSettings() {
   dailySummaryEnabled.checked = settings.dailySummaryEnabled !== false;
   dailySummaryTime.value = settings.dailySummaryTime || "18:00";
   dailySummaryTime.disabled = !dailySummaryEnabled.checked;
+
+  const sm = normalizeSysMonitorMetrics(settings.sysMonitorMetrics);
+  sysMonitorEnabledEl.checked = Boolean(settings.sysMonitorEnabled);
+  const smInterval = Math.max(1, Math.min(5, settings.sysMonitorIntervalSec || 2));
+  sysMonitorIntervalEl.value = String(smInterval);
+  sysMonitorIntervalValEl.textContent = `${smInterval} ${s.unitSec}`;
+  (Object.keys(smCheckboxes) as Array<keyof SysMonitorMetrics>).forEach((key) => {
+    smCheckboxes[key].checked = sm[key];
+  });
+  renderDriveOptions();
+  sysMonitorDiskEl.disabled = !sm.diskSpace;
+  renderMonitorPreview();
+
   syncHotkeyButtons();
 
   renderSkinGrid();
@@ -494,6 +606,8 @@ function computePreviewBlinkStage(now: number): 0 | 1 | 2 {
 }
 
 function animatePreview(now: number) {
+  previewRafId = null;
+  if (activeTab !== "skins" || document.hidden) return;
   const timeSec = now / 1000;
   const blinkStage = computePreviewBlinkStage(now);
 
@@ -582,7 +696,14 @@ function animatePreview(now: number) {
       previewCanvas.height
     );
   }
-  requestAnimationFrame(animatePreview);
+  if (activeTab === "skins" && !document.hidden) {
+    previewTimerId = window.setTimeout(() => {
+      previewTimerId = null;
+      if (activeTab === "skins" && !document.hidden) {
+        previewRafId = requestAnimationFrame(animatePreview);
+      }
+    }, 42);
+  }
 }
 
 // Event listeners
@@ -753,6 +874,28 @@ dailySummaryTime.addEventListener("change", () => {
   }
 });
 
+sysMonitorEnabledEl.addEventListener("change", () =>
+  void commitSettings({ sysMonitorEnabled: sysMonitorEnabledEl.checked })
+);
+sysMonitorIntervalEl.addEventListener("input", () => {
+  sysMonitorIntervalValEl.textContent = `${sysMonitorIntervalEl.value} ${t().unitSec}`;
+});
+sysMonitorIntervalEl.addEventListener("change", () =>
+  void commitSettings({ sysMonitorIntervalSec: Number(sysMonitorIntervalEl.value) })
+);
+sysMonitorDiskEl.addEventListener("change", () =>
+  void commitSettings({ sysMonitorDisk: sysMonitorDiskEl.value })
+);
+(Object.keys(smCheckboxes) as Array<keyof SysMonitorMetrics>).forEach((key) => {
+  smCheckboxes[key].addEventListener("change", () => {
+    const nextMetrics: SysMonitorMetrics = {
+      ...normalizeSysMonitorMetrics(settings.sysMonitorMetrics),
+      [key]: smCheckboxes[key].checked,
+    };
+    void commitSettings({ sysMonitorMetrics: nextMetrics });
+  });
+});
+
 btnUnequipAcc?.addEventListener("click", async () => {
   try {
     achievements = await invoke<AchievementsData>("equip_accessory", { accessoryId: null });
@@ -851,6 +994,12 @@ btnInstallUpdate?.addEventListener("click", async () => {
 async function init() {
   try {
     settings = await invoke<AppSettings>("get_settings");
+    try {
+      const drives = await invoke<string[]>("list_local_drives");
+      if (drives.length > 0) availableDrives = drives;
+    } catch {
+      // keep fallback ["C:"]
+    }
     skins = await loadAllSkins();
     const loadedAch = await invoke<AchievementsData>("get_achievements");
     achievements = {
@@ -891,7 +1040,19 @@ async function init() {
     }
   });
 
-  requestAnimationFrame(animatePreview);
+  await listen<SysMetricsPayload>("sys-metrics", (event) => {
+    lastMonitorMetrics = event.payload;
+    if (activeTab === "monitor") {
+      renderMonitorPreview();
+    }
+  });
+
+  const initialTab = new URLSearchParams(window.location.search).get("tab");
+  if (initialTab) {
+    switchToTab(initialTab);
+  } else {
+    syncPreviewLoop();
+  }
 }
 
 void init();

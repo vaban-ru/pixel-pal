@@ -991,3 +991,176 @@ body {
   color: var(--ink-muted);
   margin: 6px 0 0;
 }
+
+/* ============================================
+   PC System Monitor Tab & Live Pixel Preview
+   ============================================ */
+.monitor-top-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 248px;
+  gap: 18px;
+  align-items: start;
+}
+
+@media (max-width: 780px) {
+  .monitor-top-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.monitor-preview-box {
+  background: var(--surface-sunken);
+  border-radius: 12px;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.monitor-preview-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.monitor-preview-hud {
+  position: relative;
+  width: 100%;
+  max-width: 222px;
+  background: #101624;
+  color: #f1f5f9;
+  border: 2px solid #38bdf8;
+  border-radius: 0;
+  padding: 7px 9px;
+  box-shadow:
+    0 0 0 2px #070b13,
+    4px 4px 0 0 rgba(0, 0, 0, 0.45),
+    inset 0 2px 0 rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  image-rendering: pixelated;
+}
+
+.monitor-preview-hud::after {
+  content: "";
+  position: absolute;
+  bottom: -7px;
+  left: 50%;
+  transform: translateX(-50%) rotate(45deg);
+  width: 10px;
+  height: 10px;
+  background: #101624;
+  border-right: 2px solid #38bdf8;
+  border-bottom: 2px solid #38bdf8;
+}
+
+.monitor-preview-hud .sm-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 700;
+  min-width: 0;
+}
+
+.monitor-preview-hud .sm-label {
+  width: 30px;
+  flex-shrink: 0;
+  color: #7dd3fc;
+  letter-spacing: 0.02em;
+}
+
+.monitor-preview-hud .sm-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 48px;
+}
+
+.monitor-preview-hud .sm-seg {
+  flex: 1;
+  height: 7px;
+  background: #1e293b;
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+}
+
+.monitor-preview-hud .sm-row--ok .sm-seg--on {
+  background: #38bdf8;
+}
+
+.monitor-preview-hud .sm-row--good .sm-seg--on {
+  background: #4ade80;
+}
+
+.monitor-preview-hud .sm-row--warn .sm-seg--on {
+  background: #fbbf24;
+}
+
+.monitor-preview-hud .sm-row--crit .sm-seg--on {
+  background: #f87171;
+}
+
+.monitor-preview-hud .sm-val {
+  flex-shrink: 0;
+  text-align: right;
+  white-space: nowrap;
+  color: #e2e8f0;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-preview-hud .sm-val--wide {
+  flex: 1;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.monitor-preview-hud .sm-row--good .sm-val {
+  color: #bbf7d0;
+}
+
+.monitor-preview-hud .sm-row--warn .sm-val {
+  color: #fde68a;
+}
+
+.monitor-preview-hud .sm-row--crit .sm-val {
+  color: #fecaca;
+}
+
+.monitor-preview-hud .sm-empty {
+  font-family: "Consolas", "Cascadia Mono", "Segoe UI", monospace;
+  font-size: 11px;
+  color: #94a3b8;
+  text-align: center;
+  padding: 4px 2px;
+}
+
+.monitor-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 18px;
+}
+
+@media (max-width: 700px) {
+  .monitor-metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.monitor-metric-row {
+  border-top: none !important;
+  border-bottom: 1px solid var(--border);
+  padding: 9px 0;
+}
+
+.base-select {
+  max-width: 160px;
+  cursor: pointer;
+}

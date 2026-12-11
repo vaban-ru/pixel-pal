@@ -45,6 +45,7 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 ### It helps you out
 
 - **Screenshots.** Press a hotkey (Alt + Shift + S by default), select an area or click to take the whole monitor. Then draw arrows, lines and freehand, add text, black out or pixelate private bits, and copy with Ctrl+C or save to a file. You can set your own hotkeys.
+- **PC Monitor.** An optional pixel-art HUD above the pet showing live CPU, RAM, GPU, VRAM, disk I/O and free space, network speed, battery and uptime. Click-through and hides automatically whenever a speech bubble appears.
 - **Break reminders.** It counts the time you actually spend at the PC and nudges you to stand up and stretch. Gently at first, then more insistently.
 - **Daily summary.** At a time you choose, it tells you how long you worked and rested today. The full stats for the last few days are one right-click away.
 - **Typing speed.** It measures how fast you type, keeps your records and cheers when you beat one.

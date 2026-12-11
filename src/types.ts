@@ -34,6 +34,44 @@ export interface AppSettings {
   dailySummaryTime: string;
   screenshotHotkey: string;
   screenshotFullHotkey: string;
+  sysMonitorEnabled: boolean;
+  sysMonitorIntervalSec: number;
+  sysMonitorDisk: string;
+  sysMonitorMetrics: SysMonitorMetrics;
+}
+
+export interface SysMonitorMetrics {
+  cpu: boolean;
+  ram: boolean;
+  gpu: boolean;
+  vram: boolean;
+  diskIo: boolean;
+  diskSpace: boolean;
+  net: boolean;
+  battery: boolean;
+  uptime: boolean;
+}
+
+export interface SysMetricsPayload {
+  cpuPct: number;
+  ramPct: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  gpuPct: number | null;
+  vramPct: number | null;
+  vramUsedGb: number | null;
+  vramTotalGb: number | null;
+  diskReadMbs: number;
+  diskWriteMbs: number;
+  diskLetter: string;
+  diskUsedPct: number | null;
+  diskFreeGb: number | null;
+  diskTotalGb: number | null;
+  netDownKbs: number;
+  netUpKbs: number;
+  batteryPct: number | null;
+  batteryCharging: boolean;
+  uptimeSec: number;
 }
 
 export interface WinNotification {

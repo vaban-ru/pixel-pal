@@ -27,6 +27,53 @@ fn default_screenshot_full_hotkey() -> String {
     "Alt+Shift+KeyF".to_string()
 }
 
+fn default_sys_monitor_interval() -> u32 {
+    2
+}
+
+fn default_sys_monitor_disk() -> String {
+    "C:".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SysMonitorMetrics {
+    #[serde(default = "default_true")]
+    pub cpu: bool,
+    #[serde(default = "default_true")]
+    pub ram: bool,
+    #[serde(default = "default_true")]
+    pub gpu: bool,
+    #[serde(default)]
+    pub vram: bool,
+    #[serde(default)]
+    pub disk_io: bool,
+    #[serde(default)]
+    pub disk_space: bool,
+    #[serde(default = "default_true")]
+    pub net: bool,
+    #[serde(default)]
+    pub battery: bool,
+    #[serde(default)]
+    pub uptime: bool,
+}
+
+impl Default for SysMonitorMetrics {
+    fn default() -> Self {
+        Self {
+            cpu: true,
+            ram: true,
+            gpu: true,
+            vram: false,
+            disk_io: false,
+            disk_space: false,
+            net: true,
+            battery: false,
+            uptime: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -79,6 +126,14 @@ pub struct AppSettings {
     pub screenshot_hotkey: String,
     #[serde(default = "default_screenshot_full_hotkey")]
     pub screenshot_full_hotkey: String,
+    #[serde(default)]
+    pub sys_monitor_enabled: bool,
+    #[serde(default = "default_sys_monitor_interval")]
+    pub sys_monitor_interval_sec: u32,
+    #[serde(default = "default_sys_monitor_disk")]
+    pub sys_monitor_disk: String,
+    #[serde(default)]
+    pub sys_monitor_metrics: SysMonitorMetrics,
 }
 
 impl Default for AppSettings {
@@ -117,6 +172,10 @@ impl Default for AppSettings {
             daily_summary_time: default_daily_summary_time(),
             screenshot_hotkey: default_screenshot_hotkey(),
             screenshot_full_hotkey: default_screenshot_full_hotkey(),
+            sys_monitor_enabled: false,
+            sys_monitor_interval_sec: default_sys_monitor_interval(),
+            sys_monitor_disk: default_sys_monitor_disk(),
+            sys_monitor_metrics: SysMonitorMetrics::default(),
         }
     }
 }

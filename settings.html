@@ -71,6 +71,13 @@
             <span class="sidebar__item-text" data-i18n="navSystem">Экран и система</span>
           </button>
 
+          <button class="nav-item sidebar__item" data-tab="monitor" type="button">
+            <svg class="sidebar__item-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+            <span class="sidebar__item-text" data-i18n="navMonitor">Мониторинг ПК</span>
+          </button>
+
           <button class="nav-item sidebar__item" data-tab="achievements" type="button">
             <svg class="sidebar__item-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
@@ -501,6 +508,168 @@
                 <button id="btn-reset-pos" class="base-button base-button--secondary" type="button" data-i18n="btnResetPos">
                   Вернуть в центр экрана
                 </button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- TAB: PC MONITOR -->
+        <section id="tab-monitor" class="tab-panel">
+          <header class="page-header">
+            <h1 class="page-header__title" data-i18n="monitorTitle">Мониторинг ПК</h1>
+            <p class="page-header__subtitle" data-i18n="monitorSubtitle">
+              Компактная пиксельная панелька над головой помощника с живыми показателями системы. Прозрачна для кликов и временно скрывается под облачками.
+            </p>
+          </header>
+
+          <section class="base-card">
+            <header class="base-card__header">
+              <div class="base-card__heading">
+                <h3 class="base-card__title" data-i18n="monitorMainCard">Основные параметры</h3>
+              </div>
+            </header>
+            <div class="base-card__body">
+              <div class="monitor-top-grid">
+                <div class="monitor-top-controls">
+                  <label class="switch-row switch-row--first">
+                    <span class="switch-row__text">
+                      <span class="switch-row__title" data-i18n="monitorEnabledTitle">Показывать панельку над головой</span>
+                      <span class="switch-row__desc" data-i18n="monitorEnabledDesc">Отображает выбранные показатели системы над помощником (скрывается во сне и пока открыто облачко)</span>
+                    </span>
+                    <span class="switch">
+                      <input type="checkbox" id="sys-monitor-enabled" class="switch__input" />
+                      <span class="switch__track" aria-hidden="true"></span>
+                    </span>
+                  </label>
+
+                  <div class="field" style="margin-top: 14px">
+                    <label class="field__label" for="sys-monitor-interval" data-i18n="monitorIntervalLabel">Интервал обновления (секунд)</label>
+                    <div class="range-wrap">
+                      <input type="range" id="sys-monitor-interval" min="1" max="5" step="1" />
+                      <span id="sys-monitor-interval-val" class="range-val">2 сек</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="monitor-preview-box">
+                  <div class="monitor-preview-label" data-i18n="monitorPreviewLabel">Живой предпросмотр</div>
+                  <div id="monitor-preview-hud" class="monitor-preview-hud"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="base-card">
+            <header class="base-card__header">
+              <div class="base-card__heading">
+                <h3 class="base-card__title" data-i18n="monitorMetricsCard">Отображаемые показатели</h3>
+              </div>
+            </header>
+            <div class="base-card__body">
+              <div class="monitor-metrics-grid">
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smCpuTitle">Процессор (CPU)</span>
+                    <span class="switch-row__desc" data-i18n="smCpuDesc">Общая загрузка процессора в процентах</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-cpu" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smRamTitle">Память (RAM)</span>
+                    <span class="switch-row__desc" data-i18n="smRamDesc">Занято / всего ГБ и процент загрузки</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-ram" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smGpuTitle">Видеокарта (GPU)</span>
+                    <span class="switch-row__desc" data-i18n="smGpuDesc">Загрузка графического процессора (NVIDIA / AMD / Intel)</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-gpu" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smVramTitle">Видеопамять (VRAM)</span>
+                    <span class="switch-row__desc" data-i18n="smVramDesc">Занятая выделенная видеопамять из доступной</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-vram" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smDiskIoTitle">Диск (чтение / запись)</span>
+                    <span class="switch-row__desc" data-i18n="smDiskIoDesc">Текущая скорость чтения и записи дисков (МБ/с)</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-disk-io" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smDiskSpaceTitle">Место на диске</span>
+                    <span class="switch-row__desc" data-i18n="smDiskSpaceDesc">Занятость и свободное место выбранного диска</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-disk-space" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smNetTitle">Сеть (↓ / ↑)</span>
+                    <span class="switch-row__desc" data-i18n="smNetDesc">Текущая скорость входящего и исходящего трафика</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-net" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smBatteryTitle">Батарея</span>
+                    <span class="switch-row__desc" data-i18n="smBatteryDesc">Уровень заряда и питание (автоскрытие на ПК без АКБ)</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-battery" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row monitor-metric-row">
+                  <span class="switch-row__text">
+                    <span class="switch-row__title" data-i18n="smUptimeTitle">Время работы (Uptime)</span>
+                    <span class="switch-row__desc" data-i18n="smUptimeDesc">Сколько прошло с запуска Windows</span>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" id="sm-uptime" class="switch__input" />
+                    <span class="switch__track" aria-hidden="true"></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="field" style="margin-top: 14px">
+                <label class="field__label" for="sys-monitor-disk" data-i18n="monitorDiskSelectLabel">Диск для проверки свободного места</label>
+                <select id="sys-monitor-disk" class="base-input base-select"></select>
               </div>
             </div>
           </section>

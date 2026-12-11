@@ -40,6 +40,55 @@ interface ResolvedSprite {
 }
 
 const boundsCache = new WeakMap<string[], SpriteBounds>();
+const paletteCache = new WeakMap<SkinJson, Record<string, string>>();
+const spriteCache = new WeakMap<SkinJson, Map<string, ResolvedSprite | null>>();
+const activitySpriteCache = new WeakMap<SkinJson, Map<string, ResolvedSprite | null>>();
+const frameBitmapCache = new WeakMap<ResolvedSprite, Map<string, HTMLCanvasElement>>();
+
+function getCachedSpriteBitmap(
+  sp: ResolvedSprite,
+  frameName: string,
+  rows: string[],
+  palette: Record<string, string>
+): HTMLCanvasElement | null {
+  if (typeof document === "undefined" || sp.width <= 0 || sp.height <= 0) return null;
+  let perFrame = frameBitmapCache.get(sp);
+  if (!perFrame) {
+    perFrame = new Map();
+    frameBitmapCache.set(sp, perFrame);
+  }
+  const existing = perFrame.get(frameName);
+  if (existing) return existing;
+
+  const off = document.createElement("canvas");
+  off.width = sp.width;
+  off.height = sp.height;
+  const octx = off.getContext("2d");
+  if (!octx) return null;
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    let c = 0;
+    while (c < row.length) {
+      const ch = row[c];
+      if (ch === "." || ch === " ") {
+        c++;
+        continue;
+      }
+      let end = c + 1;
+      while (end < row.length && row[end] === ch) end++;
+      const colorKey = sp.keys[ch];
+      const hex = colorKey ? palette[colorKey] : undefined;
+      if (hex) {
+        octx.fillStyle = hex;
+        octx.fillRect(c, r, end - c, 1);
+      }
+      c = end;
+    }
+  }
+  perFrame.set(frameName, off);
+  return off;
+}
 
 function computeFrameBounds(rows: string[] | undefined, w: number, h: number): SpriteBounds {
   if (!rows || rows.length === 0) {
@@ -73,6 +122,8 @@ function computeFrameBounds(rows: string[] | undefined, w: number, h: number): S
 }
 
 export function resolvePalette(skin: SkinJson): Record<string, string> {
+  const cached = paletteCache.get(skin);
+  if (cached) return cached;
   const palette: Record<string, string> = { ...BUILTIN_COLORS };
   if (skin.accent) {
     palette.main = skin.accent;
@@ -97,21 +148,33 @@ export function resolvePalette(skin: SkinJson): Record<string, string> {
       skin.colors.light;
     if (hiCol) palette.light = hiCol;
   }
+  paletteCache.set(skin, palette);
   return palette;
 }
 
 export function resolveSprite(skin: SkinJson, name?: string): ResolvedSprite | null {
   if (!name || !skin.sprites || !skin.sprites[name]) return null;
+  let perSkin = spriteCache.get(skin);
+  if (perSkin && perSkin.has(name)) {
+    return perSkin.get(name) ?? null;
+  }
+  if (!perSkin) {
+    perSkin = new Map();
+    spriteCache.set(skin, perSkin);
+  }
   const sp: SpriteDef = skin.sprites[name];
   if (sp.mirror) {
     const base = resolveSprite(skin, sp.mirror);
-    if (!base) return null;
+    if (!base) {
+      perSkin.set(name, null);
+      return null;
+    }
     const frames: Record<string, string[]> = {};
     for (const [fk, rows] of Object.entries(base.frames)) {
       frames[fk] = rows.map((r) => r.split("").reverse().join(""));
     }
     const firstMirrored = Object.values(frames)[0];
-    return {
+    const resolved: ResolvedSprite = {
       keys: base.keys,
       anchor: [base.width - 1 - base.anchor[0], base.anchor[1]],
       frames,
@@ -119,12 +182,14 @@ export function resolveSprite(skin: SkinJson, name?: string): ResolvedSprite | n
       height: base.height,
       bounds: computeFrameBounds(firstMirrored, base.width, base.height),
     };
+    perSkin.set(name, resolved);
+    return resolved;
   }
   const frames = sp.frames ?? {};
   const firstFrame = sp.frames?.base ?? Object.values(frames)[0];
   const height = firstFrame ? firstFrame.length : 0;
   const width = firstFrame && firstFrame[0] ? firstFrame[0].length : 0;
-  return {
+  const resolved: ResolvedSprite = {
     keys: sp.keys ?? {},
     anchor: sp.anchor ?? [Math.floor(width / 2), Math.floor(height / 2)],
     frames,
@@ -132,6 +197,8 @@ export function resolveSprite(skin: SkinJson, name?: string): ResolvedSprite | n
     height,
     bounds: computeFrameBounds(firstFrame, width, height),
   };
+  perSkin.set(name, resolved);
+  return resolved;
 }
 
 export function validateSkinJson(rawText: string): ValidationResult {
@@ -265,13 +332,24 @@ export function validateSkinJson(rawText: string): ValidationResult {
 export function resolveActivitySprite(skin: SkinJson, name: string): ResolvedSprite | null {
   const fromSkin = resolveSprite(skin, name);
   if (fromSkin) return fromSkin;
+  let perSkin = activitySpriteCache.get(skin);
+  if (perSkin && perSkin.has(name)) {
+    return perSkin.get(name) ?? null;
+  }
+  if (!perSkin) {
+    perSkin = new Map();
+    activitySpriteCache.set(skin, perSkin);
+  }
   const fallback = DEFAULT_ACTIVITY_SPRITES[name];
-  if (!fallback) return null;
+  if (!fallback) {
+    perSkin.set(name, null);
+    return null;
+  }
   const frames = fallback.frames ?? {};
   const firstFrame = Object.values(frames)[0];
   const height = firstFrame ? firstFrame.length : 0;
   const width = firstFrame && firstFrame[0] ? firstFrame[0].length : 0;
-  return {
+  const resolved: ResolvedSprite = {
     keys: fallback.keys ?? {},
     anchor: fallback.anchor ?? [Math.floor(width / 2), Math.floor(height / 2)],
     frames,
@@ -279,6 +357,8 @@ export function resolveActivitySprite(skin: SkinJson, name: string): ResolvedSpr
     height,
     bounds: computeFrameBounds(firstFrame, width, height),
   };
+  perSkin.set(name, resolved);
+  return resolved;
 }
 
 export type BodyFrameHint = "base" | "idle2" | "bounce" | "happy" | "sleep" | "angry";
@@ -643,16 +723,32 @@ export function renderSkinToCanvas(
     opts?: { tint?: string; alpha?: number; glitchSlice?: boolean }
   ) => {
     if (!sp) return;
-    const rows = sp.frames[frameName] ?? Object.values(sp.frames)[0];
+    const resolvedKey = sp.frames[frameName] ? frameName : Object.keys(sp.frames)[0];
+    const rows = resolvedKey ? sp.frames[resolvedKey] : undefined;
     if (!rows) return;
     const [ax, ay] = sp.anchor;
     const rpx = Math.round(px);
     const rpy = Math.round(py);
     const prevAlpha = ctx.globalAlpha;
     if (opts?.alpha !== undefined) ctx.globalAlpha = opts.alpha;
+
+    const useGlitch = Boolean(opts?.glitchSlice && glitchLevel > 0.05);
+    if (!opts?.tint && !useGlitch) {
+      const bmp = getCachedSpriteBitmap(sp, resolvedKey, rows, palette);
+      if (bmp) {
+        const sx0 = pxX(rpx - ax);
+        const sy0 = pxY(rpy - ay);
+        const sx1 = pxX(rpx + sp.width - ax);
+        const sy1 = pxY(rpy + sp.height - ay);
+        ctx.drawImage(bmp, sx0, sy0, Math.max(1, sx1 - sx0), Math.max(1, sy1 - sy0));
+        if (opts?.alpha !== undefined) ctx.globalAlpha = prevAlpha;
+        return;
+      }
+    }
+
     const glitchTick = Math.floor(vfxTime * 18);
 
-    // Run-length horizontal span drawing: merges adjacent same-color pixels into one rect (faster & 100% seamless!)
+    // Run-length horizontal span drawing fallback for tinted/glitched frames
     for (let r = 0; r < rows.length; r++) {
       let sliceShift = 0;
       if (opts?.glitchSlice && glitchLevel > 0.05) {

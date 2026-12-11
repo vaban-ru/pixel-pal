@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::http::{Response, StatusCode};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
@@ -36,6 +39,7 @@ struct Capture {
 }
 
 static CURRENT: Mutex<Option<Capture>> = Mutex::new(None);
+static PENDING_START: Mutex<Option<ShotStartPayload>> = Mutex::new(None);
 static BUSY: Mutex<bool> = Mutex::new(false);
 static LAST_SAVE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static HOTKEY_REGION: Mutex<Option<u32>> = Mutex::new(None);
@@ -137,22 +141,27 @@ fn capture_virtual_screen() -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
     }
 }
 
-/// Serves the current capture to the shot window.
+/// Serves the current capture to the shot window and releases Rust's copy immediately.
 pub fn handle_protocol() -> Response<Vec<u8>> {
-    let guard = CURRENT.lock().unwrap();
-    match guard.as_ref() {
+    let cap = CURRENT.lock().unwrap().take();
+    match cap {
         Some(cap) => Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "image/bmp")
             .header("Cache-Control", "no-store")
             .header("Access-Control-Allow-Origin", "*")
-            .body(cap.bmp.clone())
+            .body(cap.bmp)
             .unwrap(),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Vec::new())
             .unwrap(),
     }
+}
+
+/// Returns the pending shot payload when the lazily-created shot window finishes booting.
+pub fn take_pending_start() -> Option<ShotStartPayload> {
+    PENDING_START.lock().unwrap().take()
 }
 
 /// Takes a screenshot and opens the selection overlay. `mode` is "region" or "full".
@@ -175,10 +184,6 @@ pub fn start(app: &AppHandle, mode: &str) {
 }
 
 fn start_inner(app: &AppHandle, mode: &str) -> Result<(), String> {
-    let shot = app
-        .get_webview_window(SHOT_WINDOW)
-        .ok_or("shot window missing")?;
-
     // Keep the companion out of the picture.
     let main = app.get_webview_window("main");
     let main_was_visible = main
@@ -202,7 +207,7 @@ fn start_inner(app: &AppHandle, mode: &str) -> Result<(), String> {
     let (vx, vy, vw, vh, bmp) = captured?;
     *CURRENT.lock().unwrap() = Some(Capture { bmp });
 
-    let monitors = shot
+    let monitors = app
         .available_monitors()
         .unwrap_or_default()
         .into_iter()
@@ -219,37 +224,65 @@ fn start_inner(app: &AppHandle, mode: &str) -> Result<(), String> {
         let _ = GetCursorPos(&mut cursor);
     }
 
-    let _ = shot.set_position(PhysicalPosition::new(vx, vy));
-    let _ = shot.set_size(PhysicalSize::new(vw as u32, vh as u32));
-
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let _ = shot.emit_to(
-        SHOT_WINDOW,
-        "shot-start",
-        ShotStartPayload {
-            mode: mode.to_string(),
-            width: vw,
-            height: vh,
-            monitors,
-            cursor_x: cursor.x - vx,
-            cursor_y: cursor.y - vy,
-            nonce,
-        },
-    );
+    let payload = ShotStartPayload {
+        mode: mode.to_string(),
+        width: vw,
+        height: vh,
+        monitors,
+        cursor_x: cursor.x - vx,
+        cursor_y: cursor.y - vy,
+        nonce,
+    };
+
+    if let Some(shot) = app.get_webview_window(SHOT_WINDOW) {
+        let _ = shot.set_position(PhysicalPosition::new(vx, vy));
+        let _ = shot.set_size(PhysicalSize::new(vw as u32, vh as u32));
+        let _ = shot.emit_to(SHOT_WINDOW, "shot-start", &payload);
+    } else {
+        *PENDING_START.lock().unwrap() = Some(payload);
+        let shot = WebviewWindowBuilder::new(
+            app,
+            SHOT_WINDOW,
+            WebviewUrl::App("screenshot.html".into()),
+        )
+        .title("Pixel Pal Screenshot")
+        .resizable(false)
+        .decorations(false)
+        .transparent(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .visible(false)
+        .focused(false)
+        .build()
+        .map_err(|e| format!("failed to build shot window: {e}"))?;
+
+        let _ = shot.set_position(PhysicalPosition::new(vx, vy));
+        let _ = shot.set_size(PhysicalSize::new(vw as u32, vh as u32));
+        shot.on_window_event(|event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                *CURRENT.lock().unwrap() = None;
+                *PENDING_START.lock().unwrap() = None;
+                *BUSY.lock().unwrap() = false;
+            }
+        });
+    }
     // The frontend shows and focuses the window once the image is drawn.
     Ok(())
 }
 
-/// Hides the overlay and drops the capture.
+/// Destroys the screenshot overlay window and drops the capture to reclaim all WebView2 RAM.
 pub fn finish(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window(SHOT_WINDOW) {
-        let _ = w.hide();
-    }
     *CURRENT.lock().unwrap() = None;
+    *PENDING_START.lock().unwrap() = None;
     *BUSY.lock().unwrap() = false;
+    if let Some(w) = app.get_webview_window(SHOT_WINDOW) {
+        let _ = w.destroy();
+    }
 }
 
 /// Places a PNG on the clipboard as both CF_DIB (for most apps) and "PNG" (keeps quality).

@@ -9,7 +9,7 @@ import {
   type BodyFrameHint,
   type IdleSceneKind,
 } from "./skinEngine";
-import { loadAllSkins, BUILTIN_SKINS } from "./skins";
+import { loadSkinById } from "./skins";
 import { playBreakChime, playNotificationPop, playPetChirp } from "./sound";
 import { getStrings } from "./i18n";
 import { DEFAULT_ACHIEVEMENTS, evaluateAchievements } from "./achievements";
@@ -24,6 +24,12 @@ import {
   recordTick,
   recordTypingSession,
 } from "./dailyStats";
+import {
+  DEFAULT_SYS_MONITOR_METRICS,
+  hasAnyEnabledMetric,
+  normalizeSysMonitorMetrics,
+  renderSysMonitorRows,
+} from "./sysMonitorHud";
 import type {
   AchievementsData,
   ActivityState,
@@ -33,7 +39,7 @@ import type {
   ClipboardReactionPayload,
   CompanionMood,
   SkinJson,
-  SkinRecord,
+  SysMetricsPayload,
   SystemEventPayload,
   WatcherDonePayload,
   WatcherStatusPayload,
@@ -62,6 +68,7 @@ const mpTrackEl = document.getElementById("mp-track") as HTMLDivElement;
 const mpPrevBtn = document.getElementById("mp-prev") as HTMLButtonElement;
 const mpToggleBtn = document.getElementById("mp-toggle") as HTMLButtonElement;
 const mpNextBtn = document.getElementById("mp-next") as HTMLButtonElement;
+const sysMonitorEl = document.getElementById("sys-monitor") as HTMLDivElement;
 
 const pixelHubEl = document.getElementById("pixel-hub") as HTMLDivElement;
 const hubTabNotifsEl = document.getElementById("hub-tab-notifs") as HTMLButtonElement;
@@ -105,10 +112,17 @@ let settings: AppSettings = {
   dailySummaryTime: "18:00",
   screenshotHotkey: "Alt+Shift+KeyS",
   screenshotFullHotkey: "Alt+Shift+KeyF",
+  sysMonitorEnabled: false,
+  sysMonitorIntervalSec: 2,
+  sysMonitorDisk: "C:",
+  sysMonitorMetrics: { ...DEFAULT_SYS_MONITOR_METRICS },
 };
 
-let allSkins: SkinRecord[] = [...BUILTIN_SKINS];
-let activeSkin: SkinJson = BUILTIN_SKINS[0].skin;
+let activeSkin: SkinJson | null = null;
+let loadedSkinId = "";
+let mainWindowVisible = true;
+let animTimerId: number | null = null;
+let animRafId: number | null = null;
 
 // Animation & behavioral state (strictly crisp pixel-art: ZERO stretch/skew/rotate!)
 let targetGazeX = 0;
@@ -300,6 +314,9 @@ let stageHovered = false;
 let miniPlayerVisible = false;
 let hoverLeaveTimer: number | null = null;
 
+// System monitor HUD state
+let lastSysMetrics: SysMetricsPayload | null = null;
+
 // Drop Zone state
 let dropCleanUntil = 0;
 let previewDroppedSkin: { skin: SkinJson; rawJson: string } | null = null;
@@ -377,6 +394,7 @@ function applyCompanionLanguage() {
   btnBreakDone.textContent = s.btnBreakDone;
   btnBreakSnooze.textContent = s.btnBreakSnooze;
   if (hubVisible) renderHubList();
+  updateSysMonitorPanel();
 }
 
 const IDLE_SCENE_POOL: Array<{ kind: IdleSceneKind; durationMs: number }> = [
@@ -405,6 +423,7 @@ let preferPropSide: "left" | "right" | undefined = undefined;
 
 function syncBubbleVerticalAnchor() {
   const skinForLayout = previewDroppedSkin ? previewDroppedSkin.skin : activeSkin;
+  if (!skinForLayout) return;
   const wearingPhones =
     !sleeping &&
     !settings.dnd &&
@@ -419,6 +438,7 @@ function syncBubbleVerticalAnchor() {
   bubbleEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
   miniPlayerEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
   pixelHubEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
+  sysMonitorEl.style.setProperty("--bubble-bottom", `${bottomPct}%`);
 }
 
 async function updateOverlayPlacement() {
@@ -440,6 +460,7 @@ async function updateOverlayPlacement() {
     bubbleEl.classList.toggle("below", isNearTop);
     miniPlayerEl.classList.toggle("below", isNearTop);
     pixelHubEl.classList.toggle("below", isNearTop);
+    sysMonitorEl.classList.toggle("below", isNearTop);
 
     // Shift bubble, mini-player & resizable Pixel Hub horizontally so they NEVER clip off screen edges!
     const winW = size.width;
@@ -476,6 +497,8 @@ async function updateOverlayPlacement() {
     bubbleEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
+    sysMonitorEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
+    sysMonitorEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
     pixelHubEl.style.setProperty("--hub-shift-x", `${hubShiftCss}px`);
     pixelHubEl.style.setProperty("--hub-tail-shift-x", `${hubShiftCss}px`);
 
@@ -836,6 +859,35 @@ function updateMiniPlayer() {
     miniPlayerVisible = shouldShow;
     syncOverlayHitbox();
   }
+  updateSysMonitorPanel();
+}
+
+function updateSysMonitorPanel() {
+  const metrics = normalizeSysMonitorMetrics(settings.sysMonitorMetrics);
+  const shouldShow =
+    Boolean(settings.sysMonitorEnabled) &&
+    !sleeping &&
+    !hubVisible &&
+    !miniPlayerVisible &&
+    bubbleKind === "none" &&
+    hasAnyEnabledMetric(metrics);
+
+  if (!shouldShow) {
+    sysMonitorEl.classList.add("hidden");
+    return;
+  }
+
+  const lang = settings.language === "en" ? "en" : "ru";
+  const rows = renderSysMonitorRows(sysMonitorEl, lastSysMetrics, metrics, lang);
+  if (rows === 0) {
+    sysMonitorEl.classList.add("hidden");
+    return;
+  }
+  const wasHidden = sysMonitorEl.classList.contains("hidden");
+  sysMonitorEl.classList.remove("hidden");
+  if (wasHidden) {
+    void updateOverlayPlacement();
+  }
 }
 
 function checkAndSaveAchievements(forceSave = false) {
@@ -1162,6 +1214,7 @@ async function computeDockedGeometry() {
     syncCanvasSize();
     const dpr = mon.scaleFactor || window.devicePixelRatio || 1;
     const skinForLayout = previewDroppedSkin ? previewDroppedSkin.skin : activeSkin;
+    if (!skinForLayout) return null;
     const rect = petWrap.getBoundingClientRect();
     const footCanvasY = getSkinFootCanvasY(skinForLayout, canvas.width, canvas.height);
     const footWinCssY = rect.top + (footCanvasY / Math.max(1, canvas.height)) * rect.height;
@@ -1354,8 +1407,9 @@ function applySettings(next: AppSettings) {
   pixelHubEl.style.setProperty("--hub-w", `${settings.hubWidth ?? defaultHubW}px`);
   pixelHubEl.style.setProperty("--hub-h", `${settings.hubHeight ?? defaultHubH}px`);
   void updateOverlayPlacement();
-  const found = allSkins.find((s) => s.id === settings.activeSkinId);
-  activeSkin = found ? found.skin : allSkins[0].skin;
+  if (!activeSkin || settings.activeSkinId !== loadedSkinId) {
+    void refreshSkins();
+  }
   if (
     settings.dockToTaskbar &&
     (!prevDock || settings.scale !== prevScale || settings.activeSkinId !== prevSkin)
@@ -1378,12 +1432,17 @@ function applySettings(next: AppSettings) {
   } else if (!settings.dnd && prevDnd && !sleeping && breakPhase === "working") {
     mood = "neutral";
   }
+  if (!settings.sysMonitorEnabled) {
+    lastSysMetrics = null;
+  }
+  updateSysMonitorPanel();
 }
 
 async function refreshSkins() {
-  allSkins = await loadAllSkins();
-  const found = allSkins.find((s) => s.id === settings.activeSkinId);
-  activeSkin = found ? found.skin : allSkins[0].skin;
+  const targetId = settings.activeSkinId || "clawd";
+  activeSkin = await loadSkinById(targetId);
+  loadedSkinId = targetId;
+  syncBubbleVerticalAnchor();
   if (settings.dockToTaskbar) {
     window.setTimeout(() => void snapToTaskbarIfDocked(false), 60);
   }
@@ -1402,7 +1461,51 @@ function syncCanvasSize() {
 }
 
 // Animation loop (strictly crisp pixel-art, non-overlapping state machine!)
+function scheduleNextFrame(delayMs: number) {
+  if (!mainWindowVisible || document.hidden) return;
+  if (animTimerId !== null || animRafId !== null) return;
+  if (delayMs <= 18) {
+    animRafId = requestAnimationFrame(animate);
+  } else {
+    animTimerId = window.setTimeout(() => {
+      animTimerId = null;
+      if (!mainWindowVisible || document.hidden) return;
+      animRafId = requestAnimationFrame(animate);
+    }, delayMs);
+  }
+}
+
+function resumeAnimation() {
+  if (!mainWindowVisible || document.hidden) return;
+  if (animTimerId !== null) {
+    window.clearTimeout(animTimerId);
+    animTimerId = null;
+  }
+  if (animRafId === null) {
+    lastFrameAt = performance.now();
+    animRafId = requestAnimationFrame(animate);
+  }
+}
+
+function pauseAnimation() {
+  if (animTimerId !== null) {
+    window.clearTimeout(animTimerId);
+    animTimerId = null;
+  }
+  if (animRafId !== null) {
+    cancelAnimationFrame(animRafId);
+    animRafId = null;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pauseAnimation();
+  else resumeAnimation();
+});
+
 function animate(now: number) {
+  animRafId = null;
+  if (!mainWindowVisible || document.hidden) return;
   syncCanvasSize();
 
   const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000));
@@ -1865,51 +1968,63 @@ function animate(now: number) {
   const effectiveTalkPhase = isEatingCursor ? (Math.floor(now / 115) % 2) + 1 : talkPhase;
   const effectiveBlinkStage: 0 | 1 | 2 = isBsod ? 2 : blinkStage;
 
-  renderSkinToCanvas(
-    ctx,
-    previewDroppedSkin ? previewDroppedSkin.skin : activeSkin,
-    {
-      mood: effectiveMood,
-      blinking: effectiveBlinkStage === 2,
-      blinkStage: effectiveBlinkStage,
-      talkPhase: effectiveTalkPhase,
-      gazeX: renderGazeX,
-      gazeY: renderGazeY,
-      bobY,
-      shakeX,
-      walkX: Math.round(currentWalkX),
-      pupilSize,
-      bodyFrame,
-      idleScene,
-      sceneProgress: sceneP,
-      butterflyPos,
-      strollDir,
-      blushAlpha: blushSmooth,
-      glitchIntensity: effectiveMood === "glitch" ? 0.85 : 0,
-      pettingLevel: 0,
-      vfxTime: timeSec,
-      showShadow: !dragStarted,
-      showPillow: isAsleep,
-      dockedFloor: settings.dockToTaskbar,
-      preferSide: preferPropSide,
-      activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
-      isTyping: !isAsleep && activityState.isTyping,
-      isMusic: !isAsleep && activityState.isMusic,
-      isWatching: !isAsleep && activityState.isWatching,
-      isCleaning: !isAsleep && effectiveCleaning,
-      isInCall: !isAsleep && activityState.isInCall,
-      eatingCursor: isEatingCursor,
-      flyVel: isFlyingPhysics ? flyVelNorm : null,
-      isWatchingTask: !isAsleep && settings.watcherEnabled && watcherStatus.active,
-      animFrame,
-      audioBands: settings.audioReactive && !isAsleep ? audioBands : undefined,
-      equippedAccessory: achievements.equippedAccessory,
-    },
-    canvas.width,
-    canvas.height
-  );
+  const skinToRender = previewDroppedSkin ? previewDroppedSkin.skin : activeSkin;
+  if (skinToRender) {
+    renderSkinToCanvas(
+      ctx,
+      skinToRender,
+      {
+        mood: effectiveMood,
+        blinking: effectiveBlinkStage === 2,
+        blinkStage: effectiveBlinkStage,
+        talkPhase: effectiveTalkPhase,
+        gazeX: renderGazeX,
+        gazeY: renderGazeY,
+        bobY,
+        shakeX,
+        walkX: Math.round(currentWalkX),
+        pupilSize,
+        bodyFrame,
+        idleScene,
+        sceneProgress: sceneP,
+        butterflyPos,
+        strollDir,
+        blushAlpha: blushSmooth,
+        glitchIntensity: effectiveMood === "glitch" ? 0.85 : 0,
+        pettingLevel: 0,
+        vfxTime: timeSec,
+        showShadow: !dragStarted,
+        showPillow: isAsleep,
+        dockedFloor: settings.dockToTaskbar,
+        preferSide: preferPropSide,
+        activity: isAsleep ? "idle" : effectiveCleaning ? "cleaning" : activityState.activity,
+        isTyping: !isAsleep && activityState.isTyping,
+        isMusic: !isAsleep && activityState.isMusic,
+        isWatching: !isAsleep && activityState.isWatching,
+        isCleaning: !isAsleep && effectiveCleaning,
+        isInCall: !isAsleep && activityState.isInCall,
+        eatingCursor: isEatingCursor,
+        flyVel: isFlyingPhysics ? flyVelNorm : null,
+        isWatchingTask: !isAsleep && settings.watcherEnabled && watcherStatus.active,
+        animFrame,
+        audioBands: settings.audioReactive && !isAsleep ? audioBands : undefined,
+        equippedAccessory: achievements.equippedAccessory,
+      },
+      canvas.width,
+      canvas.height
+    );
+  }
 
-  requestAnimationFrame(animate);
+  // Adaptive pixel-art FPS cap: ~30 FPS during motion/music, ~24 FPS active, ~6 FPS sleeping/DND
+  const fastMotion =
+    dragStarted ||
+    isFlyingPhysics ||
+    hopY < 0 ||
+    hopVel < 0 ||
+    now < shakeUntil ||
+    (settings.audioReactive && !isAsleep && audioLevel > 0.025);
+  const frameDelayMs = isAsleep && !fastMotion ? 160 : fastMotion ? 32 : 42;
+  scheduleNextFrame(frameDelayMs);
 }
 
 // Custom smooth mouse drag + shake-to-dizzy detection!
@@ -2673,13 +2788,12 @@ async function runAutoUpdateCheck() {
 }
 
 async function init() {
-  // Start rendering immediately with the default built-in skin
-  requestAnimationFrame(animate);
-
   try {
-    allSkins = await loadAllSkins();
     const initial = await invoke<AppSettings>("get_settings");
+    activeSkin = await loadSkinById(initial.activeSkinId || "clawd");
+    loadedSkinId = initial.activeSkinId || "clawd";
     applySettings(initial);
+    resumeAnimation();
     void updateOverlayPlacement();
     if (settings.dockToTaskbar) {
       window.setTimeout(() => void snapToTaskbarIfDocked(false, false), 140);
@@ -2692,6 +2806,8 @@ async function init() {
     };
   } catch (err) {
     console.error("Failed to load initial settings/skins:", err);
+    activeSkin = await loadSkinById("clawd").catch(() => null);
+    resumeAnimation();
   }
   await loadDailyStats();
 
@@ -2797,6 +2913,7 @@ async function init() {
       } else if (!sleeping && breakPhase === "working") {
         mood = "neutral";
       }
+      updateSysMonitorPanel();
     }
 
     if (idleSec >= idleResetSec) {
@@ -3933,6 +4050,17 @@ async function init() {
 
   await listen<AppSettings>("settings-updated", (event) => {
     applySettings(event.payload);
+  });
+
+  await listen<SysMetricsPayload>("sys-metrics", (event) => {
+    lastSysMetrics = event.payload;
+    updateSysMonitorPanel();
+  });
+
+  await listen<boolean>("main-visibility", (event) => {
+    mainWindowVisible = Boolean(event.payload);
+    if (mainWindowVisible) resumeAnimation();
+    else pauseAnimation();
   });
 
   await listen("skins-updated", async () => {

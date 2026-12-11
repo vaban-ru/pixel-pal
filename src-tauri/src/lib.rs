@@ -3,6 +3,7 @@ mod audio_beat;
 mod notifications;
 mod screenshot;
 mod storage;
+mod sys_monitor;
 mod updater;
 mod watcher;
 mod win_monitor;
@@ -14,10 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{AchievementsData, AppSettings, CustomSkinEntry};
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent,
+    AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::{
@@ -34,6 +36,8 @@ struct AppState {
     settings_loaded: Arc<AtomicBool>,
     bubble_visible: Arc<AtomicBool>,
     is_dragging: Arc<AtomicBool>,
+    sys_monitor_preview: Arc<AtomicBool>,
+    tray_sys_monitor: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
 fn ensure_settings_loaded(
@@ -79,11 +83,40 @@ fn apply_main_window_scale(app: &AppHandle, scale: f64) {
     }
 }
 
-fn show_settings_window(app: &AppHandle) {
+fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
+    let clean_tab = tab.map(str::trim).filter(|t| !t.is_empty());
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        if let Some(tab_id) = clean_tab {
+            let _ = app.emit_to("settings", "settings-switch-tab", tab_id);
+        }
+        return;
+    }
+
+    let url = match clean_tab {
+        Some(tab_id) => format!("settings.html?tab={tab_id}"),
+        None => "settings.html".to_string(),
+    };
+    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
+        .title("Pixel Pal — Настройки")
+        .inner_size(860.0, 640.0)
+        .min_inner_size(720.0, 520.0)
+        .resizable(true)
+        .decorations(true)
+        .transparent(false)
+        .always_on_top(false)
+        .center()
+        .visible(true);
+
+    if let Ok(win) = builder.build() {
+        let preview_flag = app.state::<AppState>().sys_monitor_preview.clone();
+        win.on_window_event(move |event| {
+            if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+                preview_flag.store(false, Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -107,11 +140,17 @@ fn update_settings(
     updated.bubble_font_size = updated.bubble_font_size.clamp(10, 22);
     updated.hub_width = updated.hub_width.map(|w| w.clamp(200, 680));
     updated.hub_height = updated.hub_height.map(|h| h.clamp(120, 480));
+    updated.sys_monitor_interval_sec = updated.sys_monitor_interval_sec.clamp(1, 5);
 
     storage::save_settings(&app, &updated)?;
     {
         let mut guard = state.settings.lock().unwrap();
         *guard = updated.clone();
+    }
+    if let Ok(tray_item) = state.tray_sys_monitor.lock() {
+        if let Some(item) = tray_item.as_ref() {
+            let _ = item.set_checked(updated.sys_monitor_enabled);
+        }
     }
     apply_main_window_scale(&app, updated.scale);
     let _ = app.emit("settings-updated", &updated);
@@ -155,12 +194,7 @@ fn reset_window_position(app: AppHandle, state: State<'_, AppState>) -> Result<(
 
 #[tauri::command]
 fn open_settings(app: AppHandle, tab: Option<String>) {
-    show_settings_window(&app);
-    if let Some(tab_id) = tab {
-        if !tab_id.trim().is_empty() {
-            let _ = app.emit("settings-switch-tab", tab_id);
-        }
-    }
+    show_settings_window(&app, tab.as_deref());
 }
 
 #[tauri::command]
@@ -339,6 +373,11 @@ fn take_screenshot(app: AppHandle, mode: String) {
 }
 
 #[tauri::command]
+fn shot_get_start() -> Option<screenshot::ShotStartPayload> {
+    screenshot::take_pending_start()
+}
+
+#[tauri::command]
 fn shot_ready(app: AppHandle) {
     if let Some(w) = app.get_webview_window(screenshot::SHOT_WINDOW) {
         let _ = w.show();
@@ -454,6 +493,16 @@ fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
     updater::install_update(app, download_url)
 }
 
+#[tauri::command]
+fn list_local_drives() -> Vec<String> {
+    sys_monitor::list_local_drives()
+}
+
+#[tauri::command]
+fn set_sys_monitor_preview(state: State<'_, AppState>, active: bool) {
+    state.sys_monitor_preview.store(active, Ordering::Relaxed);
+}
+
 fn spawn_system_monitor(
     app: AppHandle,
     settings: Arc<Mutex<AppSettings>>,
@@ -564,11 +613,13 @@ fn spawn_system_monitor(
                         hidden_for_fs = true;
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.hide();
+                            let _ = app.emit_to("main", "main-visibility", false);
                         }
                     } else if !fullscreen && hidden_for_fs {
                         hidden_for_fs = false;
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
+                            let _ = app.emit_to("main", "main-visibility", true);
                         }
                     }
                 } else if !hide_in_fs && hidden_for_fs {
@@ -576,6 +627,7 @@ fn spawn_system_monitor(
                     if !user_hidden.load(Ordering::Relaxed) {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
+                            let _ = app.emit_to("main", "main-visibility", true);
                         }
                     }
                 }
@@ -596,9 +648,18 @@ fn setup_tray(
     app: &AppHandle,
     settings: Arc<Mutex<AppSettings>>,
     user_hidden: Arc<AtomicBool>,
-) -> tauri::Result<()> {
+) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
+    let sys_mon_checked = settings.lock().unwrap().sys_monitor_enabled;
     let open_item = MenuItem::with_id(app, "open_settings", "Настройки...", true, None::<&str>)?;
     let shot_item = MenuItem::with_id(app, "take_screenshot", "Сделать скриншот", true, None::<&str>)?;
+    let sys_mon_item = CheckMenuItem::with_id(
+        app,
+        "toggle_sys_monitor",
+        "Мониторинг ПК",
+        true,
+        sys_mon_checked,
+        None::<&str>,
+    )?;
     let dnd_item = MenuItem::with_id(app, "toggle_dnd", "Режим «Не беспокоить»", true, None::<&str>)?;
     let reset_item =
         MenuItem::with_id(app, "reset_break", "Сбросить таймер перерыва", true, None::<&str>)?;
@@ -609,21 +670,41 @@ fn setup_tray(
 
     let menu = Menu::with_items(
         app,
-        &[&shot_item, &open_item, &dnd_item, &reset_item, &toggle_vis, &sep, &quit_item],
+        &[
+            &shot_item,
+            &open_item,
+            &sys_mon_item,
+            &dnd_item,
+            &reset_item,
+            &toggle_vis,
+            &sep,
+            &quit_item,
+        ],
     )?;
 
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
     let settings_for_menu = settings.clone();
     let hidden_for_menu = user_hidden.clone();
+    let sys_mon_for_menu = sys_mon_item.clone();
 
     TrayIconBuilder::new()
         .icon(icon)
         .tooltip("Pixel Pal")
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            "open_settings" => show_settings_window(app),
+            "open_settings" => show_settings_window(app, None),
             "take_screenshot" => screenshot::start(app, "region"),
+            "toggle_sys_monitor" => {
+                let updated = {
+                    let mut guard = settings_for_menu.lock().unwrap();
+                    guard.sys_monitor_enabled = !guard.sys_monitor_enabled;
+                    guard.clone()
+                };
+                let _ = sys_mon_for_menu.set_checked(updated.sys_monitor_enabled);
+                let _ = storage::save_settings(app, &updated);
+                let _ = app.emit("settings-updated", &updated);
+            }
             "toggle_dnd" => {
                 let updated = {
                     let mut guard = settings_for_menu.lock().unwrap();
@@ -642,9 +723,11 @@ fn setup_tray(
                     if is_hidden {
                         hidden_for_menu.store(false, Ordering::Relaxed);
                         let _ = win.show();
+                        let _ = app.emit_to("main", "main-visibility", true);
                     } else {
                         hidden_for_menu.store(true, Ordering::Relaxed);
                         let _ = win.hide();
+                        let _ = app.emit_to("main", "main-visibility", false);
                     }
                 }
             }
@@ -663,27 +746,48 @@ fn setup_tray(
                 ..
             } = event
             {
-                show_settings_window(tray.app_handle());
+                show_settings_window(tray.app_handle(), None);
             }
         })
         .build(app)?;
 
-    Ok(())
+    Ok(sys_mon_item)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Trim WebView2 / V8 memory footprint before WebView2 environment initializes.
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            concat!(
+                "--js-flags=\"--max-old-space-size=48 --optimize-for-size\" ",
+                "--num-raster-threads=1 ",
+                "--disable-gpu-shader-disk-cache ",
+                "--disable-gpu-program-cache ",
+                "--disable-background-networking ",
+                "--disable-component-update ",
+                "--disable-sync ",
+                "--disable-default-apps ",
+                "--disable-extensions ",
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication"
+            ),
+        );
+    }
+
     let settings = Arc::new(Mutex::new(AppSettings::default()));
     let settings_loaded = Arc::new(AtomicBool::new(false));
     let user_hidden = Arc::new(AtomicBool::new(false));
     let bubble_visible = Arc::new(AtomicBool::new(false));
     let is_dragging = Arc::new(AtomicBool::new(false));
+    let sys_monitor_preview = Arc::new(AtomicBool::new(false));
 
     let setup_settings = settings.clone();
     let setup_loaded = settings_loaded.clone();
     let setup_hidden = user_hidden.clone();
     let setup_bubble = bubble_visible.clone();
     let setup_dragging = is_dragging.clone();
+    let setup_preview = sys_monitor_preview.clone();
 
     tauri::Builder::default()
         .plugin(
@@ -701,6 +805,8 @@ pub fn run() {
             settings_loaded,
             bubble_visible,
             is_dragging,
+            sys_monitor_preview,
+            tray_sys_monitor: Mutex::new(None),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -804,24 +910,21 @@ pub fn run() {
                 });
             }
 
-            // Hide settings window on close instead of destroying it
-            if let Some(settings_win) = handle.get_webview_window("settings") {
-                let sw = settings_win.clone();
-                settings_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = sw.hide();
-                    }
-                });
+            let tray_sys_mon = setup_tray(&handle, setup_settings.clone(), setup_hidden.clone())?;
+            if let Ok(mut slot) = app.state::<AppState>().tray_sys_monitor.lock() {
+                *slot = Some(tray_sys_mon);
             }
-
-            setup_tray(&handle, setup_settings.clone(), setup_hidden.clone())?;
             spawn_system_monitor(
                 handle.clone(),
                 setup_settings.clone(),
                 setup_hidden,
                 setup_bubble,
                 setup_dragging,
+            );
+            sys_monitor::spawn_sys_metrics_monitor(
+                handle.clone(),
+                setup_settings.clone(),
+                setup_preview,
             );
             audio_beat::spawn_audio_beat_monitor(handle.clone(), setup_settings.clone());
             watcher::spawn_watcher(handle.clone(), setup_settings.clone());
@@ -855,6 +958,7 @@ pub fn run() {
             get_daily_stats,
             save_daily_stats,
             take_screenshot,
+            shot_get_start,
             shot_ready,
             shot_close,
             shot_copy,
@@ -864,6 +968,8 @@ pub fn run() {
             get_app_version,
             check_for_updates,
             install_update,
+            list_local_drives,
+            set_sys_monitor_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
