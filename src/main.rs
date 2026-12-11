@@ -1,0 +1,1109 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code)]
+
+mod achievements;
+mod activity;
+mod activity_sprites;
+mod audio_beat;
+mod companion;
+mod d2d;
+mod daily_stats;
+mod events;
+mod i18n;
+mod notifications;
+mod screenshot;
+mod screenshot_ui;
+mod settings_ui;
+mod skin_engine;
+mod skins;
+mod sound;
+mod storage;
+mod sys_monitor;
+mod sys_monitor_fmt;
+mod updater;
+mod watcher;
+mod win_monitor;
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::w;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL,
+};
+const WM_MOUSELEAVE: u32 = 0x02A3;
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, Shell_NotifyIconW, HDROP, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_DBLCLKS, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
+};
+
+use companion::{compute_main_window_size, CompanionState, HitAction};
+use d2d::{D2dContext, LayeredSurface};
+use events::{AppEvent, EventBus, WM_APP_EVENT, WM_APP_TRAY};
+
+const MAIN_CLASS: windows::core::PCWSTR = w!("PixelPalNativeMain");
+const HUD_CLASS: windows::core::PCWSTR = w!("PixelPalNativeHud");
+const ANIM_TIMER_ID: usize = 1;
+
+const TRAY_CMD_SHOW: u32 = 1001;
+const TRAY_CMD_SETTINGS: u32 = 1002;
+const TRAY_CMD_SYS_MONITOR: u32 = 1003;
+const TRAY_CMD_DND: u32 = 1004;
+const TRAY_CMD_SCREENSHOT: u32 = 1005;
+const TRAY_CMD_TEST_BREAK: u32 = 1006;
+const TRAY_CMD_RESET_TIMER: u32 = 1007;
+const TRAY_CMD_RESET_POS: u32 = 1008;
+const TRAY_CMD_QUIT: u32 = 1009;
+
+struct AppRuntime {
+    main_hwnd: HWND,
+    hud_hwnd: HWND,
+    d2d: D2dContext,
+    main_surf: LayeredSurface,
+    hud_surf: LayeredSurface,
+    hud_visible: bool,
+    hud_below: bool,
+    companion: CompanionState,
+    rx: mpsc::Receiver<AppEvent>,
+    shared_settings: Arc<Mutex<storage::AppSettings>>,
+    sys_preview_flag: Arc<AtomicBool>,
+    sys_force_flag: Arc<AtomicBool>,
+    last_fs_check: Instant,
+    mouse_tracked: bool,
+    timer_ms: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
+}
+
+fn parse_cli_settings_arg() -> Option<Option<String>> {
+    for arg in std::env::args().skip(1) {
+        if arg == "--settings" {
+            return Some(None);
+        }
+        if let Some(tab) = arg.strip_prefix("--settings=") {
+            return Some(Some(tab.to_string()));
+        }
+    }
+    None
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let mut settings = storage::load_settings();
+    settings.autostart = win_monitor::get_autostart();
+    if std::env::args().any(|a| a == "--show-hud") {
+        settings.sys_monitor_enabled = true;
+    }
+    let achievements = storage::load_achievements();
+
+    if settings.replace_windows_toasts {
+        let _ = win_monitor::set_windows_toasts_suppressed(true);
+    }
+
+    let (bus, rx) = EventBus::new();
+    let shared_settings = Arc::new(Mutex::new(settings.clone()));
+    let sys_preview_flag = Arc::new(AtomicBool::new(false));
+    let sys_force_flag = Arc::new(AtomicBool::new(false));
+
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hinst: HINSTANCE = hmod.into();
+
+        let hicon = LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
+        let wc_main = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(main_wnd_proc),
+            hInstance: hinst,
+            hIcon: hicon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: MAIN_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc_main);
+
+        let wc_hud = WNDCLASSW {
+            lpfnWndProc: Some(hud_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: HUD_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc_hud);
+
+        let Ok(main_hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            MAIN_CLASS,
+            w!("Pixel Pal"),
+            WS_POPUP,
+            100,
+            100,
+            340,
+            460,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+
+        // Owned click-through layered HUD window
+        let Ok(hud_hwnd) = CreateWindowExW(
+            WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE,
+            HUD_CLASS,
+            w!("Pixel Pal HUD"),
+            WS_POPUP,
+            0,
+            0,
+            220,
+            120,
+            main_hwnd,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+
+        DragAcceptFiles(main_hwnd, true);
+        bus.bind_hwnd(main_hwnd);
+
+        let dpi = GetDpiForWindow(main_hwnd);
+        let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+
+        let Ok(d2d) = D2dContext::new() else {
+            return;
+        };
+        let mut companion = CompanionState::new(bus.clone(), settings.clone(), achievements, dpi_scale);
+
+        // Initial position
+        let wa = win_monitor::get_monitor_work_area_for_hwnd(main_hwnd);
+        if let (Some(px), Some(py)) = (settings.pos_x, settings.pos_y) {
+            companion.win_x = px.clamp(wa.work.x - companion.win_w / 2, wa.work.x + wa.work.w - 40);
+            companion.win_y = py.clamp(wa.work.y - companion.win_h / 2, wa.work.y + wa.work.h - 40);
+        } else {
+            companion.win_x = wa.work.x + wa.work.w - companion.win_w - 28;
+            companion.win_y = wa.work.y + wa.work.h - companion.win_h - 10;
+        }
+        if settings.dock_to_taskbar {
+            companion.snap_to_taskbar(wa);
+        }
+
+        let Ok(main_surf) = LayeredSurface::new(&d2d, companion.win_w, companion.win_h) else {
+            return;
+        };
+        let Ok(hud_surf) = LayeredSurface::new(&d2d, 220, 120) else {
+            return;
+        };
+
+        // Register global hotkeys & system tray icon
+        let _ = screenshot::apply_hotkeys(
+            main_hwnd,
+            &settings.screenshot_hotkey,
+            &settings.screenshot_full_hotkey,
+        );
+        add_tray_icon(main_hwnd, hicon);
+
+        let mut runtime = AppRuntime {
+            main_hwnd,
+            hud_hwnd,
+            d2d,
+            main_surf,
+            hud_surf,
+            hud_visible: false,
+            hud_below: false,
+            companion,
+            rx,
+            shared_settings: shared_settings.clone(),
+            sys_preview_flag: sys_preview_flag.clone(),
+            sys_force_flag: sys_force_flag.clone(),
+            last_fs_check: Instant::now(),
+            mouse_tracked: false,
+            timer_ms: 40,
+        };
+        runtime.present_main();
+        runtime.update_hud();
+
+        APP.with(|cell| {
+            *cell.borrow_mut() = Some(runtime);
+        });
+
+        let _ = ShowWindow(main_hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetTimer(main_hwnd, ANIM_TIMER_ID, 40, None);
+
+        // Spawn lightweight background monitors
+        spawn_activity_monitor(bus.clone());
+        audio_beat::spawn_audio_beat_monitor(bus.clone(), shared_settings.clone());
+        notifications::spawn_notification_watcher(bus.clone(), shared_settings.clone());
+        watcher::spawn_watcher(bus.clone(), shared_settings.clone());
+        sys_monitor::spawn_sys_metrics_monitor(
+            bus.clone(),
+            shared_settings.clone(),
+            sys_preview_flag.clone(),
+            sys_force_flag.clone(),
+        );
+
+        if settings.auto_check_updates {
+            let ubus = bus.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(6));
+                if let Ok(info) = updater::check_for_updates() {
+                    if info.has_update {
+                        ubus.send(AppEvent::UpdateAvailable(info));
+                    }
+                }
+            });
+        }
+
+        if let Some(tab_opt) = parse_cli_settings_arg() {
+            bus.send(AppEvent::OpenSettings(tab_opt));
+        }
+
+        // Main Win32 message loop
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Clean shutdown
+        remove_tray_icon(main_hwnd);
+        APP.with(|cell| {
+            if let Some(mut app) = cell.borrow_mut().take() {
+                app.companion.daily_stats.save();
+                let _ = storage::save_achievements(&app.companion.achievements);
+                if app.companion.settings.replace_windows_toasts {
+                    let _ = win_monitor::set_windows_toasts_suppressed(false);
+                }
+            }
+        });
+    }
+}
+
+fn spawn_activity_monitor(bus: EventBus) {
+    std::thread::spawn(move || {
+        let mut tracker = activity::ActivityTracker::new();
+        let mut last_activity: Option<activity::ActivityPayload> = None;
+        let mut tick = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_millis(55));
+            tick = tick.wrapping_add(1);
+            tracker.poll_keyboard();
+            if let Some(ts) = tracker.take_typing_session() {
+                bus.send(AppEvent::TypingSession(ts));
+            }
+            if tick % 8 == 0 {
+                let payload = tracker.sample();
+                if last_activity.as_ref() != Some(&payload) {
+                    last_activity = Some(payload.clone());
+                    bus.send(AppEvent::ActivityChanged(payload));
+                }
+            }
+        }
+    });
+}
+
+fn add_tray_icon(hwnd: HWND, hicon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    let tip = "Pixel Pal";
+    for (i, u) in tip.encode_utf16().enumerate().take(nid.szTip.len() - 1) {
+        nid.szTip[i] = u;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+impl AppRuntime {
+    fn present_main(&mut self) {
+        if self.companion.user_hidden || self.companion.hidden_for_fs {
+            return;
+        }
+        if self
+            .main_surf
+            .resize_if_needed(&self.d2d, self.companion.win_w, self.companion.win_h)
+            .is_err()
+        {
+            return;
+        }
+        self.companion.render_main(&self.d2d, &mut self.main_surf);
+        let alpha = (self.companion.settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
+        let _ = self.main_surf.present_layered(
+            self.main_hwnd,
+            self.companion.win_x,
+            self.companion.win_y,
+            alpha,
+        );
+    }
+
+    fn update_hud(&mut self) {
+        let show = self.companion.should_show_hud();
+        if !show {
+            if self.hud_visible {
+                unsafe {
+                    let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
+                }
+                self.hud_visible = false;
+            }
+            self.companion.hud_needs_redraw = false;
+            return;
+        }
+
+        let wa = win_monitor::get_monitor_work_area_for_point(
+            self.companion.win_x + self.companion.win_w / 2,
+            self.companion.win_y + self.companion.win_h / 2,
+        );
+        // First render with previous below flag to know exact dimensions
+        if let Ok((hw, hh)) =
+            self.companion
+                .render_hud(&self.d2d, &mut self.hud_surf, self.hud_below)
+        {
+            let (hx, hy, below) = self.companion.compute_hud_pos(hw, hh, wa);
+            if below != self.hud_below {
+                self.hud_below = below;
+                let _ = self
+                    .companion
+                    .render_hud(&self.d2d, &mut self.hud_surf, self.hud_below);
+            }
+            let alpha = (self.companion.settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
+            let _ = self.hud_surf.present_layered(self.hud_hwnd, hx, hy, alpha);
+            if !self.hud_visible {
+                unsafe {
+                    let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
+                }
+                self.hud_visible = true;
+            }
+        }
+        self.companion.hud_needs_redraw = false;
+    }
+
+    fn sync_visibility(&mut self) {
+        let visible = !self.companion.user_hidden && !self.companion.hidden_for_fs;
+        unsafe {
+            let _ = ShowWindow(
+                self.main_hwnd,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
+        if visible {
+            self.present_main();
+        }
+        self.update_hud();
+    }
+
+    fn adjust_timer_rate(&mut self) {
+        let desired_ms = if self.companion.dragging
+            || self.companion.flying
+            || self.companion.gravity_dropping
+        {
+            16
+        } else if self.companion.sleeping
+            && self.companion.bubble.is_none()
+            && !self.companion.hub_open
+        {
+            120
+        } else if self.companion.talk_until.is_some()
+            || self.companion.beat_bounce > 0.1
+            || self.companion.break_escalated
+            || self.companion.idle_scene != skin_engine::IdleSceneKind::None
+        {
+            33
+        } else {
+            55
+        };
+
+        if desired_ms != self.timer_ms {
+            self.timer_ms = desired_ms;
+            unsafe {
+                let _ = SetTimer(self.main_hwnd, ANIM_TIMER_ID, desired_ms, None);
+            }
+        }
+    }
+
+    fn start_screenshot(&mut self, full: bool) {
+        if screenshot_ui::is_open() {
+            return;
+        }
+        let was_visible = !self.companion.user_hidden && !self.companion.hidden_for_fs;
+        unsafe {
+            if was_visible {
+                let _ = ShowWindow(self.main_hwnd, SW_HIDE);
+            }
+            if self.hud_visible {
+                let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let cap = screenshot::capture_virtual_screen();
+        unsafe {
+            if was_visible {
+                let _ = ShowWindow(self.main_hwnd, SW_SHOWNOACTIVATE);
+            }
+            if self.hud_visible {
+                let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if let Ok(capture) = cap {
+            let _ = screenshot_ui::open_editor(
+                self.main_hwnd,
+                self.companion.bus.clone(),
+                self.companion.lang(),
+                capture,
+                full,
+            );
+        }
+    }
+
+    fn show_tray_menu(&mut self) {
+        let lang = self.companion.lang();
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            let add_item = |id: u32, text: &str, checked: Option<bool>| {
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut flags = MF_STRING;
+                if let Some(c) = checked {
+                    flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
+                }
+                let _ = AppendMenuW(hmenu, flags, id as usize, windows::core::PCWSTR(wide.as_ptr()));
+            };
+
+            let show_lbl = if self.companion.user_hidden {
+                i18n::tr(lang, "Показать компаньона", "Show companion")
+            } else {
+                i18n::tr(lang, "Скрыть компаньона", "Hide companion")
+            };
+            add_item(TRAY_CMD_SHOW, show_lbl, None);
+            add_item(TRAY_CMD_SETTINGS, i18n::tr(lang, "Настройки...", "Settings..."), None);
+            add_item(
+                TRAY_CMD_SYS_MONITOR,
+                i18n::tr(lang, "Мониторинг ПК", "PC Monitor"),
+                Some(self.companion.settings.sys_monitor_enabled),
+            );
+            add_item(
+                TRAY_CMD_DND,
+                i18n::tr(lang, "Не беспокоить", "Do Not Disturb"),
+                Some(self.companion.settings.dnd),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            add_item(
+                TRAY_CMD_SCREENSHOT,
+                i18n::tr(lang, "Сделать скриншот", "Take screenshot"),
+                None,
+            );
+            add_item(
+                TRAY_CMD_TEST_BREAK,
+                i18n::tr(lang, "Тест: напоминание о перерыве", "Test: break reminder"),
+                None,
+            );
+            add_item(
+                TRAY_CMD_RESET_TIMER,
+                i18n::tr(lang, "Сбросить таймер перерыва", "Reset break timer"),
+                None,
+            );
+            add_item(
+                TRAY_CMD_RESET_POS,
+                i18n::tr(lang, "Вернуть в центр экрана", "Reset to screen center"),
+                None,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            add_item(TRAY_CMD_QUIT, i18n::tr(lang, "Выход", "Quit"), None);
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.main_hwnd);
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.main_hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+
+            match cmd.0 as u32 {
+                TRAY_CMD_SHOW => {
+                    self.companion.user_hidden = !self.companion.user_hidden;
+                    self.sync_visibility();
+                }
+                TRAY_CMD_SETTINGS => {
+                    self.open_settings(None);
+                }
+                TRAY_CMD_SYS_MONITOR => {
+                    self.companion.settings.sys_monitor_enabled =
+                        !self.companion.settings.sys_monitor_enabled;
+                    let _ = storage::save_settings(&self.companion.settings);
+                    *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                    if self.companion.settings.sys_monitor_enabled {
+                        self.sys_force_flag.store(true, Ordering::Relaxed);
+                    }
+                    self.companion.hud_needs_redraw = true;
+                    self.update_hud();
+                }
+                TRAY_CMD_DND => {
+                    self.companion.settings.dnd = !self.companion.settings.dnd;
+                    let _ = storage::save_settings(&self.companion.settings);
+                    *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                }
+                TRAY_CMD_SCREENSHOT => {
+                    self.start_screenshot(false);
+                }
+                TRAY_CMD_TEST_BREAK => {
+                    self.companion.show_break_bubble(false);
+                    self.present_main();
+                    self.update_hud();
+                }
+                TRAY_CMD_RESET_TIMER => {
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(AppEvent::ResetBreakTimer, wa);
+                    self.present_main();
+                }
+                TRAY_CMD_RESET_POS => {
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(AppEvent::ResetWindowPosition, wa);
+                    self.present_main();
+                    self.update_hud();
+                }
+                TRAY_CMD_QUIT => {
+                    PostQuitMessage(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn open_settings(&self, tab: Option<&str>) {
+        settings_ui::open_or_focus(
+            self.companion.bus.clone(),
+            self.shared_settings.clone(),
+            self.sys_preview_flag.clone(),
+            self.sys_force_flag.clone(),
+            self.companion.achievements.clone(),
+            self.companion.last_sys_metrics.clone(),
+            tab,
+        );
+    }
+
+    fn drain_events(&mut self) {
+        let mut quit = false;
+        let mut open_settings_tab: Option<Option<String>> = None;
+        let mut take_shot: Option<bool> = None;
+
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::Quit => {
+                    quit = true;
+                    break;
+                }
+                AppEvent::OpenSettings(tab) => {
+                    open_settings_tab = Some(tab);
+                }
+                AppEvent::TakeScreenshot { full } => {
+                    take_shot = Some(full);
+                }
+                AppEvent::SysMetrics(ref m) => {
+                    settings_ui::push_sys_metrics(m);
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(ev, wa);
+                }
+                AppEvent::SettingsUpdated(ref s) => {
+                    let _ = screenshot::apply_hotkeys(
+                        self.main_hwnd,
+                        &s.screenshot_hotkey,
+                        &s.screenshot_full_hotkey,
+                    );
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(ev, wa);
+                }
+                AppEvent::SkinsUpdated => {
+                    settings_ui::reload_skins();
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(ev, wa);
+                }
+                AppEvent::AchievementsUpdated(ref data) => {
+                    settings_ui::push_achievements(data);
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(ev, wa);
+                }
+                other => {
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(other, wa);
+                }
+            }
+        }
+
+        if quit {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return;
+        }
+        if let Some(tab) = open_settings_tab {
+            self.open_settings(tab.as_deref());
+        }
+        if let Some(full) = take_shot {
+            self.start_screenshot(full);
+        }
+        if self.companion.needs_redraw {
+            self.present_main();
+        }
+        if self.companion.hud_needs_redraw {
+            self.update_hud();
+        }
+    }
+}
+
+fn loword_i16(l: isize) -> f32 {
+    ((l as u16) as i16) as f32
+}
+
+fn hiword_i16(l: isize) -> f32 {
+    (((l >> 16) as u16) as i16) as f32
+}
+
+unsafe extern "system" fn hud_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_EVENT => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.drain_events();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_TRAY => {
+            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+            if mouse_msg == WM_RBUTTONUP {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.show_tray_menu();
+                    }
+                });
+            } else if mouse_msg == WM_LBUTTONDBLCLK {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.open_settings(None);
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            let full = id == screenshot::HOTKEY_ID_FULL;
+            if id == screenshot::HOTKEY_ID_REGION || full {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.start_screenshot(full);
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == ANIM_TIMER_ID {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        // Fullscreen check every 1.2s
+                        if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
+                            app.last_fs_check = Instant::now();
+                            let fs = app.companion.settings.hide_in_fullscreen
+                                && win_monitor::is_fullscreen_app_active();
+                            if fs != app.companion.hidden_for_fs {
+                                app.companion.hidden_for_fs = fs;
+                                app.sync_visibility();
+                            }
+                        }
+
+                        let wa = win_monitor::get_monitor_work_area_for_point(
+                            app.companion.win_x + app.companion.win_w / 2,
+                            app.companion.win_y + app.companion.win_h / 2,
+                        );
+                        let cursor = win_monitor::get_cursor_pos();
+                        let idle_ms = win_monitor::get_idle_ms();
+                        let moved = app.companion.tick(wa, cursor, idle_ms);
+
+                        if app.companion.needs_redraw || moved {
+                            app.present_main();
+                        }
+                        if app.companion.hud_needs_redraw || moved {
+                            app.update_hud();
+                        }
+                        app.adjust_timer_rate();
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let lx = loword_i16(lparam.0);
+            let ly = hiword_i16(lparam.0);
+            APP.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(app) = guard.as_mut() else {
+                    return;
+                };
+                // Check non-pet UI hit zones first (topmost first)
+                let hit = app
+                    .companion
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| !matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly))
+                    .map(|z| z.action.clone());
+
+                if let Some(action) = hit {
+                    app.companion.handle_hit_action(action);
+                    app.present_main();
+                    app.update_hud();
+                    return;
+                }
+
+                // Start dragging pet
+                let cur = win_monitor::get_cursor_pos();
+                app.companion.dragging = true;
+                app.companion.drag_moved = false;
+                app.companion.flying = false;
+                app.companion.gravity_dropping = false;
+                app.companion.drag_start_cursor = cur;
+                app.companion.drag_start_win = (app.companion.win_x, app.companion.win_y);
+                app.companion.drag_samples.clear();
+                app.companion.drag_samples.push_back((Instant::now(), cur.0, cur.1));
+                app.companion.shake_accum = 0.0;
+                let _ = SetCapture(hwnd);
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let lx = loword_i16(lparam.0);
+            let ly = hiword_i16(lparam.0);
+            APP.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(app) = guard.as_mut() else {
+                    return;
+                };
+                if !app.mouse_tracked {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.mouse_tracked = true;
+                }
+
+                if app.companion.dragging {
+                    let cur = win_monitor::get_cursor_pos();
+                    let dx = cur.0 - app.companion.drag_start_cursor.0;
+                    let dy = cur.1 - app.companion.drag_start_cursor.1;
+                    if dx.abs() > 4 || dy.abs() > 4 {
+                        app.companion.drag_moved = true;
+                    }
+                    app.companion.win_x = app.companion.drag_start_win.0 + dx;
+                    app.companion.win_y = app.companion.drag_start_win.1 + dy;
+
+                    // Track shake velocity for dizzy easter egg & throw velocity
+                    let now = Instant::now();
+                    if let Some(&(_, px, _)) = app.companion.drag_samples.back() {
+                        let step_dx = (cur.0 - px) as f32;
+                        if step_dx.abs() > 14.0 {
+                            app.companion.shake_accum += step_dx.abs();
+                            if app.companion.shake_accum > 420.0 {
+                                app.companion.shake_accum = 0.0;
+                                let lang = app.companion.lang();
+                                app.companion.set_mood(skin_engine::CompanionMood::Dizzy, 4000);
+                                app.companion.show_bubble(companion::BubbleState {
+                                    badge: i18n::tr(lang, "Укачало!", "So Dizzy!").to_string(),
+                                    title: String::new(),
+                                    text: i18n::pick_lang(lang, i18n::DIZZY_RU, i18n::DIZZY_EN).to_string(),
+                                    color_swatch: None,
+                                    accent_border: None,
+                                    actions: Vec::new(),
+                                    copyable_text: None,
+                                    click_notif: None,
+                                    click_open_settings_tab: None,
+                                    click_open_hub_tab: None,
+                                    expires_at: Some(now + Duration::from_secs(4)),
+                                    is_break: false,
+                                });
+                            }
+                        }
+                    }
+                    app.companion.drag_samples.push_back((now, cur.0, cur.1));
+                    while app.companion.drag_samples.len() > 8 {
+                        app.companion.drag_samples.pop_front();
+                    }
+
+                    app.present_main();
+                    app.update_hud();
+                    return;
+                }
+
+                let over_pet = app
+                    .companion
+                    .hit_zones
+                    .iter()
+                    .any(|z| matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly));
+                let over_ui = app
+                    .companion
+                    .hit_zones
+                    .iter()
+                    .any(|z| !matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly));
+
+                let changed_hover =
+                    over_pet != app.companion.hovered_pet || over_ui != app.companion.hovered_ui;
+                app.companion.hovered_pet = over_pet;
+                app.companion.hovered_ui = over_ui;
+                if over_pet {
+                    app.companion.on_pet_mouse_move(lx, ly);
+                }
+                if changed_hover {
+                    app.present_main();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.mouse_tracked = false;
+                    app.companion.hovered_pet = false;
+                    app.companion.hovered_ui = false;
+                    app.companion.last_rub_pos = None;
+                    app.present_main();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            APP.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(app) = guard.as_mut() else {
+                    return;
+                };
+                if !app.companion.dragging {
+                    return;
+                }
+                app.companion.dragging = false;
+                let wa = win_monitor::get_monitor_work_area_for_point(
+                    app.companion.win_x + app.companion.win_w / 2,
+                    app.companion.win_y + app.companion.win_h / 2,
+                );
+
+                if !app.companion.drag_moved {
+                    app.companion.on_pet_poke(wa);
+                    app.present_main();
+                    app.update_hud();
+                    return;
+                }
+
+                // Compute release velocity for 2D throw-bounce physics
+                let mut vx = 0.0f32;
+                let mut vy = 0.0f32;
+                if app.companion.drag_samples.len() >= 2 {
+                    let first = app.companion.drag_samples.front().unwrap();
+                    let last = app.companion.drag_samples.back().unwrap();
+                    let dt = last.0.duration_since(first.0).as_secs_f32().max(0.016);
+                    if dt < 0.25 {
+                        vx = ((last.1 - first.1) as f32 / dt) * 0.016;
+                        vy = ((last.2 - first.2) as f32 / dt) * 0.016;
+                    }
+                }
+                let spd = vx.hypot(vy);
+                if spd > 14.0 {
+                    app.companion.fly_vx = vx.clamp(-55.0, 55.0);
+                    app.companion.fly_vy = vy.clamp(-55.0, 55.0);
+                    app.companion.flying = true;
+                    let lang = app.companion.lang();
+                    app.companion.set_mood(skin_engine::CompanionMood::Surprised, 2800);
+                    app.companion.show_bubble(companion::BubbleState {
+                        badge: i18n::tr(lang, "Полёт!", "Wheee!").to_string(),
+                        title: String::new(),
+                        text: i18n::pick_lang(lang, i18n::THROW_RU, i18n::THROW_EN).to_string(),
+                        color_swatch: None,
+                        accent_border: None,
+                        actions: Vec::new(),
+                        copyable_text: None,
+                        click_notif: None,
+                        click_open_settings_tab: None,
+                        click_open_hub_tab: None,
+                        expires_at: Some(Instant::now() + Duration::from_secs(3)),
+                        is_break: false,
+                    });
+                } else if app.companion.settings.dock_to_taskbar {
+                    let target_y = app.companion.taskbar_dock_y(wa);
+                    if app.companion.win_y < target_y - 4 {
+                        app.companion.gravity_dropping = true;
+                        app.companion.drop_vy = 1.5;
+                    } else {
+                        app.companion.snap_to_taskbar(wa);
+                        app.companion.save_position();
+                    }
+                } else {
+                    app.companion.save_position();
+                }
+                app.present_main();
+                app.update_hud();
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.companion.hub_open = !app.companion.hub_open;
+                    if app.companion.hub_open {
+                        app.companion.bubble = None;
+                        app.companion.hub_scroll = 0.0;
+                    }
+                    app.present_main();
+                    app.update_hud();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            APP.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(app) = guard.as_mut() else {
+                    return;
+                };
+                if ctrl {
+                    let step = if delta > 0 { 0.1 } else { -0.1 };
+                    let next = (app.companion.settings.scale + step).clamp(0.5, 2.5);
+                    if (next - app.companion.settings.scale).abs() > 0.001 {
+                        let old_w = app.companion.win_w;
+                        let old_h = app.companion.win_h;
+                        app.companion.settings.scale = (next * 100.0).round() / 100.0;
+                        let (nw, nh) =
+                            compute_main_window_size(app.companion.settings.scale, app.companion.dpi_scale);
+                        app.companion.win_x += (old_w - nw) / 2;
+                        app.companion.win_y += old_h - nh;
+                        app.companion.win_w = nw;
+                        app.companion.win_h = nh;
+                        if app.companion.settings.dock_to_taskbar {
+                            let wa = win_monitor::get_monitor_work_area_for_hwnd(hwnd);
+                            app.companion.snap_to_taskbar(wa);
+                        }
+                        let _ = storage::save_settings(&app.companion.settings);
+                        *app.shared_settings.lock().unwrap() = app.companion.settings.clone();
+                        app.present_main();
+                        app.update_hud();
+                    }
+                } else if app.companion.hub_open {
+                    let dir = if delta > 0 { -1.0 } else { 1.0 };
+                    app.companion.hub_scroll = (app.companion.hub_scroll + dir).max(0.0);
+                    app.present_main();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        let s = String::from_utf16_lossy(&buf[..got as usize]);
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        let wa = win_monitor::get_monitor_work_area_for_hwnd(hwnd);
+                        app.companion.handle_event(AppEvent::FilesDropped(paths), wa);
+                        app.present_main();
+                        app.update_hud();
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}

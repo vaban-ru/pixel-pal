@@ -1,0 +1,574 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+pub fn rand_u64() -> u64 {
+    let mut s = RNG_STATE.load(Ordering::Relaxed);
+    if s == 0x9E37_79B9_7F4A_7C15 {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(123456789);
+        s ^= seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    RNG_STATE.store(s, Ordering::Relaxed);
+    s
+}
+
+pub fn rand_f32() -> f32 {
+    ((rand_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+pub fn pick<'a>(list: &'a [&'a str]) -> &'a str {
+    if list.is_empty() {
+        return "";
+    }
+    let idx = (rand_u64() as usize) % list.len();
+    list[idx]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Ru,
+    En,
+}
+
+impl Lang {
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("en") {
+            Lang::En
+        } else {
+            Lang::Ru
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lang::Ru => "ru",
+            Lang::En => "en",
+        }
+    }
+}
+
+pub fn tr(lang: Lang, ru: &'static str, en: &'static str) -> &'static str {
+    match lang {
+        Lang::Ru => ru,
+        Lang::En => en,
+    }
+}
+
+pub fn pick_lang(lang: Lang, ru: &'static [&'static str], en: &'static [&'static str]) -> &'static str {
+    match lang {
+        Lang::Ru => pick(ru),
+        Lang::En => pick(en),
+    }
+}
+
+pub fn break_soft_phrase(lang: Lang, mins: u32) -> String {
+    let ru = [
+        format!("Уже {mins} мин за компом. Встань, потянись — кресло без тебя не убежит."),
+        format!("Прошло {mins} мин. Поздравляю, ты почти сросся со стулом! Пора встать."),
+        format!("{mins} мин без паузы. Глаза просят пощады, а спина пишет заявление об увольнении."),
+        format!("Прошло {mins} мин! Сходи попей воды, проверь, существует ли ещё реальный мир."),
+        format!("{mins} мин сидишь как статуя. Разомнись, пока тебя в музей не сдали!"),
+        format!("Твои {mins} мин вышли. Код никуда не денется, а вот позвоночник — вопрос спорный."),
+        format!("Ого, {mins} мин подряд! Даже я успел походить, а ты всё в монитор смотришь."),
+        format!("{mins} мин — солидно. Теперь героически оторвись от экрана на пару минут!"),
+        format!("Прошло {mins} мин. Встань, разомни плечи — сделай вид, что ты живой человек."),
+        format!("{mins} мин! Твоя осанка сейчас напоминает креветку. Вставай потянуться!"),
+        format!("Пролетело {mins} мин. Дай глазам посмотреть на что-то дальше 50 сантиметров."),
+        format!("{mins} мин за экраном — пора на техперерыв! Чай сам себя не нальёт."),
+    ];
+    let en = [
+        format!("{mins} min at the screen. Stand up and stretch — your chair won't run away."),
+        format!("{mins} min passed. Congrats, you're 90% fused with your chair! Time to stand up."),
+        format!("{mins} min non-stop. Your eyes beg for mercy and your back is typing a resignation letter."),
+        format!("{mins} min already! Go grab some water and confirm the outside world still exists."),
+        format!("{mins} min sitting like a statue. Move around before a museum claims you!"),
+        format!("That's {mins} min. Your tasks will wait, your spine might not."),
+        format!("{mins} min straight! Even I went for a pixel stroll while you stared at the monitor."),
+        format!("{mins} min — impressive. Now heroically detach from the screen for 2 minutes!"),
+        format!("{mins} min! Your posture currently resembles a shrimp. Stand up and stretch!"),
+        format!("{mins} min flew by. Look at something farther than 20 inches away!"),
+        format!("{mins} min of screen time — pit stop! Tea isn't going to pour itself."),
+    ];
+    match lang {
+        Lang::Ru => ru[(rand_u64() as usize) % ru.len()].clone(),
+        Lang::En => en[(rand_u64() as usize) % en.len()].clone(),
+    }
+}
+
+pub const BREAK_ESCALATED_RU: &[&str] = &[
+    "Ты сидишь уже слишком долго! Встань хотя бы на пару минут — спина скажет спасибо.",
+    "Алло, человек! Спина уже знаком вопроса согнулась. Пора встать!",
+    "Я не отстану, пока ты не пройдёшься. Хотя бы до кухни!",
+    "Глаза не казённые, вставай давай! Пара минут погоды не сделает.",
+    "Игнорить меня вздумал? Твой позвоночник этого не простит — марш разминаться!",
+    "Серьёзно, всё ещё сидишь?! Я сейчас начну прыгать громче!",
+    "Ты пустил корни в это кресло. Срочная эвакуация на 2 минуты!",
+    "Думаешь, если не смотреть на меня, перерыв отменится? Нет! Вставай!",
+    "Остеохондроз уже стучится в чат. Встань и потянись немедленно!",
+    "Я терпеливый пиксель, но даже у меня нервы сдают. Иди разомнись!",
+    "Кнопка «Отошёл» не для красоты тут висит — сходи реально отдохни!",
+    "Ещё минута такого сидения, и мы с твоей спиной объявим забастовку!",
+    "Вставай, герой клавиатуры! Монитор без тебя не заскучает.",
+    "Напоминаю настойчиво: люди не созданы для 100% аптайма на стуле!",
+];
+
+pub const BREAK_ESCALATED_EN: &[&str] = &[
+    "You've been sitting way too long! Stand up for a couple minutes — your back will thank you.",
+    "Hey human! Your posture looks like a shrimp right now. Stand up!",
+    "I'm not stopping until you stretch. At least walk to the kitchen!",
+    "Rest those eyes for two minutes — your tasks won't run away.",
+    "Ignoring me, huh? Your spine will remember this betrayal — go stretch!",
+    "Seriously, STILL sitting?! Don't make me jump louder!",
+    "You've literally grown roots into that chair. Emergency 2-minute evacuation!",
+    "Pretending I'm not here won't cancel break time. Up you go!",
+    "Back pain has entered the chat. Stand up and stretch right now!",
+    "I'm a patient little pixel, but even I have limits. Go walk around!",
+    "That 'Took a break' button isn't just decoration — go actually rest!",
+    "One more minute of slouching and your spine and I are going on strike!",
+    "Stand up, keyboard warrior! Your monitor can survive two minutes alone.",
+    "Friendly reminder: humans aren't built for 100% chair uptime!",
+];
+
+pub const RETURN_RU: &[&str] = &[
+    "Ну наконец-то размялся!",
+    "О, живой вернулся! Глаза сказали спасибо.",
+    "Засчитано! Перерыв пошёл на пользу, погнали дальше.",
+    "С возвращением! Я тут без тебя уже кофе попил.",
+    "Воот, молодец. Можно снова творить.",
+    "О, явился! Надеюсь, хоть воды попил.",
+];
+pub const RETURN_EN: &[&str] = &[
+    "Finally took a break!",
+    "Look who's back! Your eyes thank you.",
+    "Nice! Break counted — ready to roll again.",
+    "Welcome back! I had a quick pixel coffee while you were gone.",
+    "Good job stretching. Back to it!",
+    "You survived stepping away! Hope you drank some water.",
+];
+
+pub const SNOOZE_RU: &[&str] = &[
+    "Хорошо, напомню через 10 минут!",
+    "Классическое «ещё 10 минуточек»... Ладно, записал.",
+    "Ладно, +10 минут. Но потом без отмазок!",
+    "Ну-ну, верю. Через 10 минут снова постучу.",
+];
+pub const SNOOZE_EN: &[&str] = &[
+    "Fine, I'll remind you in 10 minutes.",
+    "Ah yes, the classic 'just 10 more minutes'... Noted.",
+    "Okay, +10 min. No excuses next time!",
+    "Sure, sure. I'll knock again in 10 minutes.",
+];
+
+pub const POKE_RU: &[&str] = &[
+    "Руки убери, я занят.",
+    "Чё тыкаешь? Я тебе не кнопка.",
+    "О, опять кликать начал. Работать не пробовал?",
+    "Да-да, очень смешно. Ещё раз ткнёшь — обижусь.",
+    "Хватит меня трогать, пиксели сотрёшь.",
+    "Серьёзно? Из всех окон ты решил потыкать в меня?",
+    "Отстань, я тут вообще-то занят делом.",
+    "Осторожнее, терпение у меня не бесконечное.",
+    "Ты меня проверяешь на прочность или просто скучаешь?",
+    "Ладно, потыкал — и хватит. Иди работай.",
+    "Меня не нажимать надо, а задачи закрывать.",
+    "Ай! Предупреждать надо.",
+    "Я не антистресс-игрушка... ну ладно, чуть-чуть.",
+    "Мышкой не тычь, я не сенсорный экран.",
+    "Эй! У меня тут личное пространство, между прочим.",
+    "За каждый тык я записываю тебе +1 минуту к перерыву.",
+    "Ты думаешь, если на меня нажать, баг сам починится?",
+    "У меня вообще-то лапки, я сдачи дать не могу. Нечестно!",
+    "Ну всё-всё, заметил тебя. Что хотел?",
+];
+pub const POKE_EN: &[&str] = &[
+    "Hands off, I'm busy.",
+    "Stop poking me. I'm not a button.",
+    "Oh, clicking me again? Ever tried working?",
+    "Yeah, hilarious. One more click and I'm ignoring you.",
+    "Quit it, you're going to rub my pixels off.",
+    "Seriously? Out of all your windows, you clicked me?",
+    "Leave me alone, I'm supervising here.",
+    "Careful, my patience isn't infinite.",
+    "Are you stress-testing me or just procrastinating?",
+    "Okay, you poked me. Now get back to work.",
+    "Ow! Give me a heads-up next time.",
+    "I'm not a fidget toy... okay, maybe a little.",
+    "Don't poke — I'm not a touchscreen.",
+    "Hey! Personal space, please!",
+    "Every poke adds +1 minute to your next break lecture.",
+    "Clicking me won't magically fix that bug, you know.",
+    "Alright, alright, you have my attention. What's up?",
+];
+
+pub const POKE_SPAM_RU: &[&str] = &[
+    "ДА ХВАТИТ УЖЕ! Я щас твой курсор укушу!",
+    "Ты серьёзно меня кликером решил затыкать?!",
+    "Всё, я в домике. Нажимай сколько хочешь.",
+    "Прекрати! У меня сейчас пиксели осыпятся!",
+    "Эй, кликер-чемпион, пощади!",
+    "Ещё один клик — и я спрячусь за панель задач!",
+];
+pub const POKE_SPAM_EN: &[&str] = &[
+    "OKAY STOP! I'm about to bite your cursor!",
+    "Are you speedrunning annoying your desktop pet?!",
+    "That's it, I'm ignoring you now.",
+    "Stop! You're gonna shake my pixels loose!",
+    "Easy there, clicker champion!",
+    "One more click and I'm hiding behind the taskbar!",
+];
+
+pub const POKE_WARN_RU: &[&str] = &[
+    "Ещё пару раз тыкнешь — я за себя не ручаюсь!",
+    "Последнее китайское предупреждение! Убери курсор!",
+    "Считаю до трёх... Ты реально испытываешь моё терпение!",
+    "Хватит!! Я сейчас запущу протокол возмездия!",
+];
+pub const POKE_WARN_EN: &[&str] = &[
+    "Poke me a couple more times and I won't be responsible for what happens!",
+    "Final warning! Step away from the mouse button!",
+    "Counting to three... You're really testing my patience!",
+    "Stop!! Initiating retaliation protocol soon!",
+];
+
+pub const PET_RU: &[&str] = &[
+    "Ооо, вот тут хорошо... продолжай.",
+    "Ладно, это засчитано. Ты сегодня молодец.",
+    "Мурр... если так гладить, я вообще работать перестану.",
+    "Осторожно, могу привыкнуть к такому сервису.",
+    "Хи-хи, щекотно же!",
+    "Вот это я понимаю — правильное обращение с питомцем.",
+];
+pub const PET_EN: &[&str] = &[
+    "Ooooh, right there... keep going.",
+    "Okay, you're officially my favorite human today.",
+    "Purr... keep petting me and nothing is getting done.",
+    "Careful, I might get used to this VIP treatment.",
+    "Hehe, that tickles!",
+    "Now THAT is proper companion care.",
+];
+
+pub const FORGIVE_RU: &[&str] = &[
+    "Ладно-ладно, прощаю. Но больше так не тыкай!",
+    "Хмф... ну хорошо, подкупил. Приятно.",
+    "Вот так бы сразу! А то тыкать начал...",
+    "Окей, мир. Но я всё равно припомню.",
+];
+pub const FORGIVE_EN: &[&str] = &[
+    "Alright, alright, forgiven. Just no more poking!",
+    "Hmph... okay, fine, that actually feels nice.",
+    "See? Was petting me that hard?",
+    "Truce. Still keeping an eye on you though.",
+];
+
+pub const DRAG_RU: &[&str] = &[
+    "Ой, переезжаем? Тут вид вроде получше!",
+    "Только аккуратнее, меня укачивает!",
+    "О, новое местечко! Здесь и обоснуюсь.",
+    "Эй, без резких манёвров! Я не пристёгнут.",
+    "Ура, смена обстановки! На том углу уже скучно было.",
+    "Посадка мягкая? Ну, сойдёт.",
+];
+pub const DRAG_EN: &[&str] = &[
+    "Moving house? Better view over here!",
+    "Easy on the turns, I get motion sick!",
+    "Ooh, new spot! I'll settle right here.",
+    "Hey, no sudden maneuvers! I don't have a seatbelt.",
+    "Nice, a change of scenery!",
+    "Smooth landing? Eh, good enough.",
+];
+
+pub const DIZZY_RU: &[&str] = &[
+    "Ой-ой... меня укачало! Хватит трясти!",
+    "Земля кружится... отпусти меня!",
+    "Ууу... всё плывёт, сейчас пикселями стошнит!",
+    "Эй, я тебе не шейкер! Голова кругом...",
+    "Остановите карусель, я сойду!",
+];
+pub const DIZZY_EN: &[&str] = &[
+    "Whoa... I'm dizzy! Stop shaking me!",
+    "The room is spinning... put me down!",
+    "Ugh... everything's spinning, my pixels feel sick!",
+    "Hey, I'm not a cocktail shaker! So dizzy...",
+    "Stop the ride, I want to get off!",
+];
+
+pub const THROW_RU: &[&str] = &[
+    "УИИИИ!! Я тебе не баскетбольный мячик!",
+    "Бум-бум! Отскок засчитан, но аккуратнее!",
+    "Паркур! Приземлился на все лапы!",
+    "Ой-ой, стены жёсткие! Ещё разок — и я обижусь!",
+    "Полетели! Жаль, парашют не выдали.",
+];
+pub const THROW_EN: &[&str] = &[
+    "WHEEEE!! Hey, I'm not a basketball!",
+    "Boing! Nice bounce, go easy on me though!",
+    "Parkour! Landed right on my feet!",
+    "Oof, those screen walls are hard!",
+    "Flying without a parachute again!",
+];
+
+pub const GREET_MORNING_RU: &[&str] = &[
+    "Доброе утро! Кофе уже налил?",
+    "С добрым утром! Погнали покорять день.",
+    "Проснулись, потянулись — я уже на посту!",
+];
+pub const GREET_MORNING_EN: &[&str] = &[
+    "Good morning! Got your coffee yet?",
+    "Morning! Ready to conquer the day?",
+    "Rise and shine — I'm already on duty!",
+];
+pub const GREET_DAY_RU: &[&str] = &[
+    "Привет! Я тут, присматриваю за порядком.",
+    "Салют! Какие планы на сегодня?",
+    "О, привет! Готов к продуктивному дню (или к видосикам).",
+];
+pub const GREET_DAY_EN: &[&str] = &[
+    "Hey there! Keeping an eye on things.",
+    "Hi! What's the plan for today?",
+    "Hello! Ready for productivity (or videos).",
+];
+pub const GREET_EVENING_RU: &[&str] = &[
+    "Добрый вечер! Как прошёл день?",
+    "Вечерний сеанс открыт! Только не засиживайся до ночи.",
+    "Привет-привет! Уютного вечера за компом.",
+];
+pub const GREET_EVENING_EN: &[&str] = &[
+    "Good evening! How was your day?",
+    "Evening session started! Don't stay up too late.",
+    "Hey! Wishing you a cozy evening at the PC.",
+];
+pub const GREET_NIGHT_RU: &[&str] = &[
+    "Ого, ночная смена? Я с тобой, но спать тоже надо!",
+    "Полуночный привет! Тихо, уютно, только мы и монитор.",
+    "Не спится? Ладно, посижу рядом на страже.",
+];
+pub const GREET_NIGHT_EN: &[&str] = &[
+    "Whoa, night shift? I'm here with you, just don't forget sleep!",
+    "Midnight hello! Just you, me, and the monitor glow.",
+    "Can't sleep? I'll keep you company.",
+];
+
+pub const CLEANING_RU: &[&str] = &[
+    "Опять хлам выкинул? Ладно, подмету...",
+    "Убираюсь за тобой. Как обычно.",
+    "Чистота сама себя не наведёт, да?",
+    "Ого, расхламление! Прям дышать легче стало.",
+    "Вжух-вжух — и следа не осталось.",
+];
+pub const CLEANING_EN: &[&str] = &[
+    "Tossing junk again? Fine, I'll sweep up...",
+    "Cleaning up after you. As usual.",
+    "Guess the mess won't sweep itself.",
+    "Decluttering! Already feels fresher in here.",
+    "Sweep, sweep — spotless again.",
+];
+
+pub const VIBECODING_RU: &[&str] = &[
+    "О, вайбкодим? Только промпт нормально напиши.",
+    "Опять нейросеть за тебя работает? Уважаю.",
+    "Харнес открыт — можно попить кофе и посмотреть.",
+    "Вайбкодинг пошёл. Главное потом проверить, чё оно нагенерило.",
+    "Я тоже своего рода ИИ-агент. Только красивее.",
+    "Интересно, с первого раза заведётся или со второго?",
+];
+pub const VIBECODING_EN: &[&str] = &[
+    "Oh, vibecoding? At least write a decent prompt.",
+    "Letting the AI do the heavy lifting again? Respect.",
+    "Harness is open — time to sip coffee and watch.",
+    "Vibecoding mode on. Just remember to actually test it.",
+    "I'm kind of an AI agent too. Just way cuter.",
+    "Place your bets: compiles on try #1 or try #2?",
+];
+
+pub const CODING_RU: &[&str] = &[
+    "Очки надеты, кофе налит — погнали кодить!",
+    "Так-так, что сегодня чиним или ломаем?",
+    "Не забудь коммититься почаще, а то знаю я тебя.",
+    "О, редактор открыт. Серьёзный настрой пошёл!",
+    "Свежий код! Пахнет новыми фичами (и парой багов).",
+];
+pub const CODING_EN: &[&str] = &[
+    "Glasses on, coffee poured — let's write some code!",
+    "So, what are we fixing or breaking today?",
+    "Commit often, I know how this goes.",
+    "Editor's open — serious focus mode engaged!",
+    "Fresh code! Smells like new features (and two tiny bugs).",
+];
+
+pub const GAMING_RU: &[&str] = &[
+    "Опа, время катки! Тащи давай!",
+    "Беру геймпад — буду болеть за тебя.",
+    "Только не говори потом «ещё одну и спать».",
+    "GL HF! Если проиграешь — я ничего не видел.",
+    "Переключаюсь в режим киберспортивного комментатора.",
+];
+pub const GAMING_EN: &[&str] = &[
+    "Game time! Go carry the team!",
+    "Grabbing my controller — I'm cheering for you.",
+    "Just don't say 'one last match' five times in a row.",
+    "GL HF! If you lose, I saw nothing.",
+    "Switching into esports commentator mode.",
+];
+
+pub const WATCHING_RU: &[&str] = &[
+    "Попкорн взял, 3D-очки надел. Что смотрим?",
+    "О, киносеанс! Подвинься, мне тоже интересно.",
+    "Только не на 3 часа подряд, ладно?",
+    "Идеальный момент, чтобы откинуться на спинку стула.",
+];
+pub const WATCHING_EN: &[&str] = &[
+    "Popcorn ready, 3D glasses on. What are we watching?",
+    "Movie time! Scoot over, I want to watch too.",
+    "Just not a 3-hour rabbit hole, deal?",
+    "Perfect excuse to lean back and chill.",
+];
+
+pub const MUSIC_RU: &[&str] = &[
+    "О, пошла годнота! Надеваю наушники.",
+    "С музыкой сразу +50% к настроению!",
+    "Качает! Сейчас буду пританцовывать в такт.",
+    "Отличный саундтрек для этого дня.",
+];
+pub const MUSIC_EN: &[&str] = &[
+    "Ooh, tunes! Putting my headphones on.",
+    "Instant +50% mood buff with music!",
+    "Banger! Watch me bounce to the beat.",
+    "Solid soundtrack for today.",
+];
+
+pub const CHATTING_RU: &[&str] = &[
+    "Опять в чатиках? Там хоть что-то интересное?",
+    "Отвечай быстрее, а то подумают, что игноришь!",
+    "Надеюсь, это не рабочее «есть минутка?».",
+    "Я не подглядываю... ну, почти.",
+];
+pub const CHATTING_EN: &[&str] = &[
+    "Back in chat? Anything juicy happening?",
+    "Reply fast before they think you're ghosting!",
+    "Hope it's not a work 'got a quick minute?' message.",
+    "I'm not peeking... well, maybe a tiny bit.",
+];
+
+pub const AUDIO_SPIKE_RU: &[&str] = &[
+    "Ой! Громко!",
+    "ААА! Чуть пиксели не растерял от такого звука!",
+    "Воу, потише! Я аж подпрыгнул!",
+];
+pub const AUDIO_SPIKE_EN: &[&str] = &[
+    "Whoa! Loud!",
+    "YIKES! Nearly shook my pixels off!",
+    "Easy on the volume! Made me jump!",
+];
+
+pub const CALL_JOIN_RU: &[&str] = &[
+    "Тсс, ты на созвоне! Делаю вид, что я серьёзный ассистент.",
+    "О, созвон! Проверь микрофон — «меня слышно?» классика жанра.",
+    "Надел гарнитуру, сижу тихо. Ты кивай с умным видом!",
+    "«Экран видно?» — готов спорить, эта фраза прозвучит в ближайшую минуту.",
+];
+pub const CALL_JOIN_EN: &[&str] = &[
+    "Shhh, you're on a call! Pretending to be a very serious assistant.",
+    "Call time! Classic check: 'Can everyone hear me?'",
+    "Headset on, staying quiet. Just nod wisely!",
+    "'Can you see my screen?' — betting that line happens in 30 seconds.",
+];
+
+pub const CALL_END_RU: &[&str] = &[
+    "Созвон закончился! Признайся, это же можно было решить одним сообщением?",
+    "Фух, отстрелялись! Снимаю гарнитуру, выдыхаем.",
+    "Звонок завершён. Надеюсь, не накидали ещё пять задач «на вчера»!",
+    "Наконец-то тишина! Созвон пережит успешно.",
+];
+pub const CALL_END_EN: &[&str] = &[
+    "Call's over! Be honest — could that have been a single message?",
+    "Phew, survived another meeting! Taking the headset off.",
+    "Call ended. Hope nobody dropped 5 urgent tasks on you!",
+    "Sweet silence at last! Meeting complete.",
+];
+
+pub const CLIP_SECRET_RU: &[&str] = &[
+    "Я отвернулся! Только не закоммить этот ключ в Git.",
+    "Ой, API-ключ! Закрываю глаза, ничего не видел 🔒",
+    "Секретный ключ в буфере — береги его от публичных репо!",
+];
+pub const CLIP_SECRET_EN: &[&str] = &[
+    "Looking away! Don't accidentally commit that key to Git.",
+    "Whoa, an API key! Eyes closed, I saw nothing 🔒",
+    "Secret key copied — keep it out of public repos!",
+];
+
+pub const CLIP_ERROR_RU: &[&str] = &[
+    "Опять красный текст... Ничего, сейчас раскопаем и пофиксим!",
+    "Классический стектрейс! Идёшь спрашивать у ИИ или сам добьёшь?",
+    "Баг обнаружен! Я морально с тобой, держись!",
+    "Ух, неприятная ошибка. Но мы и не такое чинили!",
+];
+pub const CLIP_ERROR_EN: &[&str] = &[
+    "Red text again... We'll squash this bug together!",
+    "Classic stack trace! Asking AI or debugging solo?",
+    "Bug spotted! Sending you good debugging vibes.",
+    "Ouch, nasty error. Nothing we can't fix though!",
+];
+
+pub const COMBO_CODE_WATCH_RU: &[&str] = &[
+    "Опа, код подождёт — пора глянуть видосик, да?",
+    "Сбежал от багов в YouTube? Классическая тактика.",
+    "Пять минут назад кодил, а уже с попкорном. Понимаю!",
+];
+pub const COMBO_CODE_WATCH_EN: &[&str] = &[
+    "Code can wait — video break time, huh?",
+    "Escaping bugs straight into YouTube? Classic move.",
+    "Coding five minutes ago, popcorn in hand now. Relatable!",
+];
+
+pub const COMBO_CODE_GAME_RU: &[&str] = &[
+    "Из редактора прямо в игрушку! Видимо, баг оказался сильнее.",
+    "Работу на паузу — катка сама себя не выиграет!",
+    "Компилятор устал, человек устал — пора пострелять!",
+];
+pub const COMBO_CODE_GAME_EN: &[&str] = &[
+    "Straight from IDE to gaming! Guessing the bug won round one.",
+    "Work paused — those matches won't win themselves!",
+    "Compiler's tired, human's tired — game on!",
+];
+
+pub const COMBO_FUN_CODE_RU: &[&str] = &[
+    "Ого, какая сила воли! Вернулся к коду!",
+    "Ладно, отдохнул — пора и коммит сделать. Уважаю!",
+    "С возвращением в редактор! Теперь точно всё получится.",
+];
+pub const COMBO_FUN_CODE_EN: &[&str] = &[
+    "Whoa, actual willpower! Back to coding!",
+    "Break's over — time to ship a commit. Respect!",
+    "Welcome back to the editor! You've got this.",
+];
+
+pub const COMBO_CODE_MUSIC_RU: &[&str] = &[
+    "Код + музыка = режим бога включён!",
+    "Идеальное комбо: редактор и трек на фоне. Поймал поток!",
+];
+pub const COMBO_CODE_MUSIC_EN: &[&str] = &[
+    "Code + music = god mode activated!",
+    "Elite combo: editor open and music rolling. Pure flow!",
+];
+
+pub const EASTER_EGGS_RU: &[&str] = &[
+    "А ты задумывался, куда деваются файлы после очистки Корзины? В пиксельную Вальхаллу.",
+    "Сижу тут на твоём рабочем столе и чувствую себя главным менеджером этого ПК.",
+    "По статистике, 90% багов боятся, когда на них просто пристально смотрят. Смотрю!",
+    "Секрет продуктивности: сделай глоток воды и закрой те 14 вкладок, которые «прочитаешь потом».",
+    "Интересно, сколько километров твоя мышка набегала за сегодня?",
+];
+pub const EASTER_EGGS_EN: &[&str] = &[
+    "Ever wonder where deleted files go after Recycle Bin? Straight to Pixel Valhalla.",
+    "Sitting on your desktop, feeling like the unofficial CEO of this PC.",
+    "90% of bugs get scared when stared at intently. I'm staring right now.",
+    "Pro tip: take a sip of water and close those 14 tabs you're 'definitely reading later'.",
+    "I wonder how many kilometers your mouse cursor has traveled today.",
+];
