@@ -26,12 +26,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, LoadCursorW,
-    LoadIconW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, CS_DBLCLKS,
-    CW_USEDEFAULT, IDC_ARROW, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowPlacement, IsIconic,
+    KillTimer, LoadCursorW, LoadIconW, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, CS_DBLCLKS, CW_USEDEFAULT, IDC_ARROW, SWP_NOMOVE, SWP_NOZORDER,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::achievements::ACHIEVEMENTS;
@@ -365,7 +366,11 @@ pub fn open_or_focus(
             }
         });
         unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -424,19 +429,38 @@ pub fn open_or_focus(
 
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        // Match v1.8.2 logical dimensions (~920x670 logical) scaled cleanly for current monitor DPI
-        let init_w = (940.0 * dpi_scale).round() as i32;
-        let init_h = (680.0 * dpi_scale).round() as i32;
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-            hwnd,
-            HWND::default(),
-            0,
-            0,
-            init_w,
-            init_h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-        );
+        // Restore saved window geometry & maximized state (clamped to visible work area)
+        let saved_max = settings.settings_win_maximized;
+        let def_w = (940.0 * dpi_scale).round() as i32;
+        let def_h = (680.0 * dpi_scale).round() as i32;
+        let init_w = settings
+            .settings_win_w
+            .filter(|&w| w >= 480 && w <= 7680)
+            .map(|w| w as i32)
+            .unwrap_or(def_w);
+        let init_h = settings
+            .settings_win_h
+            .filter(|&h| h >= 360 && h <= 4320)
+            .map(|h| h as i32)
+            .unwrap_or(def_h);
+        if let (Some(sx), Some(sy)) = (settings.settings_win_x, settings.settings_win_y) {
+            let wa = crate::win_monitor::get_monitor_work_area_for_point(sx + init_w / 2, sy + 40);
+            let max_x = (wa.work.x + wa.work.w - 160).max(wa.work.x);
+            let max_y = (wa.work.y + wa.work.h - 100).max(wa.work.y);
+            let cx = sx.clamp(wa.work.x - init_w + 160, max_x);
+            let cy = sy.clamp(wa.work.y, max_y);
+            let _ = SetWindowPos(hwnd, HWND::default(), cx, cy, init_w, init_h, SWP_NOZORDER);
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                init_w,
+                init_h,
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
+        }
 
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -508,7 +532,7 @@ pub fn open_or_focus(
         });
 
         let _ = SetTimer(hwnd, SETTINGS_TIMER_ID, 55, None);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, if saved_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -4461,6 +4485,31 @@ unsafe extern "system" fn settings_wnd_proc(
             return LRESULT(0);
         }
         WM_CLOSE => {
+            // Persist normal window rect & maximized state before destroying the HWND
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let is_max = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+                let nr = wp.rcNormalPosition;
+                let nw = (nr.right - nr.left).max(480) as u32;
+                let nh = (nr.bottom - nr.top).max(360) as u32;
+                SETTINGS_WIN.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(win) = guard.as_mut() {
+                            win.settings.settings_win_x = Some(nr.left);
+                            win.settings.settings_win_y = Some(nr.top);
+                            win.settings.settings_win_w = Some(nw);
+                            win.settings.settings_win_h = Some(nh);
+                            win.settings.settings_win_maximized = is_max;
+                            let _ = storage::save_settings(&win.settings);
+                            *win.shared_settings.lock().unwrap() = win.settings.clone();
+                            win.bus.send(AppEvent::SettingsUpdated(win.settings.clone()));
+                        }
+                    }
+                });
+            }
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

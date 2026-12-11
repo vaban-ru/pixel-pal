@@ -108,6 +108,16 @@ pub struct AppSettings {
     pub hub_width: Option<u32>,
     #[serde(default)]
     pub hub_height: Option<u32>,
+    #[serde(default)]
+    pub settings_win_x: Option<i32>,
+    #[serde(default)]
+    pub settings_win_y: Option<i32>,
+    #[serde(default)]
+    pub settings_win_w: Option<u32>,
+    #[serde(default)]
+    pub settings_win_h: Option<u32>,
+    #[serde(default)]
+    pub settings_win_maximized: bool,
     #[serde(default = "default_skin_id")]
     pub active_skin_id: String,
     #[serde(default = "default_one")]
@@ -214,6 +224,11 @@ impl Default for AppSettings {
             bubble_font_size: default_bubble_font_size(),
             hub_width: None,
             hub_height: None,
+            settings_win_x: None,
+            settings_win_y: None,
+            settings_win_w: None,
+            settings_win_h: None,
+            settings_win_maximized: false,
             active_skin_id: default_skin_id(),
             scale: 1.0,
             opacity: 1.0,
