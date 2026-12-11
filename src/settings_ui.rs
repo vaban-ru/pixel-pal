@@ -35,6 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::achievements::ACHIEVEMENTS;
+use crate::daily_stats::{
+    avg_cpm, format_day_label, format_duration, DailyStatsData, DailyStatsStore,
+};
 use crate::events::{AppEvent, EventBus};
 use crate::i18n::{self, Lang};
 use crate::skin_engine::{render_skin, CompiledSkin, CompanionMood, PixelStage, RenderState};
@@ -131,6 +134,7 @@ pub enum SettingsTab {
     Screenshots,
     System,
     Monitor,
+    Stats,
     Achievements,
     Updates,
 }
@@ -143,6 +147,7 @@ impl SettingsTab {
             "screenshots" => Self::Screenshots,
             "system" => Self::System,
             "monitor" => Self::Monitor,
+            "stats" => Self::Stats,
             "achievements" => Self::Achievements,
             "updates" => Self::Updates,
             _ => Self::Skins,
@@ -173,6 +178,7 @@ enum NavIcon {
     Screenshots,
     System,
     Monitor,
+    Stats,
     Achievements,
     Updates,
     Theme,
@@ -201,6 +207,7 @@ struct SettingsWindow {
     tab: SettingsTab,
     settings: AppSettings,
     achievements: AchievementsData,
+    daily_stats: DailyStatsData,
     skins: Vec<SkinRecord>,
     skin_thumbs: HashMap<String, TextureHandle>,
     acc_thumbs: HashMap<String, TextureHandle>,
@@ -275,6 +282,25 @@ pub fn push_dnd(dnd: bool) {
     });
 }
 
+pub fn push_quick_toggles(sys_monitor_enabled: bool, dock_to_taskbar: bool) {
+    SETTINGS_WIN.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                if win.settings.sys_monitor_enabled != sys_monitor_enabled
+                    || win.settings.dock_to_taskbar != dock_to_taskbar
+                {
+                    win.settings.sys_monitor_enabled = sys_monitor_enabled;
+                    win.settings.dock_to_taskbar = dock_to_taskbar;
+                    win.dirty = true;
+                    unsafe {
+                        let _ = InvalidateRect(win.hwnd, None, false);
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn reload_skins() {
     SETTINGS_WIN.with(|c| {
         if let Some(win) = c.borrow_mut().as_mut() {
@@ -320,6 +346,7 @@ pub fn open_or_focus(
                 }
                 win.settings = shared_settings.lock().unwrap().clone();
                 win.ignored_apps_text = win.settings.ignored_apps.join(", ");
+                win.daily_stats = DailyStatsStore::load().data;
                 win.dirty = true;
             }
         });
@@ -438,6 +465,7 @@ pub fn open_or_focus(
             tab: start_tab,
             settings,
             achievements,
+            daily_stats: DailyStatsStore::load().data,
             skins,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
@@ -568,6 +596,13 @@ fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
                 Pos2::new(c.x + 6.5, c.y),
             ];
             p.add(Shape::line(pts.to_vec(), s));
+        }
+        NavIcon::Stats => {
+            // 3-bar chart icon
+            let base = c.y + 5.8;
+            p.line_segment([Pos2::new(c.x - 5.0, base), Pos2::new(c.x - 5.0, c.y + 0.5)], Stroke::new(2.0, color));
+            p.line_segment([Pos2::new(c.x, base), Pos2::new(c.x, c.y - 5.2)], Stroke::new(2.0, color));
+            p.line_segment([Pos2::new(c.x + 5.0, base), Pos2::new(c.x + 5.0, c.y - 2.0)], Stroke::new(2.0, color));
         }
         NavIcon::Achievements => {
             // Medal / star
@@ -1406,6 +1441,7 @@ impl SettingsWindow {
                             (SettingsTab::Screenshots, NavIcon::Screenshots, i18n::tr(lang, "Скриншоты", "Screenshots")),
                             (SettingsTab::System, NavIcon::System, i18n::tr(lang, "Экран и система", "Display & System")),
                             (SettingsTab::Monitor, NavIcon::Monitor, i18n::tr(lang, "Мониторинг ПК", "PC Monitor")),
+                            (SettingsTab::Stats, NavIcon::Stats, i18n::tr(lang, "Статистика", "Statistics")),
                             (SettingsTab::Achievements, NavIcon::Achievements, i18n::tr(lang, "Ачивки и фишки", "Achievements & Extras")),
                             (SettingsTab::Updates, NavIcon::Updates, i18n::tr(lang, "Обновления", "Updates")),
                         ];
@@ -1446,6 +1482,9 @@ impl SettingsWindow {
                             if resp.clicked() {
                                 self.tab = t;
                                 self.recording_hotkey = RecordingHotkey::None;
+                                if t == SettingsTab::Stats {
+                                    self.daily_stats = DailyStatsStore::load().data;
+                                }
                                 self.sync_preview_flag();
                             }
                             ui.add_space(2.0);
@@ -1548,6 +1587,7 @@ impl SettingsWindow {
                                     }
                                     SettingsTab::System => self.ui_system_tab(ui, pal, lang),
                                     SettingsTab::Monitor => self.ui_monitor_tab(ui, pal, lang),
+                                    SettingsTab::Stats => self.ui_stats_tab(ui, pal, lang),
                                     SettingsTab::Achievements => {
                                         self.ui_achievements_tab(ui, pal, lang)
                                     }
@@ -3062,6 +3102,348 @@ impl SettingsWindow {
             self.commit_settings();
             self.force_metrics_flag.store(true, Ordering::Relaxed);
         }
+    }
+
+    // ========================================================================
+    // TAB 6b: Statistics (Today + Past Days History + All-Time Summary)
+    // ========================================================================
+    fn ui_stats_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(
+            ui,
+            pal,
+            i18n::tr(lang, "Статистика", "Statistics"),
+            i18n::tr(
+                lang,
+                "Баланс работы и отдыха, история активности за прошлые дни и сводка по времени за ПК.",
+                "Work and rest balance, past-day activity history, and overall PC time summary.",
+            ),
+        );
+
+        let today = self.daily_stats.today.clone();
+        let history = self.daily_stats.history.clone();
+        let lang_code = lang.as_str();
+
+        // Card 1: Today
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Сегодня", "Today"),
+            &format_day_label(&today.date, lang_code),
+            |_| {},
+            |ui| {
+                let avail_w = ui.available_width();
+                let gap = 12.0;
+                let tile_w = ((avail_w - gap * 2.0) / 3.0).max(90.0);
+
+                let tiles = [
+                    (
+                        i18n::tr(lang, "Работа", "Work"),
+                        format_duration(today.work_sec, lang_code),
+                        pal.accent,
+                    ),
+                    (
+                        i18n::tr(lang, "Отдых", "Rest"),
+                        format_duration(today.rest_sec, lang_code),
+                        pal.success,
+                    ),
+                    (
+                        i18n::tr(lang, "Перерывов", "Breaks"),
+                        today.breaks.to_string(),
+                        pal.ink,
+                    ),
+                ];
+
+                ui.horizontal(|ui| {
+                    for (i, (label, value, val_col)) in tiles.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(gap);
+                        }
+                        egui::Frame::NONE
+                            .fill(pal.surface_sunken)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin {
+                                left: 14,
+                                right: 14,
+                                top: 12,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width((tile_w - 28.0).max(60.0));
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(*label).size(12.0).color(pal.ink_muted));
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(value).size(19.0).strong().color(*val_col));
+                                });
+                            });
+                    }
+                });
+
+                let total_today = today.work_sec + today.rest_sec;
+                if total_today > 0 {
+                    ui.add_space(14.0);
+                    let work_frac = today.work_sec as f32 / total_today as f32;
+                    let work_pct = (work_frac * 100.0).round() as u32;
+                    let rest_pct = 100u32.saturating_sub(work_pct);
+                    let bar_w = ui.available_width();
+                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(bar_rect, CornerRadius::same(4), pal.surface_sunken);
+                    let w_px = (bar_rect.width() * work_frac).round();
+                    if w_px > 0.5 {
+                        p.rect_filled(
+                            Rect::from_min_size(bar_rect.min, Vec2::new(w_px, bar_rect.height())),
+                            CornerRadius::same(4),
+                            pal.accent,
+                        );
+                    }
+                    let r_px = (bar_rect.width() - w_px).max(0.0);
+                    if r_px > 0.5 {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(bar_rect.left() + w_px, bar_rect.top()),
+                                Vec2::new(r_px, bar_rect.height()),
+                            ),
+                            CornerRadius::same(4),
+                            pal.success,
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(match lang {
+                                Lang::Ru => format!("Работа {work_pct}%"),
+                                Lang::En => format!("Work {work_pct}%"),
+                            })
+                            .size(12.0)
+                            .color(pal.accent),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Lang::Ru => format!("Отдых {rest_pct}%"),
+                                    Lang::En => format!("Rest {rest_pct}%"),
+                                })
+                                .size(12.0)
+                                .color(pal.success),
+                            );
+                        });
+                    });
+                }
+
+                if today.typing_sessions > 0 {
+                    ui.add_space(10.0);
+                    let unit = i18n::tr(lang, "зн/мин", "CPM");
+                    let typing_line = match lang {
+                        Lang::Ru => format!(
+                            "Печать сегодня: средняя {} {unit} · рекорд {} {unit} · сессий: {}",
+                            avg_cpm(&today),
+                            today.best_cpm,
+                            today.typing_sessions
+                        ),
+                        Lang::En => format!(
+                            "Typing today: avg {} {unit} · best {} {unit} · sessions: {}",
+                            avg_cpm(&today),
+                            today.best_cpm,
+                            today.typing_sessions
+                        ),
+                    };
+                    ui.label(RichText::new(typing_line).size(12.5).color(pal.ink_secondary));
+                }
+            },
+        );
+
+        // Card 2: Past Days History
+        let days_badge = if history.is_empty() {
+            String::new()
+        } else {
+            match lang {
+                Lang::Ru => format!("{} дн.", history.len()),
+                Lang::En => format!("{} d", history.len()),
+            }
+        };
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Прошлые дни", "Past Days"),
+            i18n::tr(
+                lang,
+                "Сохраняются последние 30 активных дней.",
+                "Up to 30 recent active days are stored.",
+            ),
+            |ui| {
+                if !days_badge.is_empty() {
+                    ui.label(RichText::new(&days_badge).size(12.5).strong().color(pal.ink_muted));
+                }
+            },
+            |ui| {
+                if history.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(i18n::tr(
+                                lang,
+                                "Истории за прошлые дни пока нет — первый завершённый день появится здесь завтра.",
+                                "No past-day history yet — your first completed day will appear here tomorrow.",
+                            ))
+                            .size(13.0)
+                            .color(pal.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    for (idx, day) in history.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(8.0);
+                            let (sr, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(sr, 0.0, pal.border);
+                            ui.add_space(8.0);
+                        }
+
+                        let lbl = format_day_label(&day.date, lang_code);
+                        let work_s = format_duration(day.work_sec, lang_code);
+                        let rest_s = format_duration(day.rest_sec, lang_code);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&lbl).size(13.5).strong().color(pal.ink));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if day.breaks > 0 {
+                                    ui.label(
+                                        RichText::new(match lang {
+                                            Lang::Ru => format!("перерывов: {}", day.breaks),
+                                            Lang::En => format!("breaks: {}", day.breaks),
+                                        })
+                                        .size(12.5)
+                                        .color(pal.ink_muted),
+                                    );
+                                    ui.label(RichText::new("·").size(12.5).color(pal.ink_muted));
+                                }
+                                ui.label(
+                                    RichText::new(match lang {
+                                        Lang::Ru => format!("отдых {rest_s}"),
+                                        Lang::En => format!("rest {rest_s}"),
+                                    })
+                                    .size(12.5)
+                                    .color(pal.success),
+                                );
+                                ui.label(RichText::new("·").size(12.5).color(pal.ink_muted));
+                                ui.label(
+                                    RichText::new(match lang {
+                                        Lang::Ru => format!("работа {work_s}"),
+                                        Lang::En => format!("work {work_s}"),
+                                    })
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.accent),
+                                );
+                            });
+                        });
+
+                        let tot = day.work_sec + day.rest_sec;
+                        if tot > 0 {
+                            ui.add_space(5.0);
+                            let frac = day.work_sec as f32 / tot as f32;
+                            let bw = ui.available_width();
+                            let (br, _) =
+                                ui.allocate_exact_size(Vec2::new(bw, 5.0), Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(br, CornerRadius::same(2), pal.surface_sunken);
+                            let w_px = (br.width() * frac).round();
+                            if w_px > 0.5 {
+                                p.rect_filled(
+                                    Rect::from_min_size(br.min, Vec2::new(w_px, br.height())),
+                                    CornerRadius::same(2),
+                                    pal.accent,
+                                );
+                            }
+                            let r_px = (br.width() - w_px).max(0.0);
+                            if r_px > 0.5 {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(br.left() + w_px, br.top()),
+                                        Vec2::new(r_px, br.height()),
+                                    ),
+                                    CornerRadius::same(2),
+                                    pal.success,
+                                );
+                            }
+                        }
+                    }
+                }
+            },
+        );
+
+        // Card 3: All-time summary + methodology hint
+        let all_work: u64 = today.work_sec + history.iter().map(|d| d.work_sec).sum::<u64>();
+        let all_rest: u64 = today.rest_sec + history.iter().map(|d| d.rest_sec).sum::<u64>();
+        let all_breaks: u32 = today.breaks + history.iter().map(|d| d.breaks).sum::<u32>();
+        let total_days = history.len() + usize::from(today.work_sec + today.rest_sec > 0);
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Всего за учтённые дни", "All Recorded Days"),
+            "",
+            |ui| {
+                if total_days > 0 {
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Дней: {total_days}"),
+                            Lang::En => format!("Days: {total_days}"),
+                        })
+                        .size(12.5)
+                        .color(pal.ink_muted),
+                    );
+                }
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Работа: {}", format_duration(all_work, lang_code)),
+                            Lang::En => format!("Work: {}", format_duration(all_work, lang_code)),
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(pal.accent),
+                    );
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Отдых: {}", format_duration(all_rest, lang_code)),
+                            Lang::En => format!("Rest: {}", format_duration(all_rest, lang_code)),
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(pal.success),
+                    );
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Перерывов: {all_breaks}"),
+                            Lang::En => format!("Breaks: {all_breaks}"),
+                        })
+                        .size(13.5)
+                        .color(pal.ink_secondary),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::tr(
+                            lang,
+                            "Работа: ты за ПК (была активность за последнюю минуту). Отдых: простой при включённом ПК.",
+                            "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
+                        ))
+                        .size(12.0)
+                        .color(pal.ink_muted),
+                    )
+                    .wrap(),
+                );
+            },
+        );
     }
 
     // ========================================================================

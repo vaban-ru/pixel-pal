@@ -11,6 +11,7 @@ mod daily_stats;
 mod events;
 mod i18n;
 mod notifications;
+mod radial_menu;
 mod screenshot;
 mod screenshot_ui;
 mod settings_ui;
@@ -66,9 +67,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir, HubTab};
 use d2d::{D2dContext, LayeredSurface};
 use events::{AppEvent, EventBus, WM_APP_EVENT, WM_APP_TRAY};
+use radial_menu::RadialMenuState;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("PixelPalNativeMain");
 const HUD_CLASS: windows::core::PCWSTR = w!("PixelPalNativeHud");
+const RADIAL_CLASS: windows::core::PCWSTR = w!("PixelPalNativeRadial");
 const ANIM_TIMER_ID: usize = 1;
 
 const TRAY_CMD_SHOW: u32 = 1001;
@@ -84,11 +87,17 @@ const TRAY_CMD_QUIT: u32 = 1009;
 struct AppRuntime {
     main_hwnd: HWND,
     hud_hwnd: HWND,
+    radial_hwnd: HWND,
     d2d: D2dContext,
     main_surf: LayeredSurface,
     hud_surf: LayeredSurface,
+    radial_surf: LayeredSurface,
     hud_visible: bool,
     hud_below: bool,
+    radial_visible: bool,
+    radial_mouse_tracked: bool,
+    radial: RadialMenuState,
+    radial_last_step: Instant,
     companion: CompanionState,
     rx: mpsc::Receiver<AppEvent>,
     shared_settings: Arc<Mutex<storage::AppSettings>>,
@@ -324,6 +333,15 @@ fn main() {
         };
         let _ = RegisterClassW(&wc_hud);
 
+        let wc_radial = WNDCLASSW {
+            lpfnWndProc: Some(radial_wnd_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: RADIAL_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc_radial);
+
         let Ok(main_hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             MAIN_CLASS,
@@ -355,6 +373,24 @@ fn main() {
             0,
             220,
             120,
+            main_hwnd,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+
+        // Owned interactive layered semi-radial hover menu (alpha == 0 pixels are click-through!)
+        let Ok(radial_hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            RADIAL_CLASS,
+            w!("Pixel Pal Radial"),
+            WS_POPUP,
+            0,
+            0,
+            260,
+            260,
             main_hwnd,
             None,
             hinst,
@@ -399,7 +435,7 @@ fn main() {
             companion.snap_to_taskbar(wa);
         }
         if let Some(tab) = parse_cli_hub_arg() {
-            companion.bubble = None;
+            companion.bubbles.clear();
             companion.hub_open = true;
             companion.hub_tab = tab;
         }
@@ -408,6 +444,9 @@ fn main() {
             return;
         };
         let Ok(hud_surf) = LayeredSurface::new(&d2d, 220, 120) else {
+            return;
+        };
+        let Ok(radial_surf) = LayeredSurface::new(&d2d, 260, 260) else {
             return;
         };
 
@@ -422,11 +461,17 @@ fn main() {
         let mut runtime = AppRuntime {
             main_hwnd,
             hud_hwnd,
+            radial_hwnd,
             d2d,
             main_surf,
             hud_surf,
+            radial_surf,
             hud_visible: false,
             hud_below: false,
+            radial_visible: false,
+            radial_mouse_tracked: false,
+            radial: RadialMenuState::default(),
+            radial_last_step: Instant::now(),
             companion,
             rx,
             shared_settings: shared_settings.clone(),
@@ -633,6 +678,68 @@ impl AppRuntime {
         self.companion.hud_needs_redraw = false;
     }
 
+    fn hide_radial_immediate(&mut self) {
+        self.companion.hovered_radial = false;
+        self.radial.progress = 0.0;
+        self.radial.side_locked = false;
+        self.radial.hovered_action = None;
+        self.radial.hits.clear();
+        if self.radial_visible {
+            unsafe {
+                let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
+            }
+            self.radial_visible = false;
+        }
+    }
+
+    fn update_radial(&mut self) {
+        let visible_now = !self.companion.user_hidden
+            && !self.companion.hidden_for_fs
+            && self.radial.progress > 0.001;
+        if !visible_now {
+            if self.radial_visible {
+                unsafe {
+                    let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
+                }
+                self.radial_visible = false;
+            }
+            return;
+        }
+
+        let bounds = self.companion.pet_screen_bounds();
+        let wa = win_monitor::get_monitor_work_area_for_point(bounds.0, bounds.1);
+        let top_occupied =
+            self.companion.is_mini_player_visible() || self.companion.has_visible_bubbles();
+        if self
+            .radial
+            .render(
+                &self.d2d,
+                &mut self.radial_surf,
+                bounds,
+                wa,
+                self.companion.dpi_scale,
+                self.companion.lang(),
+                self.companion.settings.sys_monitor_enabled,
+                self.companion.settings.dock_to_taskbar,
+                top_occupied,
+            )
+            .is_ok()
+        {
+            let _ = self.radial_surf.present_layered(
+                self.radial_hwnd,
+                self.radial.win_x,
+                self.radial.win_y,
+                255,
+            );
+            if !self.radial_visible {
+                unsafe {
+                    let _ = ShowWindow(self.radial_hwnd, SW_SHOWNOACTIVATE);
+                }
+                self.radial_visible = true;
+            }
+        }
+    }
+
     fn sync_visibility(&mut self) {
         let visible = !self.companion.user_hidden && !self.companion.hidden_for_fs;
         unsafe {
@@ -640,6 +747,9 @@ impl AppRuntime {
                 self.main_hwnd,
                 if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
+        }
+        if !visible {
+            self.hide_radial_immediate();
         }
         if visible {
             self.present_main();
@@ -650,15 +760,18 @@ impl AppRuntime {
     fn adjust_timer_rate(&mut self) {
         let glow_anim = self.companion.file_drag_over
             || (self.companion.drop_glow > 0.001 && self.companion.drop_glow < 0.999);
+        let radial_anim = (self.companion.is_radial_active() && self.radial.progress < 0.999)
+            || (!self.companion.is_radial_active() && self.radial.progress > 0.001);
         let desired_ms = if self.companion.flying {
             10
         } else if self.companion.dragging
             || self.companion.gravity_dropping
             || glow_anim
+            || radial_anim
         {
             16
         } else if (self.companion.sleeping || self.companion.settings.dnd)
-            && self.companion.bubble.is_none()
+            && self.companion.bubbles.is_empty()
             && !self.companion.hub_open
         {
             120
@@ -684,6 +797,7 @@ impl AppRuntime {
         if screenshot_ui::is_open() {
             return;
         }
+        self.hide_radial_immediate();
         let was_visible = !self.companion.user_hidden && !self.companion.hidden_for_fs;
         unsafe {
             if was_visible {
@@ -730,11 +844,18 @@ impl AppRuntime {
                     !self.companion.settings.sys_monitor_enabled;
                 let _ = storage::save_settings(&self.companion.settings);
                 *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                settings_ui::push_quick_toggles(
+                    self.companion.settings.sys_monitor_enabled,
+                    self.companion.settings.dock_to_taskbar,
+                );
                 if self.companion.settings.sys_monitor_enabled {
                     self.sys_force_flag.store(true, Ordering::Relaxed);
                 }
                 self.companion.hud_needs_redraw = true;
                 self.update_hud();
+                if self.radial_visible {
+                    self.update_radial();
+                }
             }
             TRAY_CMD_DND => {
                 let prev_dnd = self.companion.settings.dnd;
@@ -774,7 +895,8 @@ impl AppRuntime {
         }
     }
 
-    fn open_settings(&self, tab: Option<&str>) {
+    fn open_settings(&mut self, tab: Option<&str>) {
+        self.companion.daily_stats.save();
         settings_ui::open_or_focus(
             self.companion.bus.clone(),
             self.shared_settings.clone(),
@@ -962,6 +1084,146 @@ unsafe extern "system" fn hud_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn radial_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let lx = loword_i16(lparam.0);
+            let ly = hiword_i16(lparam.0);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        if !app.radial_mouse_tracked {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            app.radial_mouse_tracked = true;
+                        }
+                        app.companion.hover_leave_at = None;
+                        app.companion.hovered_radial = true;
+                        let hit = app.radial.hit_test(lx, ly);
+                        if hit != app.radial.hovered_action {
+                            app.radial.hovered_action = hit;
+                            app.update_radial();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let mut handled = false;
+            APP.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(app) = guard.as_ref() {
+                        let cur_id = if app.radial.hovered_action.is_some() {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        };
+                        if let Ok(hcur) = LoadCursorW(None, cur_id) {
+                            SetCursor(hcur);
+                            handled = true;
+                        }
+                    }
+                }
+            });
+            if handled {
+                return LRESULT(1);
+            }
+        }
+        WM_MOUSELEAVE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.radial_mouse_tracked = false;
+                        app.companion.hovered_radial = false;
+                        let had_hov = app.radial.hovered_action.take().is_some();
+                        if app.companion.hovered_pet || app.radial_visible {
+                            app.companion.hover_leave_at =
+                                Some(Instant::now() + Duration::from_millis(280));
+                        }
+                        if had_hov {
+                            app.update_radial();
+                        }
+                        app.adjust_timer_rate();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let lx = loword_i16(lparam.0);
+            let ly = hiword_i16(lparam.0);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        let Some(action) = app.radial.hit_test(lx, ly) else {
+                            return;
+                        };
+                        match action {
+                            radial_menu::RadialAction::Screenshot => {
+                                app.start_screenshot(false);
+                            }
+                            radial_menu::RadialAction::ToggleMonitor => {
+                                app.companion.settings.sys_monitor_enabled =
+                                    !app.companion.settings.sys_monitor_enabled;
+                                let _ = storage::save_settings(&app.companion.settings);
+                                *app.shared_settings.lock().unwrap() =
+                                    app.companion.settings.clone();
+                                settings_ui::push_quick_toggles(
+                                    app.companion.settings.sys_monitor_enabled,
+                                    app.companion.settings.dock_to_taskbar,
+                                );
+                                if app.companion.settings.sys_monitor_enabled {
+                                    app.sys_force_flag.store(true, Ordering::Relaxed);
+                                }
+                                app.companion.hud_needs_redraw = true;
+                                app.update_hud();
+                                app.update_radial();
+                            }
+                            radial_menu::RadialAction::ToggleDock => {
+                                app.companion.settings.dock_to_taskbar =
+                                    !app.companion.settings.dock_to_taskbar;
+                                if app.companion.settings.dock_to_taskbar {
+                                    let wa = win_monitor::get_monitor_work_area_for_hwnd(
+                                        app.main_hwnd,
+                                    );
+                                    app.companion.snap_to_taskbar(wa);
+                                    app.radial.side_locked = false;
+                                } else {
+                                    app.companion.save_position();
+                                }
+                                let _ = storage::save_settings(&app.companion.settings);
+                                *app.shared_settings.lock().unwrap() =
+                                    app.companion.settings.clone();
+                                settings_ui::push_quick_toggles(
+                                    app.companion.settings.sys_monitor_enabled,
+                                    app.companion.settings.dock_to_taskbar,
+                                );
+                                app.present_main();
+                                app.update_hud();
+                                app.update_radial();
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1035,11 +1297,26 @@ unsafe extern "system" fn main_wnd_proc(
                         let idle_ms = win_monitor::get_idle_ms();
                         let moved = app.companion.tick(wa, cursor, idle_ms);
 
-                        if app.companion.needs_redraw || moved {
+                        let now_step = Instant::now();
+                        let dt = now_step
+                            .duration_since(app.radial_last_step)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.06);
+                        app.radial_last_step = now_step;
+                        let prev_rad_prog = app.radial.progress;
+                        let radial_active = app.companion.is_radial_active();
+                        let radial_busy = app.radial.step(radial_active, dt);
+                        let radial_just_closed =
+                            prev_rad_prog > 0.001 && app.radial.progress <= 0.001;
+
+                        if app.companion.needs_redraw || moved || radial_just_closed {
                             app.present_main();
                         }
-                        if app.companion.hud_needs_redraw || moved {
+                        if app.companion.hud_needs_redraw || moved || radial_just_closed {
                             app.update_hud();
+                        }
+                        if radial_busy || moved || radial_just_closed {
+                            app.update_radial();
                         }
                         app.adjust_timer_rate();
                         }
@@ -1073,13 +1350,14 @@ unsafe extern "system" fn main_wnd_proc(
                         Some(HitAction::HubResize(HubResizeDir::NW)) => IDC_SIZENWSE,
                         Some(HitAction::HubResize(HubResizeDir::NE | HubResizeDir::SW)) => IDC_SIZENESW,
                         Some(
-                            HitAction::BubbleClose
-                            | HitAction::BubbleCopy
-                            | HitAction::BubbleBodyClick
-                            | HitAction::BubbleAction(_)
+                            HitAction::BubbleClose(_)
+                            | HitAction::BubbleCopy(_)
+                            | HitAction::BubbleBodyClick(_)
+                            | HitAction::BubbleAction(_, _)
                             | HitAction::HubTab(_)
                             | HitAction::HubClear
                             | HitAction::HubSettings
+                            | HitAction::HubOpenStats
                             | HitAction::HubClose
                             | HitAction::HubNotifClick(_)
                             | HitAction::HubNotifCopy(_)
@@ -1136,6 +1414,7 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     Some(HitAction::PetBody) => {
                         // Start dragging pet
+                        app.hide_radial_immediate();
                         let cur = win_monitor::get_cursor_pos();
                         app.companion.dragging = true;
                         app.companion.drag_moved = false;
@@ -1305,35 +1584,48 @@ unsafe extern "system" fn main_wnd_proc(
                     .any(|z| {
                         matches!(
                             z.action,
-                            HitAction::BubbleArea
-                                | HitAction::BubbleBodyClick
-                                | HitAction::BubbleClose
-                                | HitAction::BubbleCopy
-                                | HitAction::BubbleAction(_)
+                            HitAction::BubbleArea(_)
+                                | HitAction::BubbleBodyClick(_)
+                                | HitAction::BubbleClose(_)
+                                | HitAction::BubbleCopy(_)
+                                | HitAction::BubbleAction(_, _)
                         ) && z.rect.contains(lx, ly)
                     });
 
                 app.companion.set_bubble_hovered(over_bubble);
 
+                if !over_pet {
+                    app.companion.radial_suppressed = false;
+                }
                 let prev_stage = app.companion.hovered_pet || app.companion.hovered_ui;
+                let prev_radial = app.companion.is_radial_active();
                 let now_stage = over_pet || over_mp;
                 if now_stage {
                     app.companion.hover_leave_at = None;
                     app.companion.hovered_pet = over_pet;
                     app.companion.hovered_ui = over_mp;
-                } else if prev_stage && app.companion.hover_leave_at.is_none() {
-                    app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(180));
+                } else if prev_stage && !app.companion.hovered_radial && app.companion.hover_leave_at.is_none() {
+                    app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(280));
                 }
 
                 let action_changed = top_hit != app.last_hovered_action;
                 app.last_hovered_action = top_hit;
                 let stage_changed = (app.companion.hovered_pet || app.companion.hovered_ui) != prev_stage;
+                let radial_changed = app.companion.is_radial_active() != prev_radial;
 
-                // Only redraw if hover visual state actually changed (zero wasted work over pet!)
-                if (stage_changed && app.companion.activity.has_media_session && app.companion.settings.mini_player_enabled)
+                if radial_changed {
+                    app.radial_last_step = Instant::now();
+                    if app.companion.is_radial_active() && app.radial.progress < 0.02 {
+                        app.radial.step(true, 0.016);
+                    }
+                    app.present_main();
+                    app.update_hud();
+                    app.update_radial();
+                    app.adjust_timer_rate();
+                } else if (stage_changed && app.companion.activity.has_media_session && app.companion.settings.mini_player_enabled)
                     || (action_changed
                         && (app.companion.hub_open
-                            || app.companion.bubble.is_some()
+                            || app.companion.has_visible_bubbles()
                             || (app.companion.activity.has_media_session
                                 && app.companion.settings.mini_player_enabled)))
                 {
@@ -1350,12 +1642,18 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.mouse_tracked = false;
                     app.companion.cursor_local = None;
+                    app.companion.radial_suppressed = false;
                     app.companion.set_bubble_hovered(false);
-                    if app.companion.hovered_pet || app.companion.hovered_ui {
-                        app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(180));
+                    if (app.companion.hovered_pet || app.companion.hovered_ui)
+                        && !app.companion.hovered_radial
+                    {
+                        app.companion.hover_leave_at =
+                            Some(Instant::now() + Duration::from_millis(280));
                     }
                     let had_action = app.last_hovered_action.take().is_some();
-                    if had_action && (app.companion.hub_open || app.companion.bubble.is_some()) {
+                    if had_action
+                        && (app.companion.hub_open || app.companion.has_visible_bubbles())
+                    {
                         app.present_main();
                     }
                 }
@@ -1385,6 +1683,11 @@ unsafe extern "system" fn main_wnd_proc(
                 );
 
                 if !app.companion.drag_moved {
+                    app.companion.radial_suppressed = true;
+                    app.companion.hovered_pet = false;
+                    app.companion.hovered_radial = false;
+                    app.companion.hover_leave_at = None;
+                    app.hide_radial_immediate();
                     app.companion.on_pet_poke(wa);
                     app.present_main();
                     app.update_hud();
@@ -1454,9 +1757,8 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.companion.hub_open = !app.companion.hub_open;
                     if app.companion.hub_open {
-                        if app.companion.bubble.as_ref().map(|b| !b.is_break).unwrap_or(false) {
-                            app.companion.bubble = None;
-                        }
+                        app.hide_radial_immediate();
+                        app.companion.bubbles.retain(|b| b.is_break);
                         app.companion.hub_scroll = 0.0;
                     }
                     app.present_main();

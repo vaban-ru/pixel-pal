@@ -515,6 +515,22 @@ impl LayeredSurface {
         }
     }
 
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, stroke: f32, col: ColorF) {
+        if r <= 0.0 || stroke <= 0.0 || col.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&col.to_d2d(), None) {
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                self.rt.DrawEllipse(&ell, &brush, stroke, None);
+            }
+        }
+    }
+
     pub fn draw_polyline_round(&self, ctx: &D2dContext, pts: &[(f32, f32)], ox: f32, oy: f32, width: f32, col: ColorF) {
         if pts.is_empty() {
             return;

@@ -9,7 +9,7 @@ use crate::achievements::evaluate_achievements;
 use crate::activity::{ActivityPayload, TypingSession};
 use crate::d2d::{ColorF, D2dContext, LayeredSurface, TextAlign};
 use crate::daily_stats::{
-    avg_cpm, format_day_label, format_duration, format_epoch_ms_short, local_hour_min,
+    avg_cpm, format_duration, format_epoch_ms_short, local_hour_min,
     DailyStatsStore,
 };
 use crate::events::{AppEvent, EventBus};
@@ -61,15 +61,16 @@ impl UiRect {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitAction {
-    BubbleArea,
-    BubbleClose,
-    BubbleCopy,
-    BubbleBodyClick,
-    BubbleAction(String),
+    BubbleArea(usize),
+    BubbleClose(usize),
+    BubbleCopy(usize),
+    BubbleBodyClick(usize),
+    BubbleAction(usize, String),
     HubArea,
     HubTab(HubTab),
     HubClear,
     HubSettings,
+    HubOpenStats,
     HubClose,
     HubNotifClick(usize),
     HubNotifCopy(usize),
@@ -189,9 +190,11 @@ pub struct CompanionState {
     // Live interaction & physics
     pub hovered_pet: bool,
     pub hovered_ui: bool,
+    pub hovered_radial: bool,
+    pub radial_suppressed: bool,
     pub hover_leave_at: Option<Instant>,
     pub bubble_hovered: bool,
-    pub bubble_paused_rem: Option<Duration>,
+    pub bubbles_paused_rem: Vec<(usize, Duration)>,
     pub cursor_local: Option<(f32, f32)>,
     pub last_wa: MonitorWorkArea,
     pub dragging: bool,
@@ -297,9 +300,9 @@ pub struct CompanionState {
     pub notif_group_count: u32,
     pub notif_group_at: Instant,
 
-    // Bubble & Pixel Hub
-    pub bubble: Option<BubbleState>,
-    pub copied_bubble_until: Option<Instant>,
+    // Stacked Bubbles & Pixel Hub
+    pub bubbles: Vec<BubbleState>,
+    pub copied_bubble: Option<(usize, Instant)>,
     pub hub_open: bool,
     pub hub_tab: HubTab,
     pub hub_scroll: f32,
@@ -345,9 +348,11 @@ impl CompanionState {
             hidden_for_fs: false,
             hovered_pet: false,
             hovered_ui: false,
+            hovered_radial: false,
+            radial_suppressed: false,
             hover_leave_at: None,
             bubble_hovered: false,
-            bubble_paused_rem: None,
+            bubbles_paused_rem: Vec::new(),
             cursor_local: None,
             last_wa: MonitorWorkArea::default(),
             dragging: false,
@@ -459,8 +464,8 @@ impl CompanionState {
             notif_group_app: String::new(),
             notif_group_count: 0,
             notif_group_at: now - Duration::from_secs(60),
-            bubble: None,
-            copied_bubble_until: None,
+            bubbles: Vec::new(),
+            copied_bubble: None,
             hub_open: false,
             hub_tab: HubTab::Notifs,
             hub_scroll: 0.0,
@@ -539,6 +544,51 @@ impl CompanionState {
         self.needs_redraw = true;
     }
 
+    pub fn has_bubbles(&self) -> bool {
+        !self.bubbles.is_empty()
+    }
+
+    pub fn has_visible_bubbles(&self) -> bool {
+        if self.is_radial_active() {
+            self.bubbles.iter().any(|b| b.is_break)
+        } else {
+            !self.bubbles.is_empty()
+        }
+    }
+
+    /// True when the hover semi-radial quick-action menu should be open around the pet.
+    pub fn is_radial_active(&self) -> bool {
+        (self.hovered_pet || self.hovered_radial)
+            && !self.radial_suppressed
+            && !self.dragging
+            && !self.flying
+            && !self.hub_open
+    }
+
+    /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
+    pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
+        let sc = self.effective_scale() as f32 * self.dpi_scale;
+        let pet_w = (PET_BASE_W * sc).round();
+        let pet_h = (PET_BASE_H * sc).round();
+        let px_scale = (pet_w / STAGE_W as f32).min(pet_h / STAGE_H as f32).max(1.0);
+        let draw_w = (STAGE_W as f32 * px_scale).round();
+        let draw_h = (STAGE_H as f32 * px_scale).round();
+        let pet_x = ((self.win_w as f32 - draw_w) * 0.5).round();
+        let pet_y = (self.win_h as f32 - pet_h + (pet_h - draw_h) * 0.5).round();
+        let head_top_v = self.compiled_skin.head_top_virtual_y(
+            self.achievements.equipped_accessory.as_deref(),
+            self.activity.is_music,
+        ) as f32;
+        let foot_v = self.compiled_skin.foot_floor_virtual_y() as f32;
+        let l = self.win_x
+            + (pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32) * px_scale).round() as i32;
+        let r = self.win_x
+            + (pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32) * px_scale).round() as i32;
+        let t = self.win_y + (pet_y + head_top_v * px_scale).round() as i32;
+        let b = self.win_y + (pet_y + foot_v * px_scale).round() as i32;
+        ((l + r) / 2, (t + b) / 2, l, t, r, b)
+    }
+
     pub fn show_bubble(&mut self, mut bubble: BubbleState) {
         if self.strike_until.map(|t| Instant::now() < t).unwrap_or(false) && !bubble.is_break {
             return;
@@ -554,13 +604,46 @@ impl CompanionState {
                 format!("{}: {}", bubble.title, bubble.text)
             });
         }
-        self.bubble = Some(bubble);
+
+        // Replace existing break bubble rather than stacking two break reminders
+        if bubble.is_break {
+            if let Some(pos) = self.bubbles.iter().position(|b| b.is_break) {
+                self.bubbles[pos] = bubble;
+                self.needs_redraw = true;
+                self.hud_needs_redraw = true;
+                return;
+            }
+        }
+
+        // Update existing grouped Windows notification from the same app in place
+        if let Some((_, ref app)) = bubble.click_notif {
+            if let Some(pos) = self.bubbles.iter().position(|b| {
+                b.click_notif
+                    .as_ref()
+                    .map(|(_, a)| a.eq_ignore_ascii_case(app))
+                    .unwrap_or(false)
+            }) {
+                self.bubbles[pos] = bubble;
+                self.needs_redraw = true;
+                self.hud_needs_redraw = true;
+                return;
+            }
+        }
+
+        // Newest bubble enters at bottom (index 0, with tail), pushing existing bubbles upward!
+        self.bubbles.insert(0, bubble);
+        if self.bubbles.len() > 4 {
+            self.bubbles.truncate(4);
+        }
+        self.copied_bubble = None;
         self.needs_redraw = true;
         self.hud_needs_redraw = true;
     }
 
     pub fn clear_bubble(&mut self) {
-        self.bubble = None;
+        self.bubbles.clear();
+        self.copied_bubble = None;
+        self.bubbles_paused_rem.clear();
         self.pending_trash_files.clear();
         if let Some((_id, _)) = self.pending_drop_skin.take() {
             self.reload_skin();
@@ -569,10 +652,27 @@ impl CompanionState {
         self.hud_needs_redraw = true;
     }
 
+    pub fn clear_bubble_at(&mut self, idx: usize) {
+        if idx < self.bubbles.len() {
+            let removed = self.bubbles.remove(idx);
+            if removed.actions.iter().any(|a| a.id == "drop_trash_confirm") {
+                self.pending_trash_files.clear();
+            }
+            if removed.actions.iter().any(|a| a.id == "drop_skin_save") {
+                if let Some((_id, _)) = self.pending_drop_skin.take() {
+                    self.reload_skin();
+                }
+            }
+            self.copied_bubble = None;
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+        }
+    }
+
     pub fn is_mini_player_visible(&self) -> bool {
         !self.hub_open
-            && self.bubble.is_none()
-            && (self.hovered_pet || self.hovered_ui)
+            && !self.has_visible_bubbles()
+            && (self.hovered_pet || self.hovered_ui || self.hovered_radial)
             && self.settings.mini_player_enabled
             && self.activity.has_media_session
             && !self.sleeping
@@ -585,9 +685,10 @@ impl CompanionState {
             && !self.user_hidden
             && !self.hidden_for_fs
             && !self.sleeping
-            && self.bubble.is_none()
+            && !self.has_visible_bubbles()
             && !self.hub_open
             && !self.is_mini_player_visible()
+            && !self.is_radial_active()
             && has_any_enabled_metric(&self.settings.sys_monitor_metrics)
     }
 
@@ -770,7 +871,7 @@ impl CompanionState {
                     self.beat_bounce = 5.0;
                     self.last_beat_time = now;
                 }
-                if ab.spike && !self.settings.dnd && self.bubble.is_none() {
+                if ab.spike && !self.settings.dnd && self.bubbles.is_empty() {
                     self.set_mood(CompanionMood::Surprised, 2200);
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "Ой!", "Whoa!").to_string(),
@@ -1037,7 +1138,7 @@ impl CompanionState {
             return;
         }
 
-        if !kind_changed || self.settings.dnd || self.sleeping || self.bubble.is_some() || act.is_in_call {
+        if !kind_changed || self.settings.dnd || self.sleeping || !self.bubbles.is_empty() || act.is_in_call {
             self.needs_redraw = true;
             return;
         }
@@ -1145,7 +1246,7 @@ impl CompanionState {
 
     fn on_typing_session(&mut self, ts: TypingSession) {
         let (cpm, is_record) = self.daily_stats.record_typing_session(ts.keys, ts.duration_ms);
-        if is_record && !self.settings.dnd && self.bubble.is_none() {
+        if is_record && !self.settings.dnd && self.bubbles.is_empty() {
             let lang = self.lang();
             self.set_mood(CompanionMood::Excited, 4500);
             self.play_sfx(SoundKind::Notify);
@@ -1740,21 +1841,23 @@ impl CompanionState {
         let mut pos_changed = false;
         self.last_wa = wa;
 
-        // 0. Hover leave grace timer (180ms matching companion.ts hoverLeaveTimer)
+        // 0. Hover leave grace timer (allows moving seamlessly between pet and radial buttons)
         if let Some(leave_at) = self.hover_leave_at {
             if now >= leave_at {
                 self.hover_leave_at = None;
-                self.hovered_pet = false;
-                self.hovered_ui = false;
-                self.needs_redraw = true;
-                self.hud_needs_redraw = true;
+                if !self.hovered_radial {
+                    self.hovered_pet = false;
+                    self.hovered_ui = false;
+                    self.needs_redraw = true;
+                    self.hud_needs_redraw = true;
+                }
             }
         }
 
         // 0b. Copy-feedback timers (bubble copy check, hub notif copy check, hub clip green flash -> close)
-        if let Some(until) = self.copied_bubble_until {
+        if let Some((_, until)) = self.copied_bubble {
             if now >= until {
-                self.copied_bubble_until = None;
+                self.copied_bubble = None;
                 self.needs_redraw = true;
             }
         }
@@ -1773,14 +1876,14 @@ impl CompanionState {
             }
         }
 
-        // 1. Check bubble expiration (paused while cursor hovers over bubble, matching companion.ts)
-        if !self.bubble_hovered {
-            if let Some(ref b) = self.bubble {
-                if let Some(exp) = b.expires_at {
-                    if now >= exp {
-                        self.clear_bubble();
-                    }
-                }
+        // 1. Check stacked bubble expirations (paused while hovered over bubble OR while hidden behind radial hover menu)
+        if !self.bubble_hovered && !self.is_radial_active() && !self.bubbles.is_empty() {
+            let before = self.bubbles.len();
+            self.bubbles.retain(|b| b.expires_at.map(|exp| now < exp).unwrap_or(true));
+            if self.bubbles.len() != before {
+                self.copied_bubble = None;
+                self.needs_redraw = true;
+                self.hud_needs_redraw = true;
             }
         }
 
@@ -2403,7 +2506,7 @@ impl CompanionState {
 
         // Daily summary check
         if !self.settings.dnd
-            && self.bubble.is_none()
+            && self.bubbles.is_empty()
             && self
                 .daily_stats
                 .is_summary_due(self.settings.daily_summary_enabled, &self.settings.daily_summary_time)
@@ -2452,7 +2555,7 @@ impl CompanionState {
         // Occasional witty thought (every ~18 min when idle)
         if !self.settings.dnd
             && !self.sleeping
-            && self.bubble.is_none()
+            && self.bubbles.is_empty()
             && now.duration_since(self.last_easter_egg) >= Duration::from_secs(18 * 60)
         {
             self.last_easter_egg = now;
@@ -2698,7 +2801,7 @@ impl CompanionState {
                 // strike
                 self.strike_until = Some(now + Duration::from_secs(10));
                 self.set_mood(CompanionMood::Bored, 10_000);
-                self.bubble = Some(BubbleState {
+                self.bubbles.insert(0, BubbleState {
                     badge: i18n::tr(lang, "Возмездие!", "Payback!").to_string(),
                     title: String::new(),
                     text: i18n::tr(
@@ -2717,6 +2820,9 @@ impl CompanionState {
                     expires_at: Some(now + Duration::from_secs(5)),
                     is_break: false,
                 });
+                if self.bubbles.len() > 4 {
+                    self.bubbles.truncate(4);
+                }
                 self.hud_needs_redraw = true;
             }
             _ => {
@@ -2753,14 +2859,21 @@ impl CompanionState {
         }
         self.bubble_hovered = hovered;
         let now = Instant::now();
-        if let Some(ref mut b) = self.bubble {
-            if hovered {
+        if hovered {
+            self.bubbles_paused_rem.clear();
+            for (idx, b) in self.bubbles.iter_mut().enumerate() {
                 if let Some(exp) = b.expires_at.take() {
-                    self.bubble_paused_rem = Some(exp.saturating_duration_since(now));
+                    self.bubbles_paused_rem
+                        .push((idx, exp.saturating_duration_since(now)));
                 }
-            } else if let Some(rem) = self.bubble_paused_rem.take() {
-                let resume = rem.min(Duration::from_millis(2200)).max(Duration::from_millis(400));
-                b.expires_at = Some(now + resume);
+            }
+        } else {
+            let paused = std::mem::take(&mut self.bubbles_paused_rem);
+            for (idx, rem) in paused {
+                if let Some(b) = self.bubbles.get_mut(idx) {
+                    let resume = rem.min(Duration::from_millis(2200)).max(Duration::from_millis(400));
+                    b.expires_at = Some(now + resume);
+                }
             }
         }
     }
@@ -2769,27 +2882,27 @@ impl CompanionState {
         let now = Instant::now();
         let lang = self.lang();
         match action {
-            HitAction::BubbleArea | HitAction::HubArea | HitAction::MiniPlayerArea | HitAction::HubResize(_) => {}
-            HitAction::BubbleClose => self.clear_bubble(),
-            HitAction::BubbleCopy => {
-                if let Some(ref b) = self.bubble {
+            HitAction::BubbleArea(_) | HitAction::HubArea | HitAction::MiniPlayerArea | HitAction::HubResize(_) => {}
+            HitAction::BubbleClose(idx) => self.clear_bubble_at(idx),
+            HitAction::BubbleCopy(idx) => {
+                if let Some(b) = self.bubbles.get(idx) {
                     if let Some(ref txt) = b.copyable_text {
                         let _ = crate::watcher::set_clipboard_text(txt);
-                        self.copied_bubble_until = Some(now + Duration::from_millis(1200));
+                        self.copied_bubble = Some((idx, now + Duration::from_millis(1200)));
                         self.needs_redraw = true;
                     }
                 }
             }
-            HitAction::BubbleBodyClick => {
-                if let Some(b) = self.bubble.clone() {
+            HitAction::BubbleBodyClick(idx) => {
+                if let Some(b) = self.bubbles.get(idx).cloned() {
                     if let Some((pid, app)) = b.click_notif {
                         let _ = crate::win_monitor::activate_notification_app(&pid, &app);
-                        self.clear_bubble();
+                        self.clear_bubble_at(idx);
                     } else if let Some(tab) = b.click_open_settings_tab {
                         self.bus.send(AppEvent::OpenSettings(Some(tab)));
-                        self.clear_bubble();
+                        self.clear_bubble_at(idx);
                     } else if let Some(htab) = b.click_open_hub_tab {
-                        self.clear_bubble();
+                        self.clear_bubble_at(idx);
                         self.hub_tab = htab;
                         self.hub_open = true;
                         self.hub_scroll = 0.0;
@@ -2797,8 +2910,9 @@ impl CompanionState {
                     }
                 }
             }
-            HitAction::BubbleAction(id) => match id.as_str() {
+            HitAction::BubbleAction(b_idx, id) => match id.as_str() {
                 "break_done" => {
+                    self.clear_bubble_at(b_idx);
                     self.active_work_sec = 0;
                     self.break_reminded = false;
                     self.break_escalated = false;
@@ -2930,6 +3044,12 @@ impl CompanionState {
             HitAction::HubSettings => {
                 self.hub_open = false;
                 self.bus.send(AppEvent::OpenSettings(None));
+                self.needs_redraw = true;
+            }
+            HitAction::HubOpenStats => {
+                self.daily_stats.save();
+                self.hub_open = false;
+                self.bus.send(AppEvent::OpenSettings(Some("stats".to_string())));
                 self.needs_redraw = true;
             }
             HitAction::HubClose => {
@@ -3198,7 +3318,7 @@ impl CompanionState {
 
         self.hub_rect = None;
 
-        // 2. Draw either Pixel Hub OR Speech Bubble OR Hover Mini-Player above head
+        // 2. Draw either Pixel Hub OR Stacked Speech Bubbles OR Hover Mini-Player above head
         if self.hub_open {
             self.draw_pixel_hub(
                 ctx,
@@ -3212,38 +3332,57 @@ impl CompanionState {
                 text_muted,
                 accent,
             );
-        } else if let Some(b) = self.bubble.clone() {
-            self.draw_speech_bubble(
-                ctx,
-                surf,
-                &b,
-                w,
-                head_top_px,
-                card_bg,
-                b.accent_border.unwrap_or(card_border),
-                card_shadow,
-                text_primary,
-                text_muted,
-                accent,
-            );
-        } else if (self.hovered_pet || self.hovered_ui)
-            && self.settings.mini_player_enabled
-            && self.activity.has_media_session
-            && !self.sleeping
-            && !self.settings.dnd
-            && !self.dragging
-        {
-            // Hover Mini-Player sits right above pet head just like companion.css
-            self.draw_mini_player(
-                ctx,
-                surf,
-                w,
-                head_top_px,
-                card_bg,
-                card_border,
-                card_shadow,
-                text_primary,
-            );
+        } else {
+            let radial_active = self.is_radial_active();
+            let visible_bubbles: Vec<(usize, BubbleState)> = self
+                .bubbles
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !radial_active || b.is_break)
+                .map(|(i, b)| (i, b.clone()))
+                .collect();
+
+            if !visible_bubbles.is_empty() {
+                let d = self.dpi_scale;
+                let stack_gap = (8.0 * d).round();
+                let mut cur_anchor_bottom = head_top_px;
+                for (vis_pos, (orig_idx, b)) in visible_bubbles.iter().enumerate() {
+                    let show_tail = vis_pos == 0;
+                    if let Some(card_top_y) = self.draw_speech_bubble(
+                        ctx,
+                        surf,
+                        *orig_idx,
+                        b,
+                        w,
+                        cur_anchor_bottom,
+                        show_tail,
+                        card_bg,
+                        b.accent_border.unwrap_or(card_border),
+                        text_primary,
+                        text_muted,
+                        accent,
+                    ) {
+                        cur_anchor_bottom = card_top_y - stack_gap;
+                        if cur_anchor_bottom <= self.overlay_min_y() + 44.0 * d {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else if self.is_mini_player_visible() {
+                // Hover Mini-Player stays visible even when hovering pet (permanent media control!)
+                self.draw_mini_player(
+                    ctx,
+                    surf,
+                    w,
+                    head_top_px,
+                    card_bg,
+                    card_border,
+                    card_shadow,
+                    text_primary,
+                );
+            }
         }
 
         self.needs_redraw = false;
@@ -3296,16 +3435,17 @@ impl CompanionState {
         &mut self,
         ctx: &D2dContext,
         surf: &mut LayeredSurface,
+        bubble_idx: usize,
         b: &BubbleState,
         win_w: f32,
-        head_top_px: f32,
+        anchor_bottom_px: f32,
+        show_tail: bool,
         bg: ColorF,
         border: ColorF,
-        shadow: ColorF,
         text_primary: ColorF,
         text_muted: ColorF,
         accent: ColorF,
-    ) {
+    ) -> Option<f32> {
         let d = self.dpi_scale;
         let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
         let font_sz = base_fs * 0.94;
@@ -3319,16 +3459,16 @@ impl CompanionState {
         let inner_w = card_w - pad_x * 2.0;
 
         let Ok(fmt_badge) = ctx.make_text_format("Consolas", badge_sz, true, false, TextAlign::Left, true, false) else {
-            return;
+            return None;
         };
         let Ok(fmt_title) = ctx.make_text_format("Consolas", font_sz, true, false, TextAlign::Left, false, true) else {
-            return;
+            return None;
         };
         let Ok(fmt_body) = ctx.make_text_format("Consolas", font_sz, false, true, TextAlign::Left, false, true) else {
-            return;
+            return None;
         };
         let Ok(fmt_btn) = ctx.make_text_format("Consolas", btn_fs, true, false, TextAlign::Center, true, false) else {
-            return;
+            return None;
         };
 
         let has_header = !b.badge.is_empty();
@@ -3355,12 +3495,15 @@ impl CompanionState {
         };
 
         let min_y = self.overlay_min_y();
-        let avail_h = (head_top_px - min_y - 6.0 * d).max(52.0 * d);
-        let card_h = (pad_t + header_h + header_gap + title_h + body_h + actions_h + pad_b)
-            .min(avail_h)
-            .round();
+        let bottom_gap = if show_tail { 6.0 * d } else { 0.0 };
+        let avail_h = anchor_bottom_px - bottom_gap - min_y;
+        let natural_h = (pad_t + header_h + header_gap + title_h + body_h + actions_h + pad_b).round();
+        if !show_tail && avail_h < natural_h.min(64.0 * d) {
+            return None;
+        }
+        let card_h = natural_h.min(avail_h.max(52.0 * d)).round();
         let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
-        let card_y = (head_top_px - card_h - 6.0 * d).max(min_y).round();
+        let card_y = (anchor_bottom_px - bottom_gap - card_h).max(min_y).round();
         let card_rect = UiRect {
             x: card_x,
             y: card_y,
@@ -3373,11 +3516,11 @@ impl CompanionState {
             || b.click_open_hub_tab.is_some();
         let card_hovered = clickable && self.is_hovered(card_rect);
         let bstyle = b.style();
-        let (eff_bg, eff_border, eff_shadow, badge_fg, badge_bg, badge_bdr) = match bstyle {
+        let no_shadow = ColorF::rgba(0, 0, 0, 0);
+        let (eff_bg, eff_border, badge_fg, badge_bg, badge_bdr) = match bstyle {
             BubbleStyle::Bsod => (
                 ColorF::rgb(12, 61, 153),
                 ColorF::rgb(147, 197, 253),
-                ColorF::rgba(5, 28, 77, 204),
                 ColorF::rgb(255, 255, 255),
                 ColorF::rgb(29, 78, 216),
                 ColorF::rgb(147, 197, 253),
@@ -3385,7 +3528,6 @@ impl CompanionState {
             BubbleStyle::Escalated => (
                 bg,
                 ColorF::rgb(248, 113, 113),
-                ColorF::rgba(127, 29, 29, 184),
                 ColorF::rgb(252, 165, 165),
                 ColorF::rgb(44, 20, 28),
                 ColorF::rgba(248, 113, 113, 153),
@@ -3393,7 +3535,6 @@ impl CompanionState {
             BubbleStyle::Achievement => (
                 if card_hovered { ColorF::rgb(29, 26, 16) } else { bg },
                 if card_hovered { ColorF::rgb(253, 224, 71) } else { ColorF::rgb(251, 191, 36) },
-                ColorF::rgba(120, 53, 15, 166),
                 ColorF::rgb(253, 230, 138),
                 ColorF::rgb(43, 33, 14),
                 ColorF::rgba(251, 191, 36, 166),
@@ -3401,7 +3542,6 @@ impl CompanionState {
             BubbleStyle::Normal => (
                 if card_hovered { ColorF::rgb(21, 30, 48) } else { bg },
                 if card_hovered { ColorF::rgb(125, 211, 252) } else { border },
-                shadow,
                 accent,
                 ColorF::rgb(23, 37, 61),
                 ColorF::rgba(56, 189, 248, 115),
@@ -3415,8 +3555,8 @@ impl CompanionState {
             card_h,
             eff_bg,
             eff_border,
-            eff_shadow,
-            Some(win_w * 0.5),
+            no_shadow,
+            if show_tail { Some(win_w * 0.5) } else { None },
             false,
             d,
         );
@@ -3425,9 +3565,9 @@ impl CompanionState {
         self.hit_zones.push(HitZone {
             rect: card_rect,
             action: if clickable {
-                HitAction::BubbleBodyClick
+                HitAction::BubbleBodyClick(bubble_idx)
             } else {
-                HitAction::BubbleArea
+                HitAction::BubbleArea(bubble_idx)
             },
         });
 
@@ -3490,7 +3630,7 @@ impl CompanionState {
             );
             self.hit_zones.push(HitZone {
                 rect: close_rect,
-                action: HitAction::BubbleClose,
+                action: HitAction::BubbleClose(bubble_idx),
             });
 
             if b.copyable_text.is_some() {
@@ -3500,7 +3640,10 @@ impl CompanionState {
                     w: btn_sz,
                     h: btn_sz,
                 };
-                let copied = self.copied_bubble_until.map(|u| Instant::now() < u).unwrap_or(false);
+                let copied = self
+                    .copied_bubble
+                    .map(|(ci, u)| ci == bubble_idx && Instant::now() < u)
+                    .unwrap_or(false);
                 let copy_hov = self.is_hovered(copy_rect);
                 let cbg = if copied {
                     ColorF::rgb(20, 83, 45)
@@ -3539,7 +3682,7 @@ impl CompanionState {
                 }
                 self.hit_zones.push(HitZone {
                     rect: copy_rect,
-                    action: HitAction::BubbleCopy,
+                    action: HitAction::BubbleCopy(bubble_idx),
                 });
             }
 
@@ -3631,11 +3774,12 @@ impl CompanionState {
                 }
                 self.hit_zones.push(HitZone {
                     rect: r,
-                    action: HitAction::BubbleAction(act.id.clone()),
+                    action: HitAction::BubbleAction(bubble_idx, act.id.clone()),
                 });
                 bx += bw + gap;
             }
         }
+        Some(card_y)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4057,18 +4201,7 @@ impl CompanionState {
                 let today = &self.daily_stats.data.today;
                 let has_bar = today.work_sec + today.rest_sec > 0;
                 let today_card_h = item_pad_y * 2.0 + stat_row_h * 3.0 + 4.0 * d + if has_bar { 9.0 * d } else { 0.0 } + b2 * 2.0;
-                let hist_count = self.daily_stats.data.history.len().min(7);
-                let hist_h = if hist_count == 0 {
-                    ctx.measure_text(
-                        i18n::tr(lang, "Истории пока нет: появится завтра.", "No history yet: it will show up tomorrow."),
-                        &fmt_empty,
-                        measure_list_w - 12.0 * d,
-                        80.0 * d,
-                    ).1 + 24.0 * d
-                } else {
-                    let row_card_h = item_pad_y * 2.0 + stat_row_h + b2 * 2.0;
-                    (hist_count as f32) * row_card_h + ((hist_count.saturating_sub(1)) as f32) * item_gap
-                };
+                let hist_btn_h = (stat_row_h + item_pad_y * 2.0 + b2 * 2.0).ceil();
                 let hint_h = ctx.measure_text(
                     i18n::tr(
                         lang,
@@ -4078,8 +4211,8 @@ impl CompanionState {
                     &fmt_empty,
                     measure_list_w - 12.0 * d,
                     120.0 * d,
-                ).1 + 24.0 * d;
-                sec_h + item_gap + today_card_h + item_gap + sec_h + item_gap + hist_h + item_gap + hint_h
+                ).1 + 16.0 * d;
+                sec_h + item_gap + today_card_h + item_gap + hist_btn_h + item_gap + hint_h
             }
             HubTab::Typing => {
                 let today = &self.daily_stats.data.today;
@@ -4353,7 +4486,7 @@ impl CompanionState {
             }
             HubTab::Stats => {
                 let today = self.daily_stats.data.today.clone();
-                let history: Vec<_> = self.daily_stats.data.history.iter().take(7).cloned().collect();
+                let history_len = self.daily_stats.data.history.len();
                 let body_w = (item_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
 
                 // Section: СЕГОДНЯ / TODAY
@@ -4400,40 +4533,68 @@ impl CompanionState {
                 }
                 cy += today_card_h + item_gap;
 
-                // Section: ПРОШЛЫЕ ДНИ / PREVIOUS DAYS
+                // Compact clickable link to full past-days history in Settings -> Statistics
+                let hist_btn_h = (stat_row_h + item_pad_y * 2.0 + b2 * 2.0).ceil();
+                let hist_rect = UiRect { x: inner_x, y: cy, w: item_w, h: hist_btn_h };
+                let vis_top = hist_rect.y.max(list_y);
+                let vis_bot = (hist_rect.y + hist_rect.h).min(list_bottom);
+                let vis_hist = UiRect {
+                    x: hist_rect.x,
+                    y: vis_top,
+                    w: hist_rect.w,
+                    h: (vis_bot - vis_top).max(0.0),
+                };
+                let hist_hov = self.is_hovered(vis_hist) && vis_hist.h > 1.0;
+                surf.fill_rect(
+                    hist_rect.x,
+                    hist_rect.y,
+                    hist_rect.w,
+                    hist_rect.h,
+                    if hist_hov { item_bg_hov } else { item_bg },
+                );
+                surf.stroke_rect(
+                    hist_rect.x,
+                    hist_rect.y,
+                    hist_rect.w,
+                    hist_rect.h,
+                    b2,
+                    if hist_hov { item_bdr_hov } else { item_bdr },
+                );
+                let hist_lbl = if history_len > 0 {
+                    match lang {
+                        Lang::Ru => format!("Прошлые дни ({history_len})"),
+                        Lang::En => format!("Past days ({history_len})"),
+                    }
+                } else {
+                    i18n::tr(lang, "История по дням", "Daily history").to_string()
+                };
+                let arrow_lbl = i18n::tr(lang, "В настройках →", "In Settings →");
+                let h_ry = cy + b2 + item_pad_y;
                 surf.draw_text(
-                    i18n::tr(lang, "ПРОШЛЫЕ ДНИ", "PREVIOUS DAYS"),
-                    &fmt_sec,
-                    inner_x + 2.0 * d,
-                    cy + 2.0 * d,
-                    item_w,
-                    sec_h,
+                    &hist_lbl,
+                    &fmt_stat_l,
+                    bx,
+                    h_ry,
+                    body_w * 0.56,
+                    stat_row_h,
+                    if hist_hov { ColorF::rgb(255, 255, 255) } else { ColorF::rgb(203, 213, 225) },
+                );
+                surf.draw_text(
+                    arrow_lbl,
+                    &fmt_stat_r,
+                    bx + body_w * 0.44,
+                    h_ry,
+                    body_w * 0.56,
+                    stat_row_h,
                     accent,
                 );
-                cy += sec_h + item_gap;
-
-                if history.is_empty() {
-                    let msg = i18n::tr(lang, "Истории пока нет: появится завтра.", "No history yet: it will show up tomorrow.");
-                    let mh = ctx.measure_text(msg, &fmt_empty, item_w - 12.0 * d, 80.0 * d).1 + 24.0 * d;
-                    surf.draw_text(msg, &fmt_empty, inner_x + 6.0 * d, cy + 10.0 * d, item_w - 12.0 * d, mh, text_muted);
-                    cy += mh + item_gap;
-                } else {
-                    let row_card_h = (item_pad_y * 2.0 + stat_row_h + b2 * 2.0).ceil();
-                    for day in &history {
-                        surf.fill_rect(inner_x, cy, item_w, row_card_h, item_bg);
-                        surf.stroke_rect(inner_x, cy, item_w, row_card_h, b2, item_bdr);
-                        let lbl = format_day_label(&day.date, lang.as_str());
-                        let val = format!(
-                            "{} / {}",
-                            format_duration(day.work_sec, lang.as_str()),
-                            format_duration(day.rest_sec, lang.as_str())
-                        );
-                        let ry = cy + b2 + item_pad_y;
-                        surf.draw_text(&lbl, &fmt_stat_l, bx, ry, body_w * 0.48, stat_row_h, ColorF::rgb(203, 213, 225));
-                        surf.draw_text(&val, &fmt_stat_r, bx + body_w * 0.42, ry, body_w * 0.58, stat_row_h, text_primary);
-                        cy += row_card_h + item_gap;
-                    }
+                if vis_hist.h > 1.0 {
+                    self.hit_zones.push(HitZone {
+                        rect: vis_hist,
+                        action: HitAction::HubOpenStats,
+                    });
                 }
+                cy += hist_btn_h + item_gap;
 
                 let hint = i18n::tr(
                     lang,
@@ -4441,7 +4602,7 @@ impl CompanionState {
                     "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
                 );
                 let hh = ctx.measure_text(hint, &fmt_empty, item_w - 12.0 * d, 120.0 * d).1 + 16.0 * d;
-                surf.draw_text(hint, &fmt_empty, inner_x + 6.0 * d, cy + 8.0 * d, item_w - 12.0 * d, hh, text_muted);
+                surf.draw_text(hint, &fmt_empty, inner_x + 6.0 * d, cy + 6.0 * d, item_w - 12.0 * d, hh, text_muted);
             }
             HubTab::Typing => {
                 let today = self.daily_stats.data.today.clone();
@@ -4971,6 +5132,7 @@ mod tests {
         comp.hub_open = true;
         let mut surf = LayeredSurface::new(&d2d, comp.win_w, comp.win_h).expect("LayeredSurface");
         comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
         let hr = comp.hub_rect.expect("hub_rect must be set");
         let screen_top = comp.win_y as f32 + hr.y;
         let screen_right = comp.win_x as f32 + hr.x + hr.w;
@@ -4983,13 +5145,14 @@ mod tests {
         comp.settings.dnd = true;
         comp.apply_dnd_transition(prev);
         assert_eq!(comp.mood, CompanionMood::Sleepy);
-        assert!(comp.bubble.is_none());
+        assert!(comp.bubbles.is_empty());
 
         // 3. File drag-over glow builds non-empty cyan halo around sprite
         comp.set_file_drag_over(true);
         comp.drop_glow = 1.0;
         assert_eq!(comp.mood, CompanionMood::Excited);
         comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
         let (_, _, _, glow) = build_drop_target_glow(&comp.pbgra_buf, STAGE_W, STAGE_H, 1.0);
         let cyan_pixels = glow
             .chunks_exact(4)
@@ -4997,18 +5160,18 @@ mod tests {
             .count();
         assert!(cyan_pixels > 200, "Expected visible cyan drop-target glow, got {cyan_pixels} px");
 
-        // 4. HUD hides whenever bubble, hub, or mini-player is visible
+        // 4. HUD hides whenever bubble, hub, mini-player, or radial hover menu is visible
         comp.set_file_drag_over(false);
         comp.settings.dnd = false;
         comp.settings.sys_monitor_enabled = true;
         comp.settings.sys_monitor_metrics.cpu = true;
         comp.sleeping = false;
         comp.hub_open = false;
-        comp.bubble = None;
+        comp.bubbles.clear();
         assert!(comp.should_show_hud(), "HUD must show when idle");
         comp.hovered_pet = true;
         comp.activity.has_media_session = true;
-        assert!(!comp.should_show_hud(), "HUD must hide behind hover mini-player");
+        assert!(!comp.should_show_hud(), "HUD must hide behind hover mini-player/radial");
         comp.hovered_pet = false;
         assert!(comp.should_show_hud());
 
@@ -5029,5 +5192,174 @@ mod tests {
         assert!(!comp.flying, "Throw physics must settle cleanly on taskbar");
         assert!(comp.fly_bounces >= 1, "Hard throw must bounce off wall/floor");
         assert_eq!(comp.win_y, comp.taskbar_dock_y(wa), "Must settle cleanly at taskbar dock Y");
+
+        // 6. Stacked bubbles: multiple bubbles stack upward (tail ONLY on bottom-most, NO shadow)
+        comp.bubbles.clear();
+        comp.hovered_pet = false;
+        comp.hovered_radial = false;
+        comp.activity.has_media_session = false;
+        comp.win_x = 1000;
+        comp.win_y = 600;
+        let now = Instant::now();
+        comp.show_bubble(BubbleState {
+            badge: "Telegram".to_string(),
+            title: "Владимир".to_string(),
+            text: "Го проверять новые фичи!".to_string(),
+            color_swatch: None,
+            accent_border: None,
+            actions: Vec::new(),
+            copyable_text: Some("Го проверять новые фичи!".to_string()),
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(now + Duration::from_secs(10)),
+            is_break: false,
+        });
+        comp.show_bubble(BubbleState {
+            badge: "Хватит сидеть!".to_string(),
+            title: String::new(),
+            text: "Пора встать и размяться!".to_string(),
+            color_swatch: None,
+            accent_border: Some(ColorF::rgb(248, 113, 113)),
+            actions: vec![
+                BubbleActionBtn { id: "break_done".to_string(), label: "Уже отдохнул".to_string(), primary: true },
+                BubbleActionBtn { id: "break_snooze".to_string(), label: "+10 мин".to_string(), primary: false },
+            ],
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: None,
+            is_break: true,
+        });
+        assert_eq!(comp.bubbles.len(), 2, "Two bubbles must stack");
+        comp.render_main(&d2d, &mut surf);
+        let area0 = comp.hit_zones.iter().find(|z| z.action == HitAction::BubbleArea(0)).expect("bubble 0 hit").rect;
+        let area1 = comp.hit_zones.iter().find(|z| z.action == HitAction::BubbleArea(1)).expect("bubble 1 hit").rect;
+        assert!(area1.y + area1.h < area0.y, "Upper stacked bubble must sit cleanly above bottom bubble");
+
+        // Dump stacked bubbles PNG for visual inspection
+        let dump_dir = std::path::PathBuf::from(r"C:\Users\vaban\.gemini\antigravity\brain\4bc87f9f-7cfb-4891-8584-7ced612955b8\scratch");
+        let _ = std::fs::create_dir_all(&dump_dir);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_stacked_bubbles.png"), &surf);
+
+        // 7. Hovering pet activates radial menu, hides transient bubbles, keeps permanent break bubble!
+        comp.hovered_pet = true;
+        assert!(comp.is_radial_active(), "Hovering pet must activate radial menu");
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        assert!(comp.hit_zones.iter().any(|z| z.action == HitAction::BubbleArea(0)), "Permanent break bubble stays visible");
+        assert!(!comp.hit_zones.iter().any(|z| z.action == HitAction::BubbleArea(1)), "Transient bubble hides behind hover radial");
+
+        // 8. Radial 4-side adaptive placement (Top / Bottom / Left / Right)
+        use crate::radial_menu::{RadialAction, RadialMenuState, RadialSide};
+        let side_top = RadialMenuState::pick_side((1280, 1250, 1210, 1180, 1350, 1320), wa, 1.25, false);
+        assert_eq!(side_top, RadialSide::Top, "Taskbar middle pet -> Top");
+        let side_top_occ = RadialMenuState::pick_side((1280, 1250, 1210, 1180, 1350, 1320), wa, 1.25, true);
+        assert!(matches!(side_top_occ, RadialSide::Left | RadialSide::Right), "Taskbar pet with top occupied -> Left/Right");
+        let side_bottom = RadialMenuState::pick_side((1280, 70, 1210, 10, 1350, 130), wa, 1.25, false);
+        assert_eq!(side_bottom, RadialSide::Bottom, "Top-edge pet -> Bottom");
+        let side_left = RadialMenuState::pick_side((2510, 700, 2450, 630, 2560, 770), wa, 1.25, false);
+        assert_eq!(side_left, RadialSide::Left, "Right-edge pet -> Left");
+        let side_right = RadialMenuState::pick_side((50, 700, 0, 630, 110, 770), wa, 1.25, false);
+        assert_eq!(side_right, RadialSide::Right, "Left-edge pet -> Right");
+
+        // Render pet + radial menu at full open progress with hovered tooltip & dump composite PNG
+        comp.bubbles.clear();
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        let mut rad = RadialMenuState::default();
+        rad.progress = 1.0;
+        rad.hovered_action = Some(RadialAction::ToggleMonitor);
+        let mut rad_surf = LayeredSurface::new(&d2d, 260, 260).expect("rad_surf");
+        let bounds = comp.pet_screen_bounds();
+        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false).expect("radial render");
+        assert_eq!(rad.hits.len(), 3, "Radial menu must have 3 clickable buttons");
+        let _ = rad_surf.end_draw_to_dib();
+        save_composite_radial_png(
+            &dump_dir.join("verify_radial_top.png"),
+            &surf,
+            comp.win_x,
+            comp.win_y,
+            &rad_surf,
+            rad.win_x,
+            rad.win_y,
+        );
+    }
+
+    fn write_rgba_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
+        if let Ok(file) = std::fs::File::create(path) {
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            if let Ok(mut writer) = enc.write_header() {
+                let _ = writer.write_image_data(rgba);
+            }
+        }
+    }
+
+    fn save_pbgra_png(path: &std::path::Path, surf: &LayeredSurface) {
+        let w = surf.width as u32;
+        let h = surf.height as u32;
+        let pbgra = surf.copy_bgra_bytes();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            let b = pbgra[i * 4] as f32;
+            let g = pbgra[i * 4 + 1] as f32;
+            let r = pbgra[i * 4 + 2] as f32;
+            let a = pbgra[i * 4 + 3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            rgba[i * 4] = (r + 22.0 * inv).clamp(0.0, 255.0) as u8;
+            rgba[i * 4 + 1] = (g + 27.0 * inv).clamp(0.0, 255.0) as u8;
+            rgba[i * 4 + 2] = (b + 38.0 * inv).clamp(0.0, 255.0) as u8;
+            rgba[i * 4 + 3] = 255;
+        }
+        write_rgba_png(path, w, h, &rgba);
+    }
+
+    fn save_composite_radial_png(
+        path: &std::path::Path,
+        main_surf: &LayeredSurface,
+        mx: i32,
+        my: i32,
+        rad_surf: &LayeredSurface,
+        rx: i32,
+        ry: i32,
+    ) {
+        let w = rad_surf.width as i32;
+        let h = rad_surf.height as i32;
+        let mp = main_surf.copy_bgra_bytes();
+        let rp = rad_surf.copy_bgra_bytes();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let mut r = 22.0f32;
+                let mut g = 27.0f32;
+                let mut b = 38.0f32;
+                // Underlay main pet window
+                let sx = rx + x - mx;
+                let sy = ry + y - my;
+                if sx >= 0 && sx < main_surf.width && sy >= 0 && sy < main_surf.height {
+                    let mi = ((sy * main_surf.width + sx) * 4) as usize;
+                    let ma = mp[mi + 3] as f32 / 255.0;
+                    r = mp[mi + 2] as f32 + r * (1.0 - ma);
+                    g = mp[mi + 1] as f32 + g * (1.0 - ma);
+                    b = mp[mi] as f32 + b * (1.0 - ma);
+                }
+                // Overlay radial buttons
+                let ri = ((y * w + x) * 4) as usize;
+                let ra = rp[ri + 3] as f32 / 255.0;
+                r = rp[ri + 2] as f32 + r * (1.0 - ra);
+                g = rp[ri + 1] as f32 + g * (1.0 - ra);
+                b = rp[ri] as f32 + b * (1.0 - ra);
+                let oi = ((y * w + x) * 4) as usize;
+                rgba[oi] = r.clamp(0.0, 255.0) as u8;
+                rgba[oi + 1] = g.clamp(0.0, 255.0) as u8;
+                rgba[oi + 2] = b.clamp(0.0, 255.0) as u8;
+                rgba[oi + 3] = 255;
+            }
+        }
+        write_rgba_png(path, w as u32, h as u32, &rgba);
     }
 }
