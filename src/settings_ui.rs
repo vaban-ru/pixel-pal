@@ -1265,16 +1265,14 @@ impl SettingsWindow {
         render_skin(&mut self.studio_stage, comp, &st);
         let rgba = self.studio_stage.to_rgba_scaled(200, 184);
         let img = ColorImage::from_rgba_unmultiplied([200, 184], &rgba);
-        match self.studio_tex {
-            Some(ref mut h) => h.set(img, TextureOptions::NEAREST),
-            None => {
-                self.studio_tex = Some(self.ctx.load_texture(
-                    "studio_preview",
-                    img,
-                    TextureOptions::NEAREST,
-                ));
-            }
-        }
+        // NOTE: egui_software_backend hashes only TextureId (not pixel content) for cached primitives,
+        // so mutating an existing handle via `.set()` leaves the cached quad stale!
+        // Replacing the TextureHandle allocates a fresh TextureId and drops/frees the previous one on the same frame.
+        self.studio_tex = Some(self.ctx.load_texture(
+            "studio_preview",
+            img,
+            TextureOptions::NEAREST,
+        ));
     }
 
     fn render_frame(&mut self) {
