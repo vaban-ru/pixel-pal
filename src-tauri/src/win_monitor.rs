@@ -386,7 +386,6 @@ fn build_app_match_tokens(primary_id: &str, app_name: &str) -> (Vec<String>, Vec
         ("teams", &["ms-teams", "teams"]),
         ("steam", &["steam", "steamwebhelper"]),
         ("spotify", &["spotify"]),
-        ("claude", &["claude"]),
         ("antigravity", &["antigravity"]),
         ("cursor", &["cursor"]),
         ("vscode", &["code"]),

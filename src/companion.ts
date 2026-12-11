@@ -3263,8 +3263,7 @@ async function init() {
       titleLower.includes("chatgpt") ||
       titleLower.includes("perplexity") ||
       titleLower.includes("deepseek") ||
-      titleLower.includes("gemini") ||
-      (appLower.includes("claude") && !titleLower.includes("code"));
+      titleLower.includes("gemini");
     if (isAiChat && activityState.appName !== prevApp) {
       sayReaction({
         key: "ai_chat_app",

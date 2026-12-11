@@ -5,13 +5,14 @@ import type { AppSettings } from "./types";
 
 // ---------- types ----------
 
-type Tool = "brush" | "line" | "arrow" | "fill" | "pixelate" | "text";
+type Tool = "brush" | "line" | "arrow" | "rect" | "fill" | "pixelate" | "text";
 type Pt = { x: number; y: number };
 type Rect = { x: number; y: number; w: number; h: number };
 
 type Annotation =
   | { kind: "brush"; color: string; width: number; points: Pt[] }
   | { kind: "line" | "arrow"; color: string; width: number; a: Pt; b: Pt }
+  | { kind: "rect"; color: string; width: number; a: Pt; b: Pt }
   | { kind: "fill"; color: string; a: Pt; b: Pt }
   | { kind: "pixelate"; block: number; a: Pt; b: Pt }
   | { kind: "text"; color: string; size: number; at: Pt; text: string };
@@ -182,6 +183,12 @@ function textAt_hit(p: Pt): number {
   return -1;
 }
 
+/** Makes the a→b box a square (Shift held). */
+function squareFrom(a: Pt, b: Pt): Pt {
+  const side = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+  return { x: a.x + Math.sign(b.x - a.x || 1) * side, y: a.y + Math.sign(b.y - a.y || 1) * side };
+}
+
 /** Snaps b to 15° steps around a (Shift held). */
 function snapAngle(a: Pt, b: Pt): Pt {
   const dx = b.x - a.x;
@@ -301,6 +308,14 @@ function drawAnnotation(c: CanvasRenderingContext2D, a: Annotation) {
       c.lineTo(a.b.x - Math.cos(ang) * shorten, a.b.y - Math.sin(ang) * shorten);
       c.stroke();
       if (a.kind === "arrow") drawArrowHead(c, a.a, a.b, a.width);
+      break;
+    }
+    case "rect": {
+      const r = rectFrom(a.a, a.b);
+      c.strokeStyle = a.color;
+      c.lineWidth = a.width;
+      c.lineJoin = "miter";
+      c.strokeRect(r.x, r.y, r.w, r.h);
       break;
     }
     case "fill": {
@@ -456,6 +471,7 @@ function applyLabels() {
     brush: t.shotToolBrush,
     line: t.shotToolLine,
     arrow: t.shotToolArrow,
+    rect: t.shotToolRect,
     fill: t.shotToolFill,
     pixelate: t.shotToolPixelate,
     text: t.shotToolText,
@@ -691,6 +707,8 @@ function newAnnotation(t: Exclude<Tool, "text">, p: Pt): Annotation {
     case "line":
     case "arrow":
       return { kind: t, color, width: strokeWidth(), a: p, b: p };
+    case "rect":
+      return { kind: "rect", color, width: strokeWidth(), a: p, b: p };
     case "fill":
       return { kind: "fill", color, a: p, b: p };
     case "pixelate":
@@ -738,6 +756,7 @@ canvas.addEventListener("pointermove", (e) => {
       const a = drag.ann;
       if (a.kind === "brush") a.points.push(p);
       else if (a.kind === "line" || a.kind === "arrow") a.b = e.shiftKey ? snapAngle(a.a, p) : p;
+      else if (a.kind === "rect") a.b = e.shiftKey ? squareFrom(a.a, p) : p;
       else if (a.kind === "fill" || a.kind === "pixelate") a.b = p;
       break;
     }
@@ -769,7 +788,11 @@ function endDrag(e: PointerEvent) {
   } else if (d.mode === "draw") {
     const a = d.ann;
     const tiny =
-      (a.kind === "line" || a.kind === "arrow" || a.kind === "fill" || a.kind === "pixelate") &&
+      (a.kind === "line" ||
+        a.kind === "arrow" ||
+        a.kind === "rect" ||
+        a.kind === "fill" ||
+        a.kind === "pixelate") &&
       Math.hypot(a.b.x - a.a.x, a.b.y - a.a.y) < 3;
     if (!tiny) annotations.push(a);
   }
@@ -865,6 +888,7 @@ const TOOL_KEYS: Record<string, Tool> = {
   KeyB: "brush",
   KeyL: "line",
   KeyA: "arrow",
+  KeyF: "rect",
   KeyR: "fill",
   KeyP: "pixelate",
   KeyT: "text",

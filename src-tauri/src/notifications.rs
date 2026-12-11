@@ -92,9 +92,6 @@ fn clean_app_name(raw: &str) -> String {
     if lower.contains("spotify") {
         return "Spotify".to_string();
     }
-    if lower.contains("claude") {
-        return "Claude".to_string();
-    }
     if lower.contains("antigravity") {
         return "Antigravity".to_string();
     }

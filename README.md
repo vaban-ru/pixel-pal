@@ -25,7 +25,7 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ### It reacts to what you're doing
 
-- **Coding with AI** (Cursor, Claude Code, Codex, Windsurf and others): puts on neon shades, brews coffee and makes dry remarks about your prompts.
+- **Coding with AI** (Cursor, Codex, Windsurf and others): puts on neon shades, brews coffee and makes dry remarks about your prompts.
 - **Typing:** pulls out a little keyboard and taps along with you.
 - **Music:** puts on headphones and bounces to the beat. Hover over it to get a mini player with play, pause and track switching.
 - **Calls** in Discord, Zoom, Google Meet, Teams, Telegram: puts on a headset and stays quiet until you hang up.
@@ -76,7 +76,7 @@ Pixel Pal comes with 5 characters: **Clawd**, **Robo-cube**, **Cyber Octopus**, 
 Want your own character, pet, game hero or mascot? An AI chatbot can draw one for you:
 
 1. Open the settings (right-click the pet → **Settings**, or click the tray icon) and go to **Skins & Prompt**.
-2. Click **Copy Prompt** and paste it into ChatGPT, Claude or Gemini, together with a description or a picture of your character.
+2. Click **Copy Prompt** and paste it into ChatGPT, Gemini or another AI chatbot, together with a description or a picture of your character.
 3. Paste the answer back into Pixel Pal. You'll see an animated preview right away.
 4. Click **Save & Apply**. To share a character with friends, click **↓** on its card and send them the file.
 

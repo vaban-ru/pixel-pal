@@ -749,7 +749,6 @@ fn is_vibecoding_app(app: &str, title: &str) -> bool {
         "antigravity",
         "cursor",
         "windsurf",
-        "claude",
         "codex",
         "opencode",
         "kiro",
@@ -762,7 +761,6 @@ fn is_vibecoding_app(app: &str, title: &str) -> bool {
     }
     const TITLE_KEYWORDS: &[&str] = &[
         "antigravity",
-        "claude code",
         "codex",
         "opencode",
         "aider",
