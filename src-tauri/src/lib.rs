@@ -30,6 +30,7 @@ use windows::Win32::UI::Shell::{
 /// Clickable overlay rectangles (bubble / hub / mini player) in window-relative
 /// coordinates [left, top, right, bottom], each 0..1. Reported by the frontend.
 static OVERLAY_RECTS: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
+static SETTINGS_OPENING: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     settings: Arc<Mutex<AppSettings>>,
@@ -37,6 +38,7 @@ struct AppState {
     bubble_visible: Arc<AtomicBool>,
     is_dragging: Arc<AtomicBool>,
     sys_monitor_preview: Arc<AtomicBool>,
+    sys_monitor_force: Arc<AtomicBool>,
     tray_sys_monitor: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     pending_settings_tab: Mutex<Option<String>>,
 }
@@ -104,6 +106,13 @@ fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
         *pending = clean_tab;
     }
 
+    if SETTINGS_OPENING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
     // On Windows WebView2, calling WebviewWindowBuilder::build() synchronously inside a command
     // or tray callback deadlocks initialization and leaves a blank white window.
     // Always spawn a background thread to create the window.
@@ -113,6 +122,7 @@ fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
+            SETTINGS_OPENING.store(false, Ordering::Release);
             return;
         }
 
@@ -140,6 +150,7 @@ fn show_settings_window(app: &AppHandle, tab: Option<&str>) {
             });
             let _ = win.set_focus();
         }
+        SETTINGS_OPENING.store(false, Ordering::Release);
     });
 }
 
@@ -166,9 +177,14 @@ fn update_settings(
     updated.sys_monitor_interval_sec = updated.sys_monitor_interval_sec.clamp(1, 5);
 
     storage::save_settings(&app, &updated)?;
-    {
+    let prev_mon_enabled = {
         let mut guard = state.settings.lock().unwrap();
+        let prev = guard.sys_monitor_enabled;
         *guard = updated.clone();
+        prev
+    };
+    if updated.sys_monitor_enabled && !prev_mon_enabled {
+        state.sys_monitor_force.store(true, Ordering::Relaxed);
     }
     if let Ok(tray_item) = state.tray_sys_monitor.lock() {
         if let Some(item) = tray_item.as_ref() {
@@ -411,6 +427,7 @@ fn shot_get_start() -> Option<screenshot::ShotStartPayload> {
 
 #[tauri::command]
 fn shot_ready(app: AppHandle) {
+    screenshot::clear_capture();
     if let Some(w) = app.get_webview_window(screenshot::SHOT_WINDOW) {
         let _ = w.show();
         let _ = w.set_always_on_top(true);
@@ -433,8 +450,9 @@ fn raw_png(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
 #[tauri::command]
 fn shot_copy(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let png = raw_png(&request)?;
+    // Use the long-lived "main" window as clipboard owner since "shot" is destroyed immediately after.
     let owner = app
-        .get_webview_window(screenshot::SHOT_WINDOW)
+        .get_webview_window("main")
         .and_then(|w| w.hwnd().ok())
         .map(|h| windows::Win32::Foundation::HWND(h.0 as _));
     screenshot::copy_png_to_clipboard(&png, owner)?;
@@ -533,6 +551,9 @@ fn list_local_drives() -> Vec<String> {
 #[tauri::command]
 fn set_sys_monitor_preview(state: State<'_, AppState>, active: bool) {
     state.sys_monitor_preview.store(active, Ordering::Relaxed);
+    if active {
+        state.sys_monitor_force.store(true, Ordering::Relaxed);
+    }
 }
 
 fn spawn_system_monitor(
@@ -813,6 +834,7 @@ pub fn run() {
     let bubble_visible = Arc::new(AtomicBool::new(false));
     let is_dragging = Arc::new(AtomicBool::new(false));
     let sys_monitor_preview = Arc::new(AtomicBool::new(false));
+    let sys_monitor_force = Arc::new(AtomicBool::new(false));
 
     let setup_settings = settings.clone();
     let setup_loaded = settings_loaded.clone();
@@ -820,6 +842,7 @@ pub fn run() {
     let setup_bubble = bubble_visible.clone();
     let setup_dragging = is_dragging.clone();
     let setup_preview = sys_monitor_preview.clone();
+    let setup_force = sys_monitor_force.clone();
 
     tauri::Builder::default()
         .plugin(
@@ -838,6 +861,7 @@ pub fn run() {
             bubble_visible,
             is_dragging,
             sys_monitor_preview,
+            sys_monitor_force,
             tray_sys_monitor: Mutex::new(None),
             pending_settings_tab: Mutex::new(None),
         })
@@ -958,12 +982,19 @@ pub fn run() {
                 handle.clone(),
                 setup_settings.clone(),
                 setup_preview,
+                setup_force,
             );
             audio_beat::spawn_audio_beat_monitor(handle.clone(), setup_settings.clone());
             watcher::spawn_watcher(handle.clone(), setup_settings.clone());
             notifications::spawn_notification_watcher(handle.clone(), setup_settings);
-            if std::env::args().any(|a| a == "--settings") {
-                show_settings_window(&handle, None);
+            for arg in std::env::args().skip(1) {
+                if arg == "--settings" {
+                    show_settings_window(&handle, None);
+                    break;
+                } else if let Some(tab) = arg.strip_prefix("--settings=") {
+                    show_settings_window(&handle, Some(tab));
+                    break;
+                }
             }
 
             Ok(())

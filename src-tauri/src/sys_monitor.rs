@@ -342,16 +342,28 @@ impl PdhSession {
                 return Vec::new();
             }
             let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
-            let cap = (buf_size as usize + elem_size - 1) / elem_size + 4;
+            let mut cap = (buf_size as usize + elem_size - 1) / elem_size + 16;
             let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![std::mem::zeroed(); cap];
             buf_size = (buf.len() * elem_size) as u32;
-            let status2 = PdhGetFormattedCounterArrayW(
+            let mut status2 = PdhGetFormattedCounterArrayW(
                 c,
                 PDH_FMT_DOUBLE,
                 &mut buf_size,
                 &mut item_count,
                 Some(buf.as_mut_ptr()),
             );
+            if status2 == PDH_MORE_DATA && buf_size > 0 {
+                cap = (buf_size as usize + elem_size - 1) / elem_size + 16;
+                buf = vec![std::mem::zeroed(); cap];
+                buf_size = (buf.len() * elem_size) as u32;
+                status2 = PdhGetFormattedCounterArrayW(
+                    c,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    Some(buf.as_mut_ptr()),
+                );
+            }
             if status2 != 0 {
                 return Vec::new();
             }
@@ -565,6 +577,7 @@ pub fn spawn_sys_metrics_monitor(
     app: AppHandle,
     settings: Arc<Mutex<AppSettings>>,
     preview_active: Arc<AtomicBool>,
+    force_emit: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let mut sampler: Option<SamplerState> = None;
@@ -586,12 +599,14 @@ pub fn spawn_sys_metrics_monitor(
                 if sampler.is_some() {
                     sampler = None;
                 }
+                force_emit.store(false, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
 
             if sampler.is_none() {
                 // Initialize baseline counters, wait briefly so first delta is real
+                force_emit.store(false, Ordering::Relaxed);
                 sampler = Some(SamplerState::new());
                 std::thread::sleep(Duration::from_millis(300));
                 if let Some(st) = sampler.as_mut() {
@@ -604,7 +619,8 @@ pub fn spawn_sys_metrics_monitor(
             }
 
             let now = Instant::now();
-            if now >= next_emit || disk_letter != last_disk {
+            let forced = force_emit.swap(false, Ordering::Relaxed);
+            if now >= next_emit || disk_letter != last_disk || forced {
                 if let Some(st) = sampler.as_mut() {
                     let payload = st.sample(&disk_letter);
                     let _ = app.emit("sys-metrics", &payload);

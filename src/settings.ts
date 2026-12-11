@@ -78,6 +78,9 @@ function applyUiLanguage() {
     }
   });
   updateThemeLabel();
+  if (updateStatusEl && !pendingUpdateUrl && appVersion) {
+    updateStatusEl.textContent = `${String(s.updatesVersionLabel)}: v${appVersion}`;
+  }
 }
 
 // Theme switcher (matches Vaban VPN Panel: system -> dark -> light)
@@ -158,7 +161,9 @@ function switchToTab(tabId: string) {
   target.classList.add("active");
   syncMonitorPreviewState();
   syncPreviewLoop();
-  if (tabId === "achievements") {
+  if (tabId === "skins") {
+    renderSkinGrid();
+  } else if (tabId === "achievements") {
     renderAchievementsGrid();
   } else if (tabId === "monitor") {
     renderMonitorPreview();
@@ -342,8 +347,11 @@ function syncFormFromSettings() {
 
   syncHotkeyButtons();
 
-  renderSkinGrid();
-  renderAchievementsGrid();
+  if (activeTab === "skins") {
+    renderSkinGrid();
+  } else if (activeTab === "achievements") {
+    renderAchievementsGrid();
+  }
 }
 
 function renderAchievementsGrid() {

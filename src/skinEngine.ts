@@ -51,7 +51,9 @@ function getCachedSpriteBitmap(
   rows: string[],
   palette: Record<string, string>
 ): HTMLCanvasElement | null {
-  if (typeof document === "undefined" || sp.width <= 0 || sp.height <= 0) return null;
+  const fh = rows.length;
+  const fw = rows[0]?.length ?? sp.width;
+  if (typeof document === "undefined" || fw <= 0 || fh <= 0) return null;
   let perFrame = frameBitmapCache.get(sp);
   if (!perFrame) {
     perFrame = new Map();
@@ -61,8 +63,8 @@ function getCachedSpriteBitmap(
   if (existing) return existing;
 
   const off = document.createElement("canvas");
-  off.width = sp.width;
-  off.height = sp.height;
+  off.width = fw;
+  off.height = fh;
   const octx = off.getContext("2d");
   if (!octx) return null;
 
@@ -738,8 +740,8 @@ export function renderSkinToCanvas(
       if (bmp) {
         const sx0 = pxX(rpx - ax);
         const sy0 = pxY(rpy - ay);
-        const sx1 = pxX(rpx + sp.width - ax);
-        const sy1 = pxY(rpy + sp.height - ay);
+        const sx1 = pxX(rpx + bmp.width - ax);
+        const sy1 = pxY(rpy + bmp.height - ay);
         ctx.drawImage(bmp, sx0, sy0, Math.max(1, sx1 - sx0), Math.max(1, sy1 - sy0));
         if (opts?.alpha !== undefined) ctx.globalAlpha = prevAlpha;
         return;

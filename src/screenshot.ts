@@ -1048,6 +1048,7 @@ async function begin(p: ShotStart) {
   await invoke("shot_ready");
   window.focus();
   canvas.focus();
+  requestRender();
 }
 
 void listen<ShotStart>("shot-start", (event) => {

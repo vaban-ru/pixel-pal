@@ -120,6 +120,7 @@ let settings: AppSettings = {
 
 let activeSkin: SkinJson | null = null;
 let loadedSkinId = "";
+let skinLoadSeq = 0;
 let mainWindowVisible = true;
 let animTimerId: number | null = null;
 let animRafId: number | null = null;
@@ -486,6 +487,8 @@ async function updateOverlayPlacement() {
     pixelHubEl.style.maxWidth = `${maxVisibleHubCssW}px`;
 
     const shiftCss = computeShiftPx(winW * 0.48);
+    const monWPhys = Math.max(winW * 0.48, (sysMonitorEl.offsetWidth || 196) * dpr);
+    const monShiftCss = computeShiftPx(monWPhys);
     const rawHubCssW =
       settings.hubWidth ||
       pixelHubEl.offsetWidth ||
@@ -497,8 +500,8 @@ async function updateOverlayPlacement() {
     bubbleEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
     miniPlayerEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
-    sysMonitorEl.style.setProperty("--bubble-shift-x", `${shiftCss}px`);
-    sysMonitorEl.style.setProperty("--tail-shift-x", `${shiftCss}px`);
+    sysMonitorEl.style.setProperty("--bubble-shift-x", `${monShiftCss}px`);
+    sysMonitorEl.style.setProperty("--tail-shift-x", `${monShiftCss}px`);
     pixelHubEl.style.setProperty("--hub-shift-x", `${hubShiftCss}px`);
     pixelHubEl.style.setProperty("--hub-tail-shift-x", `${hubShiftCss}px`);
 
@@ -1439,8 +1442,11 @@ function applySettings(next: AppSettings) {
 }
 
 async function refreshSkins() {
+  const seq = ++skinLoadSeq;
   const targetId = settings.activeSkinId || "clawd";
-  activeSkin = await loadSkinById(targetId);
+  const nextSkin = await loadSkinById(targetId);
+  if (seq !== skinLoadSeq) return;
+  activeSkin = nextSkin;
   loadedSkinId = targetId;
   syncBubbleVerticalAnchor();
   if (settings.dockToTaskbar) {
@@ -2905,6 +2911,9 @@ async function init() {
     }
 
     // Sleep mode after 90 seconds of inactivity
+    if (mainWindowVisible && !document.hidden && animTimerId === null && animRafId === null) {
+      resumeAnimation();
+    }
     const nowSleeping = idleSec >= 90;
     if (nowSleeping !== sleeping) {
       sleeping = nowSleeping;

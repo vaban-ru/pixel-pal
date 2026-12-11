@@ -1108,6 +1108,7 @@ body {
 }
 
 .monitor-preview-hud .sm-val {
+  min-width: 56px;
   flex-shrink: 0;
   text-align: right;
   white-space: nowrap;
@@ -1116,6 +1117,7 @@ body {
 }
 
 .monitor-preview-hud .sm-val--wide {
+  min-width: 0;
   flex: 1;
   text-align: right;
   overflow: hidden;
@@ -1148,7 +1150,7 @@ body {
   gap: 4px 18px;
 }
 
-@media (max-width: 700px) {
+@media (max-width: 820px) {
   .monitor-metrics-grid {
     grid-template-columns: 1fr;
   }

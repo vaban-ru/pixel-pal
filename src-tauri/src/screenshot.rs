@@ -141,22 +141,27 @@ fn capture_virtual_screen() -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
     }
 }
 
-/// Serves the current capture to the shot window and releases Rust's copy immediately.
+/// Serves the current capture to the shot window.
 pub fn handle_protocol() -> Response<Vec<u8>> {
-    let cap = CURRENT.lock().unwrap().take();
-    match cap {
+    let guard = CURRENT.lock().unwrap();
+    match guard.as_ref() {
         Some(cap) => Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "image/bmp")
             .header("Cache-Control", "no-store")
             .header("Access-Control-Allow-Origin", "*")
-            .body(cap.bmp)
+            .body(cap.bmp.clone())
             .unwrap(),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Vec::new())
             .unwrap(),
     }
+}
+
+/// Releases Rust's raw BMP copy as soon as the frontend has decoded it into the canvas.
+pub fn clear_capture() {
+    *CURRENT.lock().unwrap() = None;
 }
 
 /// Returns the pending shot payload when the lazily-created shot window finishes booting.
@@ -202,6 +207,7 @@ fn start_inner(app: &AppHandle, mode: &str) -> Result<(), String> {
     if main_was_visible {
         if let Some(w) = &main {
             let _ = w.show();
+            let _ = app.emit_to("main", "main-visibility", true);
         }
     }
     let (vx, vy, vw, vh, bmp) = captured?;
@@ -279,12 +285,16 @@ fn start_inner(app: &AppHandle, mode: &str) -> Result<(), String> {
 pub fn finish(app: &AppHandle) {
     *CURRENT.lock().unwrap() = None;
     *PENDING_START.lock().unwrap() = None;
-    *BUSY.lock().unwrap() = false;
     if let Some(w) = app.get_webview_window(SHOT_WINDOW) {
         let _ = w.hide();
+        // Keep BUSY=true until destroy() completes so rapid re-triggers never race the old window.
         std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
             let _ = w.destroy();
+            *BUSY.lock().unwrap() = false;
         });
+    } else {
+        *BUSY.lock().unwrap() = false;
     }
 }
 
