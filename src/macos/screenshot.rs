@@ -3,7 +3,7 @@ use crate::{i18n::Lang, win_monitor::MonitorRect};
 include!("../capture.rs");
 
 thread_local! {static PENDING:std::cell::RefCell<Option<(EventBus,Lang,bool)>>=const{std::cell::RefCell::new(None)};}
-pub fn capture(bus: EventBus, lang: Lang, full: bool) {
+pub fn capture(bus: EventBus, lang: Lang, full: bool, hide_companion: bool) {
     if crate::screenshot_ui::is_open() {
         return;
     }
@@ -17,9 +17,9 @@ pub fn capture(bus: EventBus, lang: Lang, full: bool) {
     }) {
         unsafe {
             extern "C" {
-                fn pal_capture();
+                fn pal_capture(hide_app: bool);
             }
-            pal_capture()
+            pal_capture(hide_companion)
         }
     }
 }

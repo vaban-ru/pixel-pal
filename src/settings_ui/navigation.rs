@@ -52,6 +52,7 @@ const GROUPS: &[(K, &[Page])] = &[
                     K::Rest,
                     K::Escalate,
                     K::Test,
+                    K::SmokeTimer,
                 ],
             },
             Page {
@@ -89,7 +90,7 @@ const GROUPS: &[(K, &[Page])] = &[
                 tab: SettingsTab::Screenshots,
                 icon: NavIcon::Screenshots,
                 key: K::Screenshots,
-                targets: &[K::Region, K::Full, K::Editor],
+                targets: &[K::PrtSc, K::Region, K::Full, K::Editor],
             },
             Page {
                 tab: SettingsTab::Finder,
@@ -138,6 +139,8 @@ const GROUPS: &[(K, &[Page])] = &[
                 targets: &[
                     K::Notify,
                     K::Banner,
+                    K::MuteSysNotif,
+                    K::CustomSound,
                     K::Bubble,
                     K::Grouping,
                     K::Font,
@@ -148,7 +151,7 @@ const GROUPS: &[(K, &[Page])] = &[
                 tab: SettingsTab::Remote,
                 icon: NavIcon::Remote,
                 key: K::Remote,
-                targets: &[K::Pair, K::Mode, K::Audio],
+                targets: &[K::Pair, K::IosPwa, K::Mode, K::Audio],
             },
             Page {
                 tab: SettingsTab::Updates,
@@ -213,6 +216,10 @@ fn normalize(text: &str) -> String {
         .replace(['-', '‑'], " ")
 }
 
+const fn is_windows_only_target(key: K) -> bool {
+    matches!(key, K::PrtSc | K::Banner | K::MuteSysNotif)
+}
+
 fn results(query: &str) -> Vec<(SettingsTab, K)> {
     let query = normalize(query.trim());
     if query.trim().is_empty() {
@@ -223,6 +230,9 @@ fn results(query: &str) -> Vec<(SettingsTab, K)> {
         for page in *pages {
             let section = normalize(page.key.terms());
             for &key in std::iter::once(&page.key).chain(page.targets) {
+                if !cfg!(windows) && is_windows_only_target(key) {
+                    continue;
+                }
                 let terms = normalize(key.terms());
                 let matches = query
                     .split_whitespace()
@@ -261,7 +271,14 @@ fn results(query: &str) -> Vec<(SettingsTab, K)> {
 
 impl SettingsWindow {
     pub(super) fn navigate(&mut self, tab: SettingsTab, target: Option<K>) {
+        let prev = self.tab;
         self.tab = tab;
+        if prev != tab
+            && matches!(prev, SettingsTab::Studio | SettingsTab::Wardrobe)
+        {
+            self.studio_tex = None;
+            self.wardrobe_tex = None;
+        }
         self.search = Search {
             target,
             reset_scroll: true,
@@ -291,7 +308,7 @@ impl SettingsWindow {
                 pal.field_bg
             })
             .stroke(Stroke::new(
-                1.,
+                1.0_f32,
                 if focused { pal.accent } else { pal.border },
             ))
             .corner_radius(10.)
@@ -325,7 +342,7 @@ impl SettingsWindow {
         let submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
         let lens = field.rect.left_center() + Vec2::new(ICON_X - 1., -1.);
-        let stroke = Stroke::new(1.6, if focused { pal.accent } else { pal.ink_muted });
+        let stroke = Stroke::new(1.6_f32, if focused { pal.accent } else { pal.ink_muted });
         ui.painter().circle_stroke(lens, 5., stroke);
         ui.painter()
             .line_segment([lens + Vec2::splat(3.6), lens + Vec2::splat(7.)], stroke);
@@ -346,7 +363,7 @@ impl SettingsWindow {
                 let d = Vec2::new(4., y);
                 ui.painter().line_segment(
                     [center - d, center + d],
-                    Stroke::new(1.6, pal.ink_secondary),
+                    Stroke::new(1.6_f32, pal.ink_secondary),
                 );
             }
             if clear.clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -476,7 +493,7 @@ impl SettingsWindow {
                             p.rect_stroke(
                                 rect.shrink(0.5),
                                 CornerRadius::same(18),
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, border_alpha)),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(r, g, b, border_alpha)),
                                 StrokeKind::Inside,
                             );
                         }
@@ -562,5 +579,17 @@ mod tests {
         }
         assert!(results("   ").is_empty());
         assert!(results("no_such_setting").is_empty());
+        assert!(is_windows_only_target(K::PrtSc));
+        assert!(is_windows_only_target(K::Banner));
+        assert!(is_windows_only_target(K::MuteSysNotif));
+        assert!(!is_windows_only_target(K::Region));
+        if cfg!(windows) {
+            assert!(results("printscreen").iter().any(|&(_, k)| k == K::PrtSc));
+            assert!(results("toast").iter().any(|&(_, k)| k == K::Banner));
+        } else {
+            assert!(!results("printscreen").iter().any(|&(_, k)| k == K::PrtSc));
+            assert!(!results("toast").iter().any(|&(_, k)| k == K::Banner));
+            assert!(!results("mute system").iter().any(|&(_, k)| k == K::MuteSysNotif));
+        }
     }
 }

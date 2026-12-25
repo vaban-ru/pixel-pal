@@ -34,7 +34,7 @@ pub fn pick<'a>(list: &'a [&'a str]) -> &'a str {
     list[idx]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     Ru,
     En,
@@ -809,7 +809,7 @@ pub fn mac_text(lang: Lang, key: &str) -> &'static str {
         "banners" => tr(lang, "Разреши Pixel Pal доступ в разделе «Универсальный доступ». Питомец читает текст видимых баннеров и может показывать его на подключённом Android.", "Allow Pixel Pal in Accessibility. The pet reads visible banner text and can show it on the paired Android display."),
         "audio" => tr(lang, "Для эквалайзера разреши запись системного звука. Звук анализируется локально и не сохраняется.", "Allow system audio capture for the equalizer. Audio is analyzed locally and never saved."),
         "react" => tr(lang, "Реагировать на баннеры уведомлений", "React to notification banners"),
-        "keyboard" => tr(lang, "Клавиатура ↗", "Keyboard ↗"),
+        "keyboard" => tr(lang, "Клавиатура →", "Keyboard →"),
         "keys" => tr(lang, "Если сочетание занято, проверь системные сочетания клавиш.", "Check system keyboard shortcuts if a combination is taken."),
         "login" => tr(lang, "Запускать при входе в систему", "Start at login"),
         "dock" => tr(lang, "Стоять над Dock", "Stand above the Dock"),

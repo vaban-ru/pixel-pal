@@ -132,6 +132,8 @@ fun ConnectScreen(
                     "invalid_credentials" -> tr(lang, "Неверный 6-значный код или устройство было отвязано.", "Invalid 6-digit PIN or device was unpaired.")
                     "unpaired" -> tr(lang, "Устройство отвязано на ПК. Подключитесь заново.", "Unpaired on PC. Please pair again.")
                     "replaced" -> tr(lang, "Подключилось другое устройство.", "Replaced by another device.")
+                    "disabled" -> tr(lang, "Внешний экран отключён в настройках Pixel Pal на ПК.", "External display is disabled in Pixel Pal settings on PC.")
+                    "locked" -> tr(lang, "Слишком много неверных попыток ввода кода. Подождите минуту и проверьте новый код на ПК.", "Too many failed PIN attempts. Wait a minute and check the new PIN on PC.")
                     "invalid_qr" -> tr(lang, "QR-код не от Pixel Pal.", "Not a valid Pixel Pal QR code.")
                     else -> statusMessage ?: tr(lang, "Подключение…", "Connecting…")
                 }

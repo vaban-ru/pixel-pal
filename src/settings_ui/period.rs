@@ -138,11 +138,9 @@ impl Filter {
                 if chip(ui, p, "‹", false)
                     .on_hover_text(tr(l, "Предыдущий период", "Previous period"))
                     .clicked()
-                {
-                    if self.bounds(now).is_some_and(|(a, _)| a.year() > 1) {
+                    && self.bounds(now).is_some_and(|(a, _)| a.year() > 1) {
                         self.offset += 1;
                     }
-                }
                 if let Some((a, b)) = self.bounds(now) {
                     ui.label(format!(
                         "{} – {}",

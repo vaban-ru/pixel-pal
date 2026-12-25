@@ -128,6 +128,11 @@ pub fn register_startup(hwnd: ShortcutWindow, s: &mut crate::storage::AppSetting
     fallback
 }
 
+#[cfg(not(windows))]
+fn is_prtsc_ll_fallback(_id: i32) -> bool {
+    false
+}
+
 /// Bind configured shortcuts that another program held earlier. A key such as
 /// PrintScreen can become free while Pixel Pal is already running.
 pub fn retry_missing(hwnd: ShortcutWindow, s: &crate::storage::AppSettings) {
@@ -139,7 +144,7 @@ pub fn retry_missing(hwnd: ShortcutWindow, s: &crate::storage::AppSettings) {
     ];
     let slots = (crate::clip_slots::MENU..=crate::clip_slots::LAST).map(|id| (id, s.clip_slots.get(id)));
     for (id, combo) in core.into_iter().map(|(id, combo)| (id, combo.as_str())).chain(slots) {
-        if !combo.is_empty() && !registered(id) {
+        if !combo.is_empty() && (!registered(id) || is_prtsc_ll_fallback(id)) {
             bind_shortcut(hwnd, id, combo);
         }
     }

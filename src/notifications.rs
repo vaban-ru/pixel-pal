@@ -33,16 +33,27 @@ fn wpn_db_path() -> Option<PathBuf> {
     }
 }
 
-fn db_mtime(db_path: &PathBuf) -> Option<SystemTime> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DbSignature {
+    db_mtime: Option<SystemTime>,
+    db_len: u64,
+    wal_mtime: Option<SystemTime>,
+    wal_len: u64,
+}
+
+fn db_signature(db_path: &PathBuf) -> Option<DbSignature> {
     let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-    let m1 = std::fs::metadata(db_path).ok().and_then(|m| m.modified().ok());
-    let m2 = std::fs::metadata(&wal).ok().and_then(|m| m.modified().ok());
-    match (m1, m2) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    let m1 = std::fs::metadata(db_path).ok();
+    let m2 = std::fs::metadata(&wal).ok();
+    if m1.is_none() && m2.is_none() {
+        return None;
     }
+    Some(DbSignature {
+        db_mtime: m1.as_ref().and_then(|m| m.modified().ok()),
+        db_len: m1.as_ref().map(|m| m.len()).unwrap_or(0),
+        wal_mtime: m2.as_ref().and_then(|m| m.modified().ok()),
+        wal_len: m2.as_ref().map(|m| m.len()).unwrap_or(0),
+    })
 }
 
 fn open_wpn_readonly(db_path: &PathBuf) -> Result<Connection, rusqlite::Error> {
@@ -51,10 +62,13 @@ fn open_wpn_readonly(db_path: &PathBuf) -> Result<Connection, rusqlite::Error> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.busy_timeout(Duration::from_millis(250));
+    let _ = conn.execute_batch(
+        "PRAGMA cache_size = -64; PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;",
+    );
     Ok(conn)
 }
 
-fn clean_app_name(raw: &str) -> String {
+fn clean_app_name(raw: &str, is_en: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Windows".to_string();
@@ -82,7 +96,7 @@ fn clean_app_name(raw: &str) -> String {
         return "WhatsApp".to_string();
     }
     if lower.contains("outlook") || lower.contains("windowscommunicationsapps") {
-        return "Почта".to_string();
+        return if is_en { "Mail" } else { "Почта" }.to_string();
     }
     if lower.contains("teams") {
         return "Teams".to_string();
@@ -100,7 +114,7 @@ fn clean_app_name(raw: &str) -> String {
         return "Cursor".to_string();
     }
     if lower.contains("screensketch") {
-        return "Ножницы".to_string();
+        return if is_en { "Snipping Tool" } else { "Ножницы" }.to_string();
     }
     if lower.contains("lightshot") {
         return "Lightshot".to_string();
@@ -135,11 +149,11 @@ fn clean_app_name(raw: &str) -> String {
         .trim();
 
     if last_part.is_empty() {
-        "Система".to_string()
+        if is_en { "System" } else { "Система" }.to_string()
     } else {
         let mut chars = last_part.chars();
         match chars.next() {
-            None => "Система".to_string(),
+            None => if is_en { "System" } else { "Система" }.to_string(),
             Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         }
     }
@@ -214,20 +228,19 @@ fn parse_toast_xml(payload: &[u8]) -> ParsedToast {
     }
 }
 
-fn get_max_id(db_path: &PathBuf) -> i64 {
-    let Ok(conn) = open_wpn_readonly(db_path) else {
-        return 0;
-    };
+fn get_max_id(db_path: &PathBuf) -> Result<i64, rusqlite::Error> {
+    let conn = open_wpn_readonly(db_path)?;
     conn.query_row("SELECT COALESCE(MAX(Id), 0) FROM Notification", [], |row| {
         row.get::<_, i64>(0)
     })
-    .unwrap_or(0)
 }
 
-fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<(WinNotification, String)> {
-    let Ok(conn) = open_wpn_readonly(db_path) else {
-        return Vec::new();
-    };
+fn fetch_new_notifications(
+    db_path: &PathBuf,
+    last_id: i64,
+    is_en: bool,
+) -> Result<(Vec<(WinNotification, String)>, i64), rusqlite::Error> {
+    let conn = open_wpn_readonly(db_path)?;
     let sql = "
         SELECT n.Id, COALESCE(h.PrimaryId, ''), n.Payload
         FROM Notification n
@@ -236,95 +249,132 @@ fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<(WinNotificat
         ORDER BY n.Id ASC
         LIMIT 20
     ";
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([last_id], |row| {
-        let id: i64 = row.get(0)?;
-        let primary_id: String = row.get(1)?;
-        let payload: Option<Vec<u8>> = row.get(2)?;
-        Ok((id, primary_id, payload))
-    }) else {
-        return Vec::new();
-    };
+    let mut stmt = conn.prepare(sql)?;
 
+    let mut cursor = last_id;
     let mut out = Vec::new();
-    for item in rows.flatten() {
-        let (id, primary_id, payload_opt) = item;
-        let Some(payload) = payload_opt else {
-            continue;
-        };
-        let ParsedToast {
-            mut title,
-            body,
-            launch_args,
-            activation_type,
-        } = parse_toast_xml(&payload);
-        if title.is_empty() && body.is_empty() {
-            continue;
-        }
-        // Classic Win32 tray balloons get an auto-generated PrimaryId like "NotifyIconGeneratedAumid_12345"
-        // while the real app name is in the first <text> line (title)!
-        let app_name = if primary_id.to_lowercase().contains("notifyicongeneratedaumid") {
-            if !title.is_empty() && !body.is_empty() && title.chars().count() <= 32 {
-                let promoted = title.clone();
-                title.clear();
-                promoted
-            } else {
-                "Windows".to_string()
+    for _batch in 0..10 {
+        let rows = stmt.query_map([cursor], |row| {
+            let id: i64 = row.get(0)?;
+            let primary_id: String = row.get(1)?;
+            let payload: Option<Vec<u8>> = row.get(2)?;
+            Ok((id, primary_id, payload))
+        })?;
+
+        let mut row_count = 0usize;
+        for row_res in rows {
+            let (id, primary_id, payload_opt) = row_res?;
+            row_count += 1;
+            if id > cursor {
+                cursor = id;
             }
-        } else {
-            clean_app_name(&primary_id)
-        };
-        out.push((
-            WinNotification {
-                id,
-                app_name,
-                primary_id: primary_id.clone(),
-                title,
+            let Some(payload) = payload_opt else {
+                continue;
+            };
+            let ParsedToast {
+                mut title,
                 body,
                 launch_args,
                 activation_type,
-            },
-            primary_id,
-        ));
+            } = parse_toast_xml(&payload);
+            if title.is_empty() && body.is_empty() {
+                continue;
+            }
+            // Classic Win32 tray balloons get an auto-generated PrimaryId like "NotifyIconGeneratedAumid_12345"
+            // while the real app name is in the first <text> line (title)!
+            let app_name = if primary_id.to_lowercase().contains("notifyicongeneratedaumid") {
+                if !title.is_empty() && !body.is_empty() && title.chars().count() <= 32 {
+                    let promoted = title.clone();
+                    title.clear();
+                    promoted
+                } else {
+                    "Windows".to_string()
+                }
+            } else {
+                clean_app_name(&primary_id, is_en)
+            };
+            out.push((
+                WinNotification {
+                    id,
+                    app_name,
+                    primary_id: primary_id.clone(),
+                    title,
+                    body,
+                    launch_args,
+                    activation_type,
+                },
+                primary_id,
+            ));
+        }
+        if row_count < 20 {
+            break;
+        }
     }
-    out
+    Ok((out, cursor))
 }
 
 pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
-    std::thread::spawn(move || {
-        let Some(db_path) = wpn_db_path() else {
-            return;
-        };
-        let mut last_id = get_max_id(&db_path);
-        let mut last_mtime = db_mtime(&db_path);
+    let _ = std::thread::Builder::new()
+        .name("win-notifs".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut db_path: Option<PathBuf> = None;
+            let mut last_id: Option<i64> = None;
+            let mut last_sig: Option<DbSignature> = None;
 
-        loop {
-            std::thread::sleep(Duration::from_millis(700));
-            let current_mtime = db_mtime(&db_path);
-            if current_mtime == last_mtime {
-                continue;
-            }
-            last_mtime = current_mtime;
+            loop {
+                let (enabled, replace_toasts, is_en) = settings
+                    .lock()
+                    .map(|s| (s.notifications_enabled, s.replace_windows_toasts, s.is_en()))
+                    .unwrap_or((false, false, false));
 
-            let replace_toasts = settings
-                .lock()
-                .map(|s| s.replace_windows_toasts)
-                .unwrap_or(false);
-
-            let new_items = fetch_new_notifications(&db_path, last_id);
-            for (notif, primary_id) in new_items {
-                if notif.id > last_id {
-                    last_id = notif.id;
+                if !enabled {
+                    last_id = None;
+                    last_sig = None;
+                    std::thread::sleep(Duration::from_millis(1000));
+                    continue;
                 }
-                if replace_toasts {
-                    crate::win_monitor::suppress_app_banner_if_new(&primary_id);
+
+                if db_path.as_ref().is_none_or(|p| !p.exists()) {
+                    db_path = wpn_db_path();
+                    last_id = None;
+                    last_sig = None;
+                    if db_path.is_none() {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
                 }
-                bus.send(AppEvent::WinNotification(notif));
+                let path = db_path.as_ref().unwrap();
+
+                let Some(cur_last_id) = last_id else {
+                    if let Ok(max_id) = get_max_id(path) {
+                        last_id = Some(max_id);
+                        last_sig = db_signature(path);
+                    }
+                    std::thread::sleep(Duration::from_millis(700));
+                    continue;
+                };
+
+                std::thread::sleep(Duration::from_millis(700));
+                let current_sig = db_signature(path);
+                if current_sig == last_sig {
+                    continue;
+                }
+
+                if let Ok((new_items, next_id)) = fetch_new_notifications(path, cur_last_id, is_en) {
+                    last_sig = current_sig;
+                    if next_id > cur_last_id {
+                        last_id = Some(next_id);
+                    }
+                    for (notif, primary_id) in new_items {
+                        if replace_toasts {
+                            crate::win_monitor::suppress_app_banner_if_new(&primary_id);
+                        }
+                        bus.send(AppEvent::WinNotification(notif));
+                    }
+                }
             }
-        }
-    });
+        });
 }
 
 #[cfg(test)]
@@ -348,5 +398,15 @@ mod tests {
         assert_eq!(proto.title, "Reward");
         assert_eq!(proto.launch_args, "nvidiaapp://route/#nvapp/rewards");
         assert_eq!(proto.activation_type, "protocol");
+    }
+
+    #[test]
+    fn clean_app_name_respects_language() {
+        assert_eq!(clean_app_name("Microsoft.OutlookForWindows", true), "Mail");
+        assert_eq!(clean_app_name("Microsoft.OutlookForWindows", false), "Почта");
+        assert_eq!(clean_app_name("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", true), "Snipping Tool");
+        assert_eq!(clean_app_name("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", false), "Ножницы");
+        assert_eq!(clean_app_name("...", true), "System");
+        assert_eq!(clean_app_name("...", false), "Система");
     }
 }

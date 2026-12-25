@@ -166,7 +166,7 @@ impl DailyStatsStore {
             duration_ms,
             at,
         });
-        self.data.top_typing.sort_by(|a, b| b.cpm.cmp(&a.cpm));
+        self.data.top_typing.sort_by_key(|a| std::cmp::Reverse(a.cpm));
         self.data.top_typing.truncate(TOP_TYPING);
         self.dirty = true;
         self.save();

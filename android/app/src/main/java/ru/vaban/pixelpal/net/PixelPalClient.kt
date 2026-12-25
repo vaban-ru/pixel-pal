@@ -228,6 +228,10 @@ class PixelPalClient(private val prefs: DisplayPrefs) {
                     shouldAutoReconnect = false
                     _status.value = ConnectionStatus.DISCONNECTED
                     _statusMessage.value = "replaced"
+                } else if (reason == "disabled" || reason == "locked") {
+                    shouldAutoReconnect = false
+                    _status.value = ConnectionStatus.DISCONNECTED
+                    _statusMessage.value = reason
                 }
             }
 
@@ -296,11 +300,16 @@ class PixelPalClient(private val prefs: DisplayPrefs) {
                 "auth_err" -> {
                     val reason = obj.optString("reason", "invalid_credentials")
                     shouldAutoReconnect = false
-                    _status.value = ConnectionStatus.AUTH_ERROR
-                    _statusMessage.value = reason
-                    if (authToken != null && pairingPin == null) {
-                        // Saved token was revoked on PC
-                        prefs.clearSavedPc()
+                    if (reason == "disabled" || reason == "locked") {
+                        _status.value = ConnectionStatus.DISCONNECTED
+                        _statusMessage.value = reason
+                    } else {
+                        _status.value = ConnectionStatus.AUTH_ERROR
+                        _statusMessage.value = reason
+                        if (authToken != null && pairingPin == null) {
+                            // Saved token was revoked on PC
+                            prefs.clearSavedPc()
+                        }
                     }
                 }
                 "state" -> {

@@ -142,4 +142,14 @@ pub fn open_windows_keyboard_settings() -> bool {
         .spawn()
         .is_ok()
 }
+pub fn trim_process_memory() {}
+pub fn set_windows_notification_sounds_suppressed(_suppress: bool) {}
+pub fn restore_windows_notification_sounds_emergency() {}
+pub fn emergency_restore_all_windows_overrides() {}
+pub fn is_system_prtsc_disabled() -> bool {
+    false
+}
+pub fn set_system_prtsc_disabled(_disable: bool) -> Result<(), String> {
+    Ok(())
+}
 pub use area as get_monitor_work_area_for_point;

@@ -3,6 +3,8 @@ extern "C" {
     fn GetClipboardSequenceNumber() -> u32;
     fn pal_copy(p: *const u8, n: usize) -> bool;
     fn pal_clip_image(size: *mut u32) -> bool;
+    fn pal_clip_image_png(out_len: *mut usize) -> *mut u8;
+    fn pal_free_bytes(ptr: *mut u8);
     fn pal_power() -> i32;
     fn pal_devices(audio: bool) -> u32;
 }
@@ -15,13 +17,32 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
+fn read_clipboard_snapshot(expected_seq: u32) -> Option<ClipboardSnapshot> {
     let text = crate::macos::string(1);
-    if text.is_empty() {
-        let mut size = [0; 2];
+    if text.trim().is_empty() {
+        let mut png_len: usize = 0;
+        let ptr = unsafe { pal_clip_image_png(&mut png_len) };
+        if !ptr.is_null() {
+            let png_bytes = if (40..=MAX_CLIP_PNG_BYTES).contains(&png_len) {
+                Some(unsafe { std::slice::from_raw_parts(ptr, png_len).to_vec() })
+            } else {
+                None
+            };
+            unsafe { pal_free_bytes(ptr) };
+            if let Some(bytes) = png_bytes {
+                if let Some(encoded) = encode_png_bytes_streaming(bytes) {
+                    return Some(ClipboardSnapshot::EncodedImage(encoded));
+                }
+            }
+        }
+        if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+            return None;
+        }
+        let mut size = [0u32; 2];
         return unsafe { pal_clip_image(size.as_mut_ptr()) }.then_some(ClipboardSnapshot::Image {
             width: size[0],
             height: size[1],
+            bgra: None,
         });
     }
     Some(ClipboardSnapshot::Text {
@@ -84,7 +105,7 @@ fn query_removable_drives() -> HashSet<String> {
 fn query_hid_device_count() -> u32 {
     unsafe { pal_devices(false) }
 }
-fn query_audio_endpoint_count() -> Option<u32> {
+fn query_audio_endpoint_count(_state: &mut AudioEnumState) -> Option<u32> {
     Some(unsafe { pal_devices(true) })
 }
 #[allow(non_camel_case_types, non_snake_case)]

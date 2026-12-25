@@ -26,6 +26,7 @@ pub const WM_APP_EVENT: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum AppEvent {
     ActivityChanged(ActivityPayload),
     TypingSession(TypingSession),
@@ -56,9 +57,14 @@ pub enum AppEvent {
     ScreenshotDone { saved: bool },
     FilesDropped(Vec<PathBuf>),
     ConfirmTrash(Vec<PathBuf>),
+    TrashCompleted { first_name: String, result: Result<usize, String> },
     FileFeedback(String, bool),
     UpdateAvailable(UpdateInfo),
     RemoteCommand(RemoteCommand),
+    SmokeLogOffSchedule,
+    SmokePromptTrigger,
+    SmokeStateChanged,
+    CopyDailyCard,
     Quit,
 }
 

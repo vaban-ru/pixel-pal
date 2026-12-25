@@ -32,8 +32,12 @@ fn beat_detector(bus: &EventBus, sample_rate: f32) -> impl FnMut(&[f32]) + '_ {
     let mut avg_bass: f32 = 0.04;
     let mut avg_level: f32 = 0.04;
     let mut smooth_bands = [0.0f32; 5];
-    let mut last_beat = Instant::now() - Duration::from_secs(1);
-    let mut last_spike = Instant::now() - Duration::from_secs(5);
+    let mut last_beat = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut last_spike = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
     let mut last_emit = Instant::now();
     let mut was_silent = true;
 

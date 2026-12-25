@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::time::Duration;
 use std::time::Instant;
 
 use egui::{
@@ -23,8 +25,8 @@ use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, W
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, PAINTSTRUCT,
+    BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, UpdateWindow, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -274,6 +276,16 @@ pub fn capture_registered_shortcut(id: i32) -> bool {
     })
 }
 
+enum PendingFileDialog {
+    ImportSkin,
+    ExportSkinJson {
+        name: String,
+        id: String,
+        raw: String,
+    },
+    PickNotificationSound,
+}
+
 mod personal;
 mod popup;
 mod navigation;
@@ -293,6 +305,7 @@ struct SettingsWindow {
     force_metrics_flag: Arc<AtomicBool>,
     remote: RemoteServerHandle,
     qr_cache: Option<(String, TextureHandle)>,
+    remote_qr_ios: bool,
 
     ctx: Context,
     sw: EguiSoftwareRender,
@@ -301,8 +314,12 @@ struct SettingsWindow {
     height: usize,
     dpi_scale: f32,
     last_dark_titlebar: Option<bool>,
+    last_visuals_dark: Option<bool>,
+    #[cfg(windows)]
+    last_present_at: Instant,
     start_time: Instant,
     pending_events: Vec<Event>,
+    pending_dialog: Option<PendingFileDialog>,
     cursor_pos: Pos2,
     cursor_icon: egui::CursorIcon,
     tracking_mouse_leave: bool,
@@ -310,10 +327,12 @@ struct SettingsWindow {
     // UI state
     tab: SettingsTab,
     settings: AppSettings,
+    last_synced_scale: f64,
     achievements: AchievementsData,
     period: period::Filter,
     daily_stats: DailyStatsData,
     skins: Vec<SkinRecord>,
+    skins_loaded: bool,
     skin_thumbs: HashMap<String, TextureHandle>,
     acc_thumbs: HashMap<String, TextureHandle>,
     expanded_branch: Option<&'static str>,
@@ -321,6 +340,8 @@ struct SettingsWindow {
     wardrobe_tex: Option<TextureHandle>,
     wardrobe_stage: PixelStage,
     studio_json: String,
+    studio_skin_name: String,
+    studio_name_edited: bool,
     studio_mood: CompanionMood,
     studio_event: usize,
     studio_variant: usize,
@@ -364,9 +385,25 @@ pub fn popup_open() -> bool {
 
 pub fn push_sys_metrics(m: &SysMetricsPayload) {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.last_metrics = Some(m.clone());
-            if win.tab == SettingsTab::Monitor {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.last_metrics = Some(m.clone());
+                if win.tab == SettingsTab::Monitor {
+                    win.dirty = true;
+                    #[cfg(windows)]
+                    unsafe {
+                        let _ = InvalidateRect(win.hwnd, None, false);
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn notify_remote_changed() {
+    SETTINGS_WIN.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
                 win.dirty = true;
                 #[cfg(windows)]
                 unsafe {
@@ -377,26 +414,16 @@ pub fn push_sys_metrics(m: &SysMetricsPayload) {
     });
 }
 
-pub fn notify_remote_changed() {
-    SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.dirty = true;
-            #[cfg(windows)]
-            unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
-            }
-        }
-    });
-}
-
 pub fn push_achievements(data: &AchievementsData) {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.achievements = data.clone();
-            win.dirty = true;
-            #[cfg(windows)]
-            unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.achievements = data.clone();
+                win.dirty = true;
+                #[cfg(windows)]
+                unsafe {
+                    let _ = InvalidateRect(win.hwnd, None, false);
+                }
             }
         }
     });
@@ -415,9 +442,36 @@ pub fn invitation_shown() {
 
 pub fn push_dnd(dnd: bool) {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            if win.settings.dnd != dnd {
-                win.settings.dnd = dnd;
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                if win.settings.dnd != dnd {
+                    win.settings.dnd = dnd;
+                    win.dirty = true;
+                    #[cfg(windows)]
+                    unsafe {
+                        let _ = InvalidateRect(win.hwnd, None, false);
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn push_smoke_settings(
+    enabled: bool,
+    answered: bool,
+    daily_limit: u32,
+    wake_hour: u8,
+    sleep_hour: u8,
+) {
+    SETTINGS_WIN.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.settings.smoke_timer_enabled = enabled;
+                win.settings.smoke_prompt_answered = answered;
+                win.settings.smoke_daily_limit = daily_limit;
+                win.settings.smoke_wake_hour = wake_hour;
+                win.settings.smoke_sleep_hour = sleep_hour;
                 win.dirty = true;
                 #[cfg(windows)]
                 unsafe {
@@ -471,7 +525,13 @@ pub fn set_active_skin(id: &str) {
             if let Ok(mut guard) = c.try_borrow_mut() {
                 if let Some(win) = guard.as_mut() {
                     win.settings.active_skin_id = id.to_string();
-                    win.studio_compiled = Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    if win.tab == SettingsTab::Studio {
+                        win.studio_compiled =
+                            Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    } else {
+                        win.studio_compiled = None;
+                    }
+                    win.wardrobe_compiled = None;
                     win.acc_thumbs.clear();
                 }
             }
@@ -482,13 +542,18 @@ pub fn set_active_skin(id: &str) {
 
 pub fn reload_skins() {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.skins = load_all_skins();
-            win.skin_thumbs.clear();
-            win.dirty = true;
-            #[cfg(windows)]
-            unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                if win.skins_loaded {
+                    win.skins = load_all_skins();
+                }
+                win.skin_thumbs.clear();
+                win.wardrobe_compiled = None;
+                win.dirty = true;
+                #[cfg(windows)]
+                unsafe {
+                    let _ = InvalidateRect(win.hwnd, None, false);
+                }
             }
         }
     });
@@ -531,20 +596,24 @@ pub fn open_or_focus(
         }
     }
     #[cfg(windows)]
-    let existing = slot.with(|c| c.borrow().as_ref().map(|w| w.hwnd));
+    let existing = slot.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| w.hwnd)));
     #[cfg(windows)]
     if let Some(hwnd) = existing {
         slot.with(|c| {
-            if let Some(win) = c.borrow_mut().as_mut() {
-                if let Some(t) = tab {
-                    win.navigate(t, None);
-                    win.personal.focus = true;
-                    win.sync_preview_flag();
+            if let Ok(mut guard) = c.try_borrow_mut() {
+                if let Some(win) = guard.as_mut() {
+                    if let Some(t) = tab {
+                        win.navigate(t, None);
+                        win.personal.focus = true;
+                        win.sync_preview_flag();
+                    }
+                    win.settings = shared_settings.lock().unwrap().clone();
+                    win.settings.disable_system_prtsc = crate::win_monitor::is_system_prtsc_disabled();
+                    win.last_synced_scale = win.settings.scale;
+                    win.ignored_apps_text = win.settings.ignored_apps.join(", ");
+                    win.daily_stats = DailyStatsStore::load().data;
+                    win.dirty = true;
                 }
-                win.settings = shared_settings.lock().unwrap().clone();
-                win.ignored_apps_text = win.settings.ignored_apps.join(", ");
-                win.daily_stats = DailyStatsStore::load().data;
-                win.dirty = true;
             }
         });
         unsafe {
@@ -559,7 +628,12 @@ pub fn open_or_focus(
         return;
     }
 
-    let settings = shared_settings.lock().unwrap().clone();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut settings = shared_settings.lock().unwrap().clone();
+    #[cfg(windows)]
+    {
+        settings.disable_system_prtsc = crate::win_monitor::is_system_prtsc_disabled();
+    }
     let start_tab = tab.unwrap_or(SettingsTab::Skins);
 
     #[cfg(windows)]
@@ -571,8 +645,11 @@ pub fn open_or_focus(
 
         SETTINGS_CLASS_REG.with(|reg| {
             if !*reg.borrow() {
-                let hicon =
-                    LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
+                let hicon = LoadIconW(
+                    hinst,
+                    windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                )
+                .unwrap_or_default();
                 let wc = WNDCLASSW {
                     style: CS_DBLCLKS,
                     lpfnWndProc: Some(settings_wnd_proc),
@@ -645,12 +722,12 @@ pub fn open_or_focus(
         let def_h = (680.0 * dpi_scale).round() as i32;
         let init_w = settings
             .settings_win_w
-            .filter(|&w| w >= 480 && w <= 7680)
+            .filter(|&w| (480..=7680).contains(&w))
             .map(|w| w as i32)
             .unwrap_or(def_w);
         let init_h = settings
             .settings_win_h
-            .filter(|&h| h >= 360 && h <= 4320)
+            .filter(|&h| (360..=4320).contains(&h))
             .map(|h| h as i32)
             .unwrap_or(def_h);
         let mut popup = popup::Panel::new(files);
@@ -695,6 +772,10 @@ pub fn open_or_focus(
         if !is_files && slot.with_borrow_mut(|slot| {
             if let Some(win) = slot {
                 if let Some(t)=tab { win.navigate(t,None); win.sync_preview_flag(); }
+                win.settings = shared_settings.lock().unwrap().clone();
+                win.last_synced_scale = win.settings.scale;
+                win.ignored_apps_text = win.settings.ignored_apps.join(", ");
+                win.daily_stats = DailyStatsStore::load().data;
                 win.personal.focus=true;
                 win.dirty=true;
                 return true;
@@ -705,22 +786,34 @@ pub fn open_or_focus(
     };
     {
         let ctx = Context::default();
-        install_fonts(&ctx);
+        install_fonts(&ctx, quick || is_files);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
-            .with_caching(true)
-            .with_allow_raster_opt(true);
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
 
-        let skins = if quick { vec![] } else { load_all_skins() };
-        let active_skin = skins
-            .iter()
-            .find(|s| s.id == settings.active_skin_id)
-            .or_else(|| skins.first())
-            .cloned();
-        let studio_compiled = active_skin
-            .as_ref()
-            .map(|r| CompiledSkin::compile(r.skin.clone()));
+        let load_skins_now = !quick
+            && !is_files
+            && matches!(
+                start_tab,
+                SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe
+            );
+        let skins = if load_skins_now {
+            load_all_skins()
+        } else {
+            Vec::new()
+        };
+        let studio_compiled = if start_tab == SettingsTab::Studio {
+            Some(CompiledSkin::compile(crate::skins::load_single_skin(
+                &settings.active_skin_id,
+            )))
+        } else {
+            None
+        };
 
         let ignored_apps_text = settings.ignored_apps.join(", ");
+        let remote_qr_ios = settings.ios_pwa_enabled && !settings.remote_display_enabled;
+        let last_synced_scale = settings.scale;
         let mut win = Box::new(SettingsWindow {
             popup,
             search: navigation::Search::new(),
@@ -732,6 +825,7 @@ pub fn open_or_focus(
             force_metrics_flag,
             remote,
             qr_cache: None,
+            remote_qr_ios,
             ctx,
             sw,
             fb: vec![[39, 30, 21, 255]; w * h],
@@ -739,13 +833,18 @@ pub fn open_or_focus(
             height: h,
             dpi_scale,
             last_dark_titlebar: None,
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now() - Duration::from_secs(1),
             start_time: Instant::now(),
             pending_events: Vec::new(),
+            pending_dialog: None,
             cursor_pos: Pos2::ZERO,
             cursor_icon: egui::CursorIcon::Default,
             tracking_mouse_leave: false,
             tab: start_tab,
             settings,
+            last_synced_scale,
             achievements,
             period: Default::default(),
             daily_stats: if quick {
@@ -754,6 +853,7 @@ pub fn open_or_focus(
                 DailyStatsStore::load().data
             },
             skins,
+            skins_loaded: load_skins_now,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -761,6 +861,8 @@ pub fn open_or_focus(
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -816,50 +918,8 @@ fn read_first_font(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|p| std::fs::read(p).ok())
 }
 
-fn install_fonts(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
-    let ui_paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\segoeui.ttf"]
-    } else {
-        &[
-            "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-        ]
-    };
-    if let Some(bytes) = read_first_font(ui_paths) {
-        fonts
-            .font_data
-            .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoeui".to_owned());
-    }
-    let sym_paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\seguisym.ttf"]
-    } else {
-        &[
-            "/System/Library/Fonts/Apple Symbols.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/Library/Fonts/Arial Unicode.ttf",
-        ]
-    };
-    if let Some(bytes) = read_first_font(sym_paths) {
-        fonts
-            .font_data
-            .insert("seguisym".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("seguisym".to_owned());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("seguisym".to_owned());
-    }
+fn install_fonts(ctx: &Context, minimal_popup: bool) {
+    let mut fonts = FontDefinitions::empty();
     let mono_paths: &[&str] = if cfg!(windows) {
         &[r"C:\Windows\Fonts\consola.ttf"]
     } else {
@@ -868,31 +928,102 @@ fn install_fonts(ctx: &Context) {
             "/System/Library/Fonts/Supplemental/Courier New.ttf",
         ]
     };
-    if let Some(bytes) = read_first_font(mono_paths) {
-        fonts
-            .font_data
-            .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "consola".to_owned());
-    }
-    let mut families = fonts.families[&FontFamily::Monospace].clone();
-    let hub_paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\consolab.ttf"]
+    let ui_paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\segoeui.ttf"]
     } else {
         &[
-            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
-            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
         ]
     };
-    if let Some(bytes) = read_first_font(hub_paths) {
-        fonts.font_data.insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
-        families.insert(0, "hub".into());
+
+    if minimal_popup {
+        let has_mono = if let Some(bytes) = read_first_font(mono_paths) {
+            fonts
+                .font_data
+                .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("consola".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("consola".to_owned());
+            true
+        } else {
+            false
+        };
+        if !has_mono {
+            if let Some(bytes) = read_first_font(ui_paths) {
+                fonts
+                    .font_data
+                    .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push("segoeui".to_owned());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push("segoeui".to_owned());
+            }
+        }
+        let hub_fams = fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("hub".into()), hub_fams);
+    } else {
+        if let Some(bytes) = read_first_font(ui_paths) {
+            fonts
+                .font_data
+                .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("segoeui".to_owned());
+        }
+        if let Some(bytes) = read_first_font(mono_paths) {
+            fonts
+                .font_data
+                .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "consola".to_owned());
+            if !fonts.font_data.contains_key("segoeui") {
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "consola".to_owned());
+            }
+        }
+        let families = fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("hub".into()), families);
     }
-    fonts.families.insert(FontFamily::Name("hub".into()), families);
-    ctx.set_fonts(fonts);
+
+    if fonts.font_data.is_empty() {
+        ctx.set_fonts(FontDefinitions::default());
+    } else {
+        ctx.set_fonts(fonts);
+    }
 }
 
 // ============================================================================
@@ -900,7 +1031,7 @@ fn install_fonts(ctx: &Context) {
 // ============================================================================
 fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
     let c = rect.center();
-    let s = Stroke::new(1.5, color);
+    let s = Stroke::new(1.5_f32, color);
     match icon {
         NavIcon::Memory => {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(11.,13.)), 2., s, StrokeKind::Inside);
@@ -993,9 +1124,9 @@ fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
         NavIcon::Stats => {
             // 3-bar chart icon
             let base = c.y + 5.8;
-            p.line_segment([Pos2::new(c.x - 5.0, base), Pos2::new(c.x - 5.0, c.y + 0.5)], Stroke::new(2.0, color));
-            p.line_segment([Pos2::new(c.x, base), Pos2::new(c.x, c.y - 5.2)], Stroke::new(2.0, color));
-            p.line_segment([Pos2::new(c.x + 5.0, base), Pos2::new(c.x + 5.0, c.y - 2.0)], Stroke::new(2.0, color));
+            p.line_segment([Pos2::new(c.x - 5.0, base), Pos2::new(c.x - 5.0, c.y + 0.5)], Stroke::new(2.0_f32, color));
+            p.line_segment([Pos2::new(c.x, base), Pos2::new(c.x, c.y - 5.2)], Stroke::new(2.0_f32, color));
+            p.line_segment([Pos2::new(c.x + 5.0, base), Pos2::new(c.x + 5.0, c.y - 2.0)], Stroke::new(2.0_f32, color));
         }
         NavIcon::Achievements => {
             // Medal / star
@@ -1060,7 +1191,7 @@ fn tg_switch(ui: &mut egui::Ui, pal: Palette, on: &mut bool) -> bool {
     p.rect_stroke(
         rect,
         CornerRadius::same(12),
-        Stroke::new(1.5, track_border),
+        Stroke::new(1.5_f32, track_border),
         StrokeKind::Inside,
     );
 
@@ -1153,7 +1284,7 @@ fn tg_capsule_btn(
         p.rect_stroke(
             rect,
             CornerRadius::same(17),
-            Stroke::new(1.0, pal.danger.gamma_multiply(0.35)),
+            Stroke::new(1.0_f32, pal.danger.gamma_multiply(0.35)),
             StrokeKind::Inside,
         );
     }
@@ -1199,13 +1330,13 @@ fn tg_text_input(
         pal.field_bg
     };
     let stroke = if invalid {
-        Stroke::new(1.5, pal.danger)
+        Stroke::new(1.5_f32, pal.danger)
     } else if focused {
-        Stroke::new(1.5, pal.accent)
+        Stroke::new(1.5_f32, pal.accent)
     } else if hovered {
-        Stroke::new(1.0, pal.border_control.gamma_multiply(0.6))
+        Stroke::new(1.0_f32, pal.border_control.gamma_multiply(0.6))
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
 
     let row_h = ui.fonts_mut(|f| f.row_height(&font_id));
@@ -1273,11 +1404,11 @@ fn tg_multiline_input(
         pal.field_bg
     };
     let stroke = if focused {
-        Stroke::new(1.5, pal.accent)
+        Stroke::new(1.5_f32, pal.accent)
     } else if hovered {
-        Stroke::new(1.0, pal.border_control.gamma_multiply(0.6))
+        Stroke::new(1.0_f32, pal.border_control.gamma_multiply(0.6))
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
 
     let pad_l: i8 = 12;
@@ -1439,7 +1570,7 @@ fn tg_slider_f64(
         Pos2::new(thumb_x, cy),
         cur_r,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if pal.dark {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 55)
             } else {
@@ -1486,7 +1617,7 @@ fn tg_toggle_chip(
         p.rect_stroke(
             rect,
             CornerRadius::same(16),
-            Stroke::new(1.0, pal.border),
+            Stroke::new(1.0_f32, pal.border),
             StrokeKind::Inside,
         );
     }
@@ -1494,7 +1625,7 @@ fn tg_toggle_chip(
     let start_x = rect.center().x - content_w * 0.5;
     let cy = rect.center().y;
     if selected {
-        let ks = Stroke::new(1.8, Color32::WHITE);
+        let ks = Stroke::new(1.8_f32, Color32::WHITE);
         let kx = start_x + 5.0;
         p.line_segment([Pos2::new(kx - 4.0, cy), Pos2::new(kx - 1.0, cy + 3.0)], ks);
         p.line_segment([Pos2::new(kx - 1.0, cy + 3.0), Pos2::new(kx + 4.5, cy - 3.5)], ks);
@@ -1538,11 +1669,11 @@ fn tg_select(
         pal.field_bg
     };
     let border_stroke = if *open {
-        Stroke::new(1.5, pal.accent)
+        Stroke::new(1.5_f32, pal.accent)
     } else if resp.hovered() {
-        Stroke::new(1.0, pal.border_control.gamma_multiply(0.6))
+        Stroke::new(1.0_f32, pal.border_control.gamma_multiply(0.6))
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
 
     let p = ui.painter();
@@ -1566,7 +1697,7 @@ fn tg_select(
     // Crisp vector chevron (flips upward when open)
     let cx = rect.right() - 16.0;
     let cy = rect.center().y;
-    let chev = Stroke::new(1.5, if *open { pal.accent } else { pal.ink_secondary });
+    let chev = Stroke::new(1.5_f32, if *open { pal.accent } else { pal.ink_secondary });
     if *open {
         p.line_segment([Pos2::new(cx - 4.0, cy + 2.0), Pos2::new(cx, cy - 2.0)], chev);
         p.line_segment([Pos2::new(cx, cy - 2.0), Pos2::new(cx + 4.0, cy + 2.0)], chev);
@@ -1590,7 +1721,7 @@ fn tg_select(
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(pal.surface)
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(4))
                     .shadow(egui::Shadow {
@@ -1629,7 +1760,7 @@ fn tg_select(
                                 // Crisp vector checkmark
                                 let kx = item_r.right() - 14.0;
                                 let ky = item_r.center().y;
-                                let ks = Stroke::new(1.6, pal.accent);
+                                let ks = Stroke::new(1.6_f32, pal.accent);
                                 ip.line_segment([Pos2::new(kx - 4.0, ky), Pos2::new(kx - 1.0, ky + 3.0)], ks);
                                 ip.line_segment([Pos2::new(kx - 1.0, ky + 3.0), Pos2::new(kx + 4.5, ky - 3.0)], ks);
                             }
@@ -1859,22 +1990,32 @@ impl SettingsWindow {
         true
     }
 
+    fn sync_live_desktop_fields(&mut self, force_scale: bool) {
+        if let Ok(live) = self.shared_settings.lock() {
+            self.settings.pos_x = live.pos_x;
+            self.settings.pos_y = live.pos_y;
+            self.settings.hub_width = live.hub_width;
+            self.settings.hub_height = live.hub_height;
+            if live.smoke_prompt_answered {
+                self.settings.smoke_prompt_answered = true;
+            }
+            if force_scale || (self.settings.scale - self.last_synced_scale).abs() < 1e-6 {
+                self.settings.scale = live.scale;
+            }
+        }
+        self.last_synced_scale = self.settings.scale;
+    }
+
     fn commit_settings(&mut self) {
-        self.settings.scale = self.settings.scale.clamp(0.5, 2.5);
-        self.settings.opacity = self.settings.opacity.clamp(0.25, 1.0);
-        self.settings.break_interval_min = self.settings.break_interval_min.clamp(1, 240);
-        self.settings.idle_reset_min = self.settings.idle_reset_min.clamp(1, 30);
-        self.settings.away_grace_sec = self.settings.away_grace_sec.clamp(0, 60);
-        self.settings.min_break_min = self.settings.min_break_min.clamp(1, 15);
-        self.settings.escalate_after_min = self.settings.escalate_after_min.clamp(1, 60);
-        self.settings.bubble_font_size = self.settings.bubble_font_size.clamp(10, 22);
-        self.settings.sys_monitor_interval_sec = self.settings.sys_monitor_interval_sec.clamp(1, 5);
+        self.sync_live_desktop_fields(false);
+        self.settings.clamp_fields();
 
         let _ = storage::save_settings(&self.settings);
         {
             let mut g = self.shared_settings.lock().unwrap();
             *g = self.settings.clone();
         }
+        self.last_synced_scale = self.settings.scale;
         self.bus
             .send(AppEvent::SettingsUpdated(self.settings.clone()));
         #[cfg(target_os = "macos")]
@@ -1888,7 +2029,13 @@ impl SettingsWindow {
         if let Some(h) = self.skin_thumbs.get(&rec.id) {
             return h.clone();
         }
-        let compiled = CompiledSkin::compile(rec.skin.clone());
+        let skin = crate::skins::parse_skin_for_preview(
+            rec.raw_json.as_ref(),
+            (!rec.builtin).then_some(rec.id.as_str()),
+        )
+        .map(Arc::new)
+        .unwrap_or_else(|| crate::skins::load_single_skin(&rec.id));
+        let compiled = CompiledSkin::compile(skin);
         let mut stage = PixelStage::new();
         let st = RenderState::default();
         render_skin(&mut stage, &compiled, &st);
@@ -1901,28 +2048,73 @@ impl SettingsWindow {
         tex
     }
 
+    fn ensure_skins_loaded(&mut self) {
+        if self.skins_loaded {
+            return;
+        }
+        self.skins = load_all_skins();
+        self.skins_loaded = true;
+    }
+
+    fn ensure_studio_compiled(&mut self) {
+        if self.studio_compiled.is_some() {
+            return;
+        }
+        if !self.studio_json.trim().is_empty() {
+            let res = validate_skin_json(&self.studio_json);
+            if let Some(skin) = res.skin {
+                self.studio_compiled = Some(CompiledSkin::compile(Arc::new(skin)));
+                return;
+            }
+        }
+        let skin = crate::skins::load_single_skin(&self.settings.active_skin_id);
+        self.studio_compiled = Some(CompiledSkin::compile(skin));
+    }
+
+    fn ensure_wardrobe_compiled(&mut self) {
+        let active_id = self.settings.active_skin_id.clone();
+        let needs_recompile = self
+            .wardrobe_compiled
+            .as_ref()
+            .map(|(id, _)| id != &active_id)
+            .unwrap_or(true);
+        if needs_recompile {
+            let skin = self
+                .skins
+                .iter()
+                .find(|s| s.id == active_id)
+                .or_else(|| self.skins.first())
+                .and_then(|r| {
+                    crate::skins::parse_skin_for_preview(
+                        r.raw_json.as_ref(),
+                        (!r.builtin).then_some(r.id.as_str()),
+                    )
+                    .map(Arc::new)
+                })
+                .unwrap_or_else(|| crate::skins::load_single_skin(&active_id));
+            self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
+        }
+    }
+
     fn ensure_acc_thumb(&mut self, acc_id: &str, unlocked: bool) -> TextureHandle {
         let key = format!("{}_{}_{}", self.settings.active_skin_id, acc_id, unlocked);
         if let Some(h) = self.acc_thumbs.get(&key) {
             return h.clone();
         }
-        let skin = self
-            .skins
-            .iter()
-            .find(|s| s.id == self.settings.active_skin_id)
-            .or_else(|| self.skins.first())
-            .map(|r| r.skin.clone())
-            .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
-        let compiled = CompiledSkin::compile(skin);
+        self.ensure_wardrobe_compiled();
         let mut stage = PixelStage::new();
-        let mut st = RenderState::default();
-        st.equipped = EquippedSlots::single_item(acc_id);
-        st.mood = CompanionMood::Happy;
-        render_skin(&mut stage, &compiled, &st);
+        let st = RenderState {
+            equipped: EquippedSlots::single_item(acc_id),
+            mood: CompanionMood::Happy,
+            ..Default::default()
+        };
+        if let Some((_, ref compiled)) = self.wardrobe_compiled {
+            render_skin(&mut stage, compiled, &st);
+        }
         let mut rgba = stage.to_rgba_scaled(62, 56);
         if !unlocked {
             // Subtle grayscale + dimmed alpha matching `.ach-card:not(.unlocked) .ach-preview`
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
                 px[0] = ((px[0] as u16 + lum as u16 * 3) / 4) as u8;
                 px[1] = ((px[1] as u16 + lum as u16 * 3) / 4) as u8;
@@ -1944,17 +2136,19 @@ impl SettingsWindow {
         };
         let t = self.start_time.elapsed().as_secs_f32();
         let now_ms = (t * 1000.0) as u64;
-        let mut st = RenderState::default();
-        st.mood = self.studio_mood;
-        st.vfx_time = t;
+        let mut st = RenderState {
+            mood: self.studio_mood,
+            vfx_time: t,
+            ..Default::default()
+        };
 
         // 3-stage natural blink cycle (~3.4s period, matching settings.ts)
         let blink_mod = now_ms % 3400;
         st.blink_stage = if self.studio_mood == CompanionMood::Sleepy {
             0
-        } else if blink_mod < 55 || (blink_mod >= 155 && blink_mod < 210) {
+        } else if blink_mod < 55 || (155..210).contains(&blink_mod) {
             1
-        } else if blink_mod >= 55 && blink_mod < 155 {
+        } else if (55..155).contains(&blink_mod) {
             2
         } else {
             0
@@ -1964,7 +2158,7 @@ impl SettingsWindow {
         let mut gy = (t * 0.85).cos() * 0.35;
         let mut bob_y = ((t * if self.studio_mood == CompanionMood::Sleepy { 1.8 } else { 2.8 }).sin() * 2.0).round();
         let mut shake_x = 0.0f32;
-        let mut body_frame: &'static str = if (now_ms / 520) % 2 == 0 { "base" } else { "idle2" };
+        let mut body_frame: &'static str = if (now_ms / 520).is_multiple_of(2) { "base" } else { "idle2" };
         let mut pupil_size: &'static str = "M";
         let mut blush_alpha = 0.0f32;
         let mut idle_scene = crate::skin_engine::IdleSceneKind::None;
@@ -1973,14 +2167,14 @@ impl SettingsWindow {
         match self.studio_mood {
             CompanionMood::Happy => {
                 bob_y = -((t * 4.8).sin().abs() * 3.0).round();
-                body_frame = if (now_ms / 340) % 2 == 0 { "happy" } else { "base" };
+                body_frame = if (now_ms / 340).is_multiple_of(2) { "happy" } else { "base" };
                 pupil_size = "L";
                 blush_alpha = 0.45;
                 idle_scene = crate::skin_engine::IdleSceneKind::WaveHello;
             }
             CompanionMood::Excited => {
                 bob_y = -((t * 6.0).sin().abs() * 5.0).round();
-                body_frame = if (now_ms / 260) % 2 == 0 { "bounce" } else { "happy" };
+                body_frame = if (now_ms / 260).is_multiple_of(2) { "bounce" } else { "happy" };
                 pupil_size = "L";
                 idle_scene = crate::skin_engine::IdleSceneKind::Juggling;
                 gx = (t * 4.5).sin() * 0.65;
@@ -1995,12 +2189,12 @@ impl SettingsWindow {
                 butterfly_pos = Some([bx, by]);
                 gx = ((bx - 90) as f32 / 48.0).clamp(-1.0, 1.0);
                 gy = ((by - 78) as f32 / 48.0).clamp(-1.0, 1.0);
-                body_frame = if (now_ms / 320) % 2 == 0 { "base" } else { "idle2" };
+                body_frame = if (now_ms / 320).is_multiple_of(2) { "base" } else { "idle2" };
             }
             CompanionMood::Angry => {
                 shake_x = ((t * 32.0).sin() * 2.0).round();
                 bob_y = -((t * 5.5).sin().abs() * 3.0).round();
-                body_frame = if (now_ms / 200) % 2 == 0 { "angry" } else { "bounce" };
+                body_frame = if (now_ms / 200).is_multiple_of(2) { "angry" } else { "bounce" };
                 pupil_size = "S";
             }
             CompanionMood::Sleepy => {
@@ -2044,42 +2238,34 @@ impl SettingsWindow {
     }
 
     fn update_wardrobe_preview(&mut self) {
-        let active_id = self.settings.active_skin_id.clone();
-        let needs_recompile = self
-            .wardrobe_compiled
-            .as_ref()
-            .map(|(id, _)| id != &active_id)
-            .unwrap_or(true);
-        if needs_recompile {
-            let skin = self
-                .skins
-                .iter()
-                .find(|s| s.id == active_id)
-                .or_else(|| self.skins.first())
-                .map(|r| r.skin.clone())
-                .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
-            self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
-        }
+        self.ensure_wardrobe_compiled();
         let Some((_, ref comp)) = self.wardrobe_compiled else {
             return;
         };
         let t = self.start_time.elapsed().as_secs_f32();
         let now_ms = (t * 1000.0) as u64;
-        let mut st = RenderState::default();
-        st.mood = CompanionMood::Happy;
-        st.vfx_time = t;
-        st.bob_y = ((t * 2.6).sin() * 2.0).round();
-        st.equipped = EquippedSlots::from_map(&self.achievements.equipped);
-        st.is_anniversary = achievements::is_anniversary_today(
-            &self.achievements,
-            &crate::daily_stats::local_date_key(),
-        );
-        let aura_is = |id: &str| st.equipped.aura.as_deref() == Some(id);
-        st.typing_intensity = if aura_is("aura_fire") { 0.8 } else { 0.0 };
-        st.audio_bands = if aura_is("aura_notes") { [0.25, 0.55, 0.4, 0.6, 0.3] } else { [0.0; 5] };
-        st.is_watching_task = false;
-        st.moon_phase = achievements::current_moon_phase();
-        st.activity = "idle".to_string();
+        let equipped = EquippedSlots::from_map(&self.achievements.equipped);
+        let aura_is = |id: &str| equipped.aura.as_deref() == Some(id);
+        let mut st = RenderState {
+            mood: CompanionMood::Happy,
+            vfx_time: t,
+            bob_y: ((t * 2.6).sin() * 2.0).round(),
+            is_anniversary: achievements::is_anniversary_today(
+                &self.achievements,
+                &crate::daily_stats::local_date_key(),
+            ),
+            typing_intensity: if aura_is("aura_fire") { 0.8 } else { 0.0 },
+            audio_bands: if aura_is("aura_notes") {
+                [0.25, 0.55, 0.4, 0.6, 0.3]
+            } else {
+                [0.0; 5]
+            },
+            is_watching_task: false,
+            moon_phase: achievements::current_moon_phase(),
+            activity: "idle".to_string(),
+            equipped,
+            ..Default::default()
+        };
         let blink_mod = now_ms % 3600;
         st.blink_stage = if (3380..3435).contains(&blink_mod) || (3505..3560).contains(&blink_mod) {
             1
@@ -2106,7 +2292,7 @@ impl SettingsWindow {
             .unwrap_or(false);
         self.search.expire()
             || update_busy
-            || matches!(self.tab, SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe)
+            || matches!(self.tab, SettingsTab::Studio | SettingsTab::Wardrobe)
             || (matches!(self.tab, SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory)
                 && self.personal.refresh())
             || self.dirty
@@ -2117,10 +2303,22 @@ impl SettingsWindow {
         if self.width == 0 || self.height == 0 {
             return;
         }
+        if matches!(
+            self.tab,
+            SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe
+        ) {
+            self.ensure_skins_loaded();
+        }
         if self.tab == SettingsTab::Studio {
+            self.ensure_studio_compiled();
             self.update_studio_preview();
-        } else if self.tab == SettingsTab::Wardrobe {
-            self.update_wardrobe_preview();
+        } else {
+            if self.studio_compiled.is_some() {
+                self.studio_compiled = None;
+            }
+            if self.tab == SettingsTab::Wardrobe {
+                self.update_wardrobe_preview();
+            }
         }
 
         let dark = self.tab == SettingsTab::Quick || self.is_dark();
@@ -2135,33 +2333,37 @@ impl SettingsWindow {
         }
         let pal = Palette::for_mode(dark);
 
-        let mut vis = if dark { Visuals::dark() } else { Visuals::light() };
-        vis.panel_fill = pal.bg;
-        vis.window_fill = pal.surface;
-        vis.extreme_bg_color = pal.field_bg;
-        vis.override_text_color = Some(pal.ink);
-        vis.weak_text_color = Some(pal.ink_muted);
-        vis.selection.bg_fill = pal.accent;
-        vis.selection.stroke = Stroke::new(1.0, pal.accent);
-        vis.widgets.noninteractive.bg_fill = pal.surface;
-        vis.widgets.noninteractive.bg_stroke = Stroke::NONE;
-        vis.widgets.inactive.bg_fill = pal.field_bg;
-        vis.widgets.inactive.bg_stroke = Stroke::NONE;
-        vis.widgets.inactive.corner_radius = CornerRadius::same(10);
-        vis.widgets.hovered.bg_fill = pal.field_bg_hover;
-        vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
-        vis.widgets.hovered.corner_radius = CornerRadius::same(10);
-        vis.widgets.active.bg_fill = pal.accent;
-        vis.widgets.active.bg_stroke = Stroke::NONE;
-        vis.widgets.active.corner_radius = CornerRadius::same(10);
-        vis.slider_trailing_fill = true;
-        self.ctx.set_visuals(vis);
+        if self.last_visuals_dark != Some(dark) {
+            let mut vis = if dark { Visuals::dark() } else { Visuals::light() };
+            vis.panel_fill = pal.bg;
+            vis.window_fill = pal.surface;
+            vis.extreme_bg_color = pal.field_bg;
+            vis.override_text_color = Some(pal.ink);
+            vis.weak_text_color = Some(pal.ink_muted);
+            vis.selection.bg_fill = pal.accent;
+            vis.selection.stroke = Stroke::new(1.0_f32, pal.accent);
+            vis.widgets.noninteractive.bg_fill = pal.surface;
+            vis.widgets.noninteractive.bg_stroke = Stroke::NONE;
+            vis.widgets.inactive.bg_fill = pal.field_bg;
+            vis.widgets.inactive.bg_stroke = Stroke::NONE;
+            vis.widgets.inactive.corner_radius = CornerRadius::same(10);
+            vis.widgets.hovered.bg_fill = pal.field_bg_hover;
+            vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+            vis.widgets.hovered.corner_radius = CornerRadius::same(10);
+            vis.widgets.active.bg_fill = pal.accent;
+            vis.widgets.active.bg_stroke = Stroke::NONE;
+            vis.widgets.active.corner_radius = CornerRadius::same(10);
+            vis.slider_trailing_fill = true;
+            self.ctx.set_visuals(vis);
+            self.last_visuals_dark = Some(dark);
+        }
 
         let logical_w = self.width as f32 / self.dpi_scale;
         let logical_h = self.height as f32 / self.dpi_scale;
 
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(logical_w, logical_h))),
+            max_texture_side: Some(1024),
             time: Some(self.start_time.elapsed().as_secs_f64()),
             events: std::mem::take(&mut self.pending_events),
             modifiers: current_modifiers(),
@@ -2191,6 +2393,10 @@ impl SettingsWindow {
         self.sw
             .render(&mut buf_ref, &primitives, &out.textures_delta, out.pixels_per_point);
         self.dirty = std::mem::take(&mut self.search.repaint);
+        #[cfg(windows)]
+        {
+            self.last_present_at = Instant::now();
+        }
     }
 
     fn build_ui(&mut self, ui: &mut egui::Ui, pal: Palette) {
@@ -2391,7 +2597,7 @@ impl SettingsWindow {
                         p.rect_stroke(
                             r,
                             CornerRadius::same(18),
-                            Stroke::new(1.0, pal.border),
+                            Stroke::new(1.0_f32, pal.border),
                             StrokeKind::Inside,
                         );
                         p.text(
@@ -2429,13 +2635,33 @@ impl SettingsWindow {
                     self.navigate(tab, None);
                 }
             }
+            if self.tab == SettingsTab::Skins {
+                let import_lbl = i18n::tr(lang, "Импорт JSON", "Import JSON");
+                if ui.available_width() >= 190.0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tg_capsule_btn(ui, pal, import_lbl, BtnKind::Secondary, true).clicked() {
+                            self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+                        }
+                    });
+                } else if tg_capsule_btn(ui, pal, import_lbl, BtnKind::Secondary, true).clicked() {
+                    self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+                }
+            }
         });
         ui.add_space(14.);
         match self.tab {
             SettingsTab::Achievements => return self.ui_achievements_tab(ui, pal, lang),
-            SettingsTab::Wardrobe => return self.ui_wardrobe_tab(ui, pal, lang),
-            SettingsTab::Studio => return self.ui_studio_tab(ui, pal, lang),
-            _ => {}
+            SettingsTab::Wardrobe => {
+                self.ensure_skins_loaded();
+                return self.ui_wardrobe_tab(ui, pal, lang);
+            }
+            SettingsTab::Studio => {
+                self.ensure_skins_loaded();
+                return self.ui_studio_tab(ui, pal, lang);
+            }
+            _ => {
+                self.ensure_skins_loaded();
+            }
         }
 
         // Delete confirmation card if open
@@ -2473,6 +2699,7 @@ impl SettingsWindow {
                                     self.commit_settings();
                                 }
                                 self.skins = load_all_skins();
+                                self.skins_loaded = true;
                                 self.skin_thumbs.clear();
                                 self.bus.send(AppEvent::SkinsUpdated);
                                 self.set_toast(i18n::tr(lang, "Скин удалён", "Skin deleted"));
@@ -2510,120 +2737,144 @@ impl SettingsWindow {
             .spacing([12.0, 12.0])
             .show(ui, |ui| {
                 for (idx, rec) in skins_clone.iter().enumerate() {
-                    let tex = self.ensure_skin_thumb(rec);
-                    let active = self.settings.active_skin_id == rec.id;
-
                     let (rect, mut resp) =
                         ui.allocate_exact_size(Vec2::new(card_w, 174.0), Sense::click());
-                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hovered = resp.hovered();
 
-                    // Top-right circular action buttons hit rects
-                    let exp_r = Rect::from_min_size(
-                        Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
-                        Vec2::new(26.0, 26.0),
-                    );
-                    let del_r = Rect::from_min_size(
-                        Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
-                        Vec2::new(26.0, 26.0),
-                    );
-                    let ptr_pos = ui.ctx().pointer_hover_pos();
-                    let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
-                    let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
-                    if over_exp {
-                        resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
-                    } else if over_del {
-                        resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
-                    }
+                    if ui.is_rect_visible(rect) {
+                        let tex = self.ensure_skin_thumb(rec);
+                        let active = self.settings.active_skin_id == rec.id;
 
-                    let bg = if active {
-                        pal.accent_soft
-                    } else if hovered {
-                        pal.surface_hover
-                    } else {
-                        pal.surface
-                    };
-                    let p = ui.painter();
-                    p.rect_filled(rect, CornerRadius::same(16), bg);
-                    if active {
-                        p.rect_stroke(
-                            rect,
-                            CornerRadius::same(16),
-                            Stroke::new(2.0, pal.accent),
-                            StrokeKind::Inside,
+                        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+
+                        // Top-right circular action buttons hit rects
+                        let exp_r = Rect::from_min_size(
+                            Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
+                            Vec2::new(26.0, 26.0),
                         );
-                    }
-
-                    // Sprite thumbnail centered
-                    let img_rect = Rect::from_center_size(
-                        Pos2::new(rect.center().x, rect.top() + 66.0),
-                        Vec2::new(114.0, 100.0),
-                    );
-                    p.image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-
-                    // Name + Meta
-                    p.text(
-                        Pos2::new(rect.center().x, rect.bottom() - 36.0),
-                        egui::Align2::CENTER_CENTER,
-                        &rec.name,
-                        egui::FontId::proportional(14.0),
-                        pal.ink,
-                    );
-                    let meta = if rec.builtin {
-                        i18n::tr(lang, "Встроенный", "Built-in")
-                    } else {
-                        i18n::tr(lang, "Пользовательский", "Custom")
-                    };
-                    p.text(
-                        Pos2::new(rect.center().x, rect.bottom() - 17.0),
-                        egui::Align2::CENTER_CENTER,
-                        meta,
-                        egui::FontId::proportional(11.5),
-                        pal.ink_muted,
-                    );
-
-                    // Circular Export button
-                    p.circle_filled(
-                        exp_r.center(),
-                        13.0,
-                        if over_exp { pal.accent } else { pal.field_bg },
-                    );
-                    p.text(
-                        exp_r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "↓",
-                        egui::FontId::proportional(13.0),
-                        if over_exp { Color32::WHITE } else { pal.ink_secondary },
-                    );
-
-                    // Circular Delete button (custom skins only)
-                    if !rec.builtin {
-                        p.circle_filled(
-                            del_r.center(),
-                            13.0,
-                            if over_del { pal.danger } else { pal.danger_soft },
+                        let del_r = Rect::from_min_size(
+                            Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
+                            Vec2::new(26.0, 26.0),
                         );
-                        p.text(
-                            del_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "×",
-                            egui::FontId::proportional(14.0),
-                            if over_del { Color32::WHITE } else { pal.danger },
-                        );
-                    }
+                        let ptr_pos = ui.ctx().pointer_hover_pos();
+                        let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
+                        let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
 
-                    if resp.clicked() {
-                        if over_exp {
-                            export_skin = Some(rec.clone());
-                        } else if over_del {
-                            ask_delete = Some((rec.id.clone(), rec.name.clone()));
+                        let bg = if active {
+                            pal.accent_soft
+                        } else if hovered {
+                            pal.surface_hover
                         } else {
-                            clicked_skin = Some(rec.clone());
+                            pal.surface
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::same(16), bg);
+                        if active {
+                            p.rect_stroke(
+                                rect,
+                                CornerRadius::same(16),
+                                Stroke::new(2.0_f32, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        // Sprite thumbnail centered
+                        let img_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.top() + 66.0),
+                            Vec2::new(114.0_f32.min(rect.width() - 12.0), 100.0),
+                        );
+                        p.image(
+                            tex.id(),
+                            img_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+
+                        // Name + Meta (truncated to fit cleanly inside card + hard clip guard)
+                        let name_font = egui::FontId::proportional(14.0);
+                        let (display_name, name_truncated) = truncate_text_to_width(
+                            p,
+                            &rec.name,
+                            name_font.clone(),
+                            (rect.width() - 18.0).max(40.0),
+                        );
+                        if over_exp {
+                            resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
+                        } else if over_del {
+                            resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
+                        } else if name_truncated {
+                            resp = resp.on_hover_text(&rec.name);
+                        }
+
+                        let card_p = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(6.0, 2.0)));
+                        card_p.text(
+                            Pos2::new(rect.center().x, rect.bottom() - 36.0),
+                            egui::Align2::CENTER_CENTER,
+                            &display_name,
+                            name_font,
+                            pal.ink,
+                        );
+                        let meta = if rec.builtin {
+                            i18n::tr(lang, "Встроенный", "Built-in")
+                        } else {
+                            i18n::tr(lang, "Пользовательский", "Custom")
+                        };
+                        card_p.text(
+                            Pos2::new(rect.center().x, rect.bottom() - 17.0),
+                            egui::Align2::CENTER_CENTER,
+                            meta,
+                            egui::FontId::proportional(11.5),
+                            pal.ink_muted,
+                        );
+
+                        // Circular Export JSON button (vector download arrow + tray)
+                        let c = exp_r.center();
+                        p.circle_filled(
+                            c,
+                            13.0,
+                            if over_exp { pal.accent } else { pal.field_bg },
+                        );
+                        if !over_exp {
+                            p.circle_stroke(c, 12.5, Stroke::new(1.0_f32, pal.border));
+                        }
+                        let exp_fg = if over_exp { Color32::WHITE } else { pal.ink_secondary };
+                        let exp_st = Stroke::new(1.5_f32, exp_fg);
+                        p.line_segment([Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 1.8)], exp_st);
+                        p.line_segment([Pos2::new(c.x - 3.0, c.y - 1.0), Pos2::new(c.x, c.y + 2.0)], exp_st);
+                        p.line_segment([Pos2::new(c.x + 3.0, c.y - 1.0), Pos2::new(c.x, c.y + 2.0)], exp_st);
+                        p.line_segment([Pos2::new(c.x - 4.2, c.y + 4.4), Pos2::new(c.x + 4.2, c.y + 4.4)], exp_st);
+
+                        // Circular Delete button (custom skins only, symmetric vector ×)
+                        if !rec.builtin {
+                            let c = del_r.center();
+                            p.circle_filled(
+                                c,
+                                13.0,
+                                if over_del { pal.danger } else { pal.danger_soft },
+                            );
+                            if !over_del {
+                                p.circle_stroke(c, 12.5, Stroke::new(1.0_f32, pal.border));
+                            }
+                            let del_fg = if over_del { Color32::WHITE } else { pal.danger };
+                            let del_st = Stroke::new(1.5_f32, del_fg);
+                            p.line_segment(
+                                [Pos2::new(c.x - 3.5, c.y - 3.5), Pos2::new(c.x + 3.5, c.y + 3.5)],
+                                del_st,
+                            );
+                            p.line_segment(
+                                [Pos2::new(c.x + 3.5, c.y - 3.5), Pos2::new(c.x - 3.5, c.y + 3.5)],
+                                del_st,
+                            );
+                        }
+
+                        if resp.clicked() {
+                            if over_exp {
+                                export_skin = Some(rec.clone());
+                            } else if over_del {
+                                ask_delete = Some((rec.id.clone(), rec.name.clone()));
+                            } else {
+                                clicked_skin = Some(rec.clone());
+                            }
                         }
                     }
 
@@ -2635,24 +2886,17 @@ impl SettingsWindow {
 
         if let Some(rec) = clicked_skin {
             self.settings.active_skin_id = rec.id.clone();
-            self.studio_compiled = Some(CompiledSkin::compile(rec.skin));
+            self.studio_compiled = None;
+            self.wardrobe_compiled = None;
             self.acc_thumbs.clear();
             self.commit_settings();
         }
         if let Some(rec) = export_skin {
-            let fname = format!("{}.json", rec.id);
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&fname)
-                .add_filter("Pixel Pal Skin (JSON)", &["json"])
-                .save_file()
-            {
-                if std::fs::write(&path, &rec.raw_json).is_ok() {
-                    self.set_toast(match lang {
-                        Lang::Ru => format!("Скин «{}» выгружен в .json", rec.name),
-                        Lang::En => format!("Exported «{}» as .json", rec.name),
-                    });
-                }
-            }
+            self.pending_dialog = Some(PendingFileDialog::ExportSkinJson {
+                name: rec.name,
+                id: rec.id,
+                raw: rec.raw_json.into_owned(),
+            });
         }
         if let Some(d) = ask_delete {
             self.delete_confirm_skin = Some(d);
@@ -2661,11 +2905,12 @@ impl SettingsWindow {
     }
 
     fn ui_studio_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
-        // Studio Card (buttons in header right, 2-col body: JSON left, sunken preview right)
+        // Studio Card (wrapped action row at top of card body, editable name, 2-col JSON + preview)
         let mut do_copy_prompt = false;
         let mut do_load_file = false;
         let mut do_save_skin = false;
         let mut json_changed = false;
+        let mut name_changed = false;
 
         tg_card(
             ui,
@@ -2673,34 +2918,67 @@ impl SettingsWindow {
             i18n::tr(lang, "Создать или загрузить скин", "Create or Import Skin"),
             i18n::tr(
                 lang,
-                "Скопируй промпт → отправь в нейросеть с описанием → вставь JSON ниже.",
-                "Copy the prompt → send it to an AI with your description → paste the JSON below.",
+                "Скопируй промпт → отправь в нейросеть с описанием → вставь JSON ниже или загрузи .json файл.",
+                "Copy the prompt → send it to an AI with your description → paste JSON below or load a .json file.",
             ),
+            |_| {},
             |ui| {
-                if tg_capsule_btn(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Загрузить .json", "Load .json"),
-                    BtnKind::Secondary,
-                    true,
-                )
-                .clicked()
-                {
-                    do_load_file = true;
-                }
-                if tg_capsule_btn(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Скопировать промпт", "Copy Prompt"),
-                    BtnKind::Primary,
-                    true,
-                )
-                .clicked()
-                {
-                    do_copy_prompt = true;
-                }
-            },
-            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Скопировать промпт", "Copy Prompt"),
+                        BtnKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_copy_prompt = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Загрузить JSON", "Load JSON"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_load_file = true;
+                    }
+                });
+                ui.add_space(12.0);
+
+                // Editable single-line Skin Name input synced with JSON
+                let name_label = i18n::tr(lang, "Название скина", "Skin name");
+                let name_w = (ui.available_width() - 140.0).max(160.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    ui.label(
+                        RichText::new(name_label)
+                            .size(13.0)
+                            .color(pal.ink_secondary),
+                    );
+                    let name_resp = tg_text_input(
+                        ui,
+                        pal,
+                        "tg_studio_skin_name",
+                        &mut self.studio_skin_name,
+                        name_w,
+                        i18n::tr(lang, "Например: Кот-пиксель", "e.g. Pixel Cat"),
+                        egui::FontId::proportional(13.0),
+                        Align::LEFT,
+                        Some(48),
+                        false,
+                    );
+                    if name_resp.changed() {
+                        name_changed = true;
+                        self.studio_name_edited = !self.studio_skin_name.trim().is_empty();
+                    }
+                });
+                ui.add_space(10.0);
+
                 let total_w = ui.available_width();
                 let preview_w = 224.0;
                 let gap = 16.0;
@@ -2734,9 +3012,25 @@ impl SettingsWindow {
                             }
 
                             if !self.studio_warnings.is_empty() {
-                                ui.label(i18n::tr(lang, "Предупреждения скина", "Skin warnings"));
-                                egui::ScrollArea::vertical().max_height(72.).show(ui, |ui| {
-                                    for w in &self.studio_warnings { ui.label(w); }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(i18n::tr(
+                                        lang,
+                                        "Предупреждения скина",
+                                        "Skin warnings",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.ink_secondary),
+                                );
+                                egui::ScrollArea::vertical().max_height(72.0).show(ui, |ui| {
+                                    for w in &self.studio_warnings {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(w).size(12.0).color(pal.ink_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                 });
                             }
                             if !self.studio_errors.is_empty() {
@@ -2766,18 +3060,35 @@ impl SettingsWindow {
                                     .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width((editor_w - 24.0).max(120.0));
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(i18n::tr(
-                                                    lang,
-                                                    "✓ Скин валиден и готов к сохранению.",
-                                                    "✓ Skin JSON is valid and ready to save.",
-                                                ))
-                                                .color(pal.success)
-                                                .size(12.0),
-                                            )
-                                            .wrap(),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (chk_r, _) = ui.allocate_exact_size(
+                                                Vec2::new(12.0, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            let c = chk_r.center();
+                                            let st = Stroke::new(1.8_f32, pal.success);
+                                            ui.painter().line_segment(
+                                                [Pos2::new(c.x - 4.0, c.y + 0.2), Pos2::new(c.x - 1.2, c.y + 3.0)],
+                                                st,
+                                            );
+                                            ui.painter().line_segment(
+                                                [Pos2::new(c.x - 1.2, c.y + 3.0), Pos2::new(c.x + 4.2, c.y - 2.8)],
+                                                st,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(i18n::tr(
+                                                        lang,
+                                                        "Скин валиден и готов к сохранению.",
+                                                        "Skin JSON is valid and ready to save.",
+                                                    ))
+                                                    .color(pal.success)
+                                                    .size(12.0),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
                                     });
                             }
                         },
@@ -2845,7 +3156,7 @@ impl SettingsWindow {
                                             p.circle_stroke(
                                                 r.center(),
                                                 14.25,
-                                                Stroke::new(1.5, pal.accent),
+                                                Stroke::new(1.5_f32, pal.accent),
                                             );
                                         }
                                         draw_mood_emoji(p, r.center(), m);
@@ -2933,38 +3244,38 @@ impl SettingsWindow {
             },
         );
 
-        if do_copy_prompt {
-            if crate::watcher::set_clipboard_text(&SKIN_PROMPT).is_ok() {
+        if do_copy_prompt
+            && crate::watcher::set_clipboard_text(&SKIN_PROMPT).is_ok() {
                 self.set_toast(i18n::tr(
                     lang,
                     "Промпт скопирован в буфер обмена",
                     "Prompt copied to clipboard",
                 ));
             }
-        }
         if do_load_file {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("JSON", &["json"])
-                .pick_file()
-            {
-                if let Ok(txt) = std::fs::read_to_string(path) {
-                    self.studio_json = txt;
-                    self.revalidate_studio();
-                }
-            }
+            self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+        }
+        if name_changed {
+            self.apply_studio_skin_name_to_json();
         }
         if json_changed {
-            self.revalidate_studio();
+            self.on_studio_json_changed();
         }
         if do_save_skin {
+            if self.studio_name_edited && !self.studio_skin_name.trim().is_empty() {
+                self.apply_studio_skin_name_to_json();
+            }
             let res = validate_skin_json(&self.studio_json);
             if res.valid {
                 if let Some(skin) = res.skin {
                     if let Ok(saved_id) = storage::save_custom_skin(&skin.id, &res.cleaned_json) {
                         self.settings.active_skin_id = saved_id;
                         self.skins = load_all_skins();
+                        self.skins_loaded = true;
                         self.skin_thumbs.clear();
                         self.studio_json.clear();
+                        self.studio_skin_name.clear();
+                        self.studio_name_edited = false;
                         self.commit_settings();
                         self.bus.send(AppEvent::SkinsUpdated);
                         self.set_toast(i18n::tr(
@@ -2975,6 +3286,105 @@ impl SettingsWindow {
                     }
                 }
             }
+        }
+    }
+
+    fn strip_markdown_json_fence(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            if let Some(first_nl) = trimmed.find('\n') {
+                let after_open = &trimmed[first_nl + 1..];
+                if let Some(close_idx) = after_open.rfind("```") {
+                    return after_open[..close_idx].trim();
+                }
+            }
+        }
+        trimmed
+    }
+
+    fn on_studio_json_changed(&mut self) {
+        self.studio_name_edited = false;
+        if self.studio_json.trim().is_empty() {
+            self.studio_skin_name.clear();
+            self.revalidate_studio();
+        } else {
+            self.revalidate_studio();
+            self.sync_studio_name_from_json();
+        }
+    }
+
+    fn sync_studio_name_from_json(&mut self) {
+        let cleaned = Self::strip_markdown_json_fence(&self.studio_json);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                self.studio_skin_name = name.to_string();
+                return;
+            }
+        }
+        if cleaned.is_empty() {
+            self.studio_skin_name.clear();
+        }
+    }
+
+    fn apply_studio_skin_name_to_json(&mut self) {
+        let trimmed = self.studio_skin_name.trim().to_string();
+        let cleaned = Self::strip_markdown_json_fence(&self.studio_json);
+        if cleaned.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(cleaned) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "name".to_string(),
+                    serde_json::Value::String(trimmed.clone()),
+                );
+                let has_valid_id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_valid_id {
+                    obj.insert(
+                        "id".to_string(),
+                        serde_json::Value::String(Self::slugify_skin_id(&trimmed)),
+                    );
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                    self.studio_json = pretty;
+                }
+            }
+        }
+        self.revalidate_studio();
+    }
+
+    fn slugify_skin_id(name: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if matches!(ch, ' ' | '-' | '_' | '.') && !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+            if slug.len() >= 32 {
+                break;
+            }
+        }
+        let slug = slug.trim_matches('-');
+        if !slug.is_empty() && !crate::skins::is_builtin_skin(slug) {
+            return slug.to_string();
+        }
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in name.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        if !slug.is_empty() {
+            format!("{slug}-{:04x}", h & 0xffff)
+        } else {
+            format!("custom-skin-{:04x}", h & 0xffff)
         }
     }
 
@@ -3150,11 +3560,7 @@ impl SettingsWindow {
 
         if do_away {
             self.bus.send(AppEvent::ToggleAwayBreak);
-            let grace = self.settings.away_grace_sec;
-            self.set_toast(match lang {
-                Lang::Ru => format!("Перерыв запущен — отсчёт начнётся через {grace} сек"),
-                Lang::En => format!("Break started — idle tracking begins in {grace}s"),
-            });
+            self.set_toast(i18n::tr(lang, "Перерыв переключён", "Break toggled"));
         }
 
         if test_soft {
@@ -3167,8 +3573,300 @@ impl SettingsWindow {
             self.bus.send(AppEvent::ResetBreakTimer);
             self.set_toast(i18n::tr(lang, "Таймер перерыва перезапущен", "Break timer restarted"));
         }
+
+        // Smoke Timer Card
+        let mut smoke_changed = false;
+        let mut do_smoke_off_sched = false;
+        let mut do_smoke_prompt = false;
+        self.search.anchor(ui, K::SmokeTimer);
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Таймер перекуров (Smoke Timer)", "Smoke Timer"),
+            i18n::tr(
+                lang,
+                "Равномерно распределяет дневной лимит по активным часам дня. Можно отказаться от перекура и копить сэкономленные.",
+                "Evenly paces your daily quota across waking hours. Skip breaks when offered to build your saved streak.",
+            ),
+            |_| {},
+            |ui| {
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Разрешения на перекур от персонажа", "Companion-paced smoke approvals"),
+                    i18n::tr(
+                        lang,
+                        "Персонаж подскажет, когда можно выйти на перекур, а в остальное время напомнит подождать",
+                        "Companion notifies you when a smoke break is due and paces the rest of the day",
+                    ),
+                    &mut self.settings.smoke_timer_enabled,
+                    false,
+                ) {
+                    if self.settings.smoke_timer_enabled {
+                        self.settings.smoke_prompt_answered = true;
+                    }
+                    changed = true;
+                    smoke_changed = true;
+                }
+
+                // Daily limit stepper + quick chips
+                tg_centered_row(ui, 36.0, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Лимит сигарет в день", "Daily smoke limit"))
+                            .size(13.5)
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if personal::chip(ui, pal, "+", false).clicked()
+                            && self.settings.smoke_daily_limit < 60
+                        {
+                            self.settings.smoke_daily_limit += 1;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(self.settings.smoke_daily_limit.to_string())
+                                .size(15.0)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if personal::chip(ui, pal, "−", false).clicked()
+                            && self.settings.smoke_daily_limit > 1
+                        {
+                            self.settings.smoke_daily_limit -= 1;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    for preset in [5u32, 10, 15, 20] {
+                        let lbl = preset.to_string();
+                        if personal::chip(ui, pal, &lbl, self.settings.smoke_daily_limit == preset)
+                            .clicked()
+                            && self.settings.smoke_daily_limit != preset
+                        {
+                            self.settings.smoke_daily_limit = preset;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+
+                // Active waking hours row
+                tg_centered_row(ui, 36.0, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Активные часы дня", "Active waking hours"))
+                            .size(13.5)
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if personal::chip(ui, pal, "+", false).clicked() {
+                            self.settings.smoke_sleep_hour =
+                                (self.settings.smoke_sleep_hour + 1) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{:02}:00", self.settings.smoke_sleep_hour))
+                                .size(13.5)
+                                .monospace()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if personal::chip(ui, pal, "−", false).clicked() {
+                            self.settings.smoke_sleep_hour =
+                                (self.settings.smoke_sleep_hour + 23) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(RichText::new("—").size(13.5).color(pal.ink_muted));
+                        if personal::chip(ui, pal, "+", false).clicked() {
+                            self.settings.smoke_wake_hour =
+                                (self.settings.smoke_wake_hour + 1) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{:02}:00", self.settings.smoke_wake_hour))
+                                .size(13.5)
+                                .monospace()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if personal::chip(ui, pal, "−", false).clicked() {
+                            self.settings.smoke_wake_hour =
+                                (self.settings.smoke_wake_hour + 23) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                // Live status summary box
+                let snap = crate::smoke_timer::current_smoke_snapshot();
+                let limit = self.settings.smoke_daily_limit.clamp(1, 60);
+                let interval_min = crate::smoke_timer::equal_interval_sec(
+                    limit,
+                    self.settings.smoke_wake_hour,
+                    self.settings.smoke_sleep_hour,
+                ) / 60;
+                let interval_lbl = {
+                    let h = interval_min / 60;
+                    let m = interval_min % 60;
+                    match lang {
+                        Lang::Ru => {
+                            if h > 0 && m > 0 {
+                                format!("Равный интервал: {h} ч {m} мин")
+                            } else if h > 0 {
+                                format!("Равный интервал: {h} ч")
+                            } else {
+                                format!("Равный интервал: {m} мин")
+                            }
+                        }
+                        Lang::En => {
+                            if h > 0 && m > 0 {
+                                format!("Equal interval: {h}h {m}m")
+                            } else if h > 0 {
+                                format!("Equal interval: {h}h")
+                            } else {
+                                format!("Equal interval: {m}m")
+                            }
+                        }
+                    }
+                };
+                let next_lbl = if !self.settings.smoke_timer_enabled {
+                    i18n::tr(lang, "Выключен", "Disabled").to_string()
+                } else if snap.smoked_today >= limit {
+                    i18n::tr(lang, "Лимит исчерпан до утра", "Daily limit reached until morning")
+                        .to_string()
+                } else if let Some(ts) = snap.next_due_ts {
+                    if ts <= chrono::Local::now().timestamp() {
+                        i18n::tr(lang, "Доступно сейчас", "Available now").to_string()
+                    } else {
+                        crate::smoke_timer::format_time_hhmm(ts)
+                    }
+                } else {
+                    i18n::tr(lang, "Доступно сейчас", "Available now").to_string()
+                };
+
+                egui::Frame::NONE
+                    .fill(pal.surface_sunken)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::tr(lang, "Сегодня:", "Today:"))
+                                    .size(12.5)
+                                    .color(pal.ink_muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} / {limit}", snap.smoked_today))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if snap.smoked_today >= limit {
+                                        pal.danger
+                                    } else {
+                                        pal.ink
+                                    }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&next_lbl)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if self.settings.smoke_timer_enabled {
+                                            pal.accent
+                                        } else {
+                                            pal.ink_muted
+                                        }),
+                                );
+                                ui.label(
+                                    RichText::new(i18n::tr(lang, "Следующий:", "Next allowed:"))
+                                        .size(12.5)
+                                        .color(pal.ink_muted),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&interval_lbl)
+                                .size(12.5)
+                                .color(pal.ink_secondary),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(match lang {
+                                Lang::Ru => format!(
+                                    "Пропущено / сэкономлено: {} (всего: {})",
+                                    snap.skipped_today, snap.total_skipped
+                                ),
+                                Lang::En => format!(
+                                    "Skipped / saved: {} (total: {})",
+                                    snap.skipped_today, snap.total_skipped
+                                ),
+                            })
+                            .size(12.5)
+                            .color(pal.success),
+                        );
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Покурил вне графика", "Smoked off-schedule"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_smoke_off_sched = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Опрос от персонажа", "Character question"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_smoke_prompt = true;
+                    }
+                });
+            },
+        );
+
         if changed {
             self.commit_settings();
+        }
+        if smoke_changed {
+            self.bus.send(AppEvent::SmokeStateChanged);
+        }
+        if do_smoke_off_sched {
+            self.bus.send(AppEvent::SmokeLogOffSchedule);
+            self.set_toast(i18n::tr(
+                lang,
+                "Перекур вне графика записан",
+                "Off-schedule smoke logged",
+            ));
+        }
+        if do_smoke_prompt {
+            self.bus.send(AppEvent::SmokePromptTrigger);
+            self.set_toast(i18n::tr(
+                lang,
+                "Персонаж сейчас спросит про перекуры",
+                "Character will ask about smoking",
+            ));
         }
     }
 
@@ -3191,6 +3889,8 @@ impl SettingsWindow {
         let mut changed = false;
         #[cfg(windows)]
         let mut toast_supp_changed = false;
+        #[cfg(windows)]
+        let mut notif_sound_supp_changed = false;
         let mut send_test = false;
 
         tg_card(
@@ -3201,14 +3901,20 @@ impl SettingsWindow {
             |_| {},
             |ui| {
                 self.search.anchor(ui, K::Notify);
-                changed |= tg_switch_row(
+                if tg_switch_row(
                     ui,
                     pal,
                     if cfg!(target_os = "macos") { i18n::mac_text(lang,"react") } else { i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications") },
                     if cfg!(windows) { i18n::tr(lang, "Эмоция + облачко с названием приложения и текстом", "Show an expression and bubble with app name and message") } else { i18n::mac_text(lang,"banners") },
                     &mut self.settings.notifications_enabled,
                     false,
-                );
+                ) {
+                    changed = true;
+                    #[cfg(windows)]
+                    {
+                        notif_sound_supp_changed = true;
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if self.settings.notifications_enabled && tg_capsule_btn(ui,pal,i18n::mac_text(lang,"access"),BtnKind::Secondary,true).clicked() {
                     let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
@@ -3231,9 +3937,102 @@ impl SettingsWindow {
                     changed = true;
                     toast_supp_changed = true;
                 }
+                #[cfg(windows)]
+                self.search.anchor(ui, K::MuteSysNotif);
+                #[cfg(windows)]
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Выключать звук системных уведомлений", "Mute system notification sounds"),
+                    i18n::tr(
+                        lang,
+                        "Автоматически отключает стандартные звуки уведомлений Windows, пока включены уведомления в Pixel Pal",
+                        "Automatically silences Windows notification chimes while Pixel Pal notifications are enabled",
+                    ),
+                    &mut self.settings.mute_system_notification_sound,
+                    true,
+                ) {
+                    changed = true;
+                    notif_sound_supp_changed = true;
+                }
 
                 let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(12.0);
+
+                // Custom Notification Sound row
+                self.search.anchor(ui, K::CustomSound);
+                let custom_trimmed = self.settings.custom_notification_sound.trim();
+                let current_sound_name = if custom_trimmed.is_empty() {
+                    i18n::tr(lang, "Встроенный 8-бит синтезатор", "Built-in 8-bit synth").to_string()
+                } else {
+                    std::path::Path::new(custom_trimmed)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(custom_trimmed)
+                        .to_string()
+                };
+                ui.label(
+                    RichText::new(i18n::tr(lang, "Свой звук уведомлений", "Custom notification sound"))
+                        .size(14.0)
+                        .color(pal.ink),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(current_sound_name)
+                        .size(12.5)
+                        .color(if custom_trimmed.is_empty() { pal.ink_muted } else { pal.accent }),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Выбрать файл…", "Choose file…"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.pending_dialog = Some(PendingFileDialog::PickNotificationSound);
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Прослушать", "Preview"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        crate::sound::play_notification_sound(
+                            self.settings.notification_volume.max(35) as u8,
+                            &self.settings.custom_notification_sound,
+                        );
+                    }
+                    if !self.settings.custom_notification_sound.trim().is_empty()
+                        && tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Сбросить", "Reset"),
+                            BtnKind::DangerSoft,
+                            true,
+                        )
+                        .clicked()
+                    {
+                        self.settings.custom_notification_sound.clear();
+                        changed = true;
+                        self.set_toast(i18n::tr(
+                            lang,
+                            "Восстановлен встроенный 8-бит звук",
+                            "Restored built-in 8-bit synth",
+                        ));
+                    }
+                });
+                ui.add_space(12.0);
+
+                let (sep_r2, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r2, 0.0, pal.border);
                 ui.add_space(12.0);
 
                 self.search.anchor(ui, K::Bubble);
@@ -3325,6 +4124,12 @@ impl SettingsWindow {
                 self.settings.replace_windows_toasts,
             );
         }
+        #[cfg(windows)]
+        if notif_sound_supp_changed {
+            crate::win_monitor::set_windows_notification_sounds_suppressed(
+                self.settings.notifications_enabled && self.settings.mute_system_notification_sound,
+            );
+        }
         if changed {
             self.commit_settings();
         }
@@ -3366,6 +4171,245 @@ impl SettingsWindow {
                 }
             },
             |ui| {
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(
+                        lang,
+                        "Скрывать помощника при скриншоте",
+                        "Hide companion on screenshot",
+                    ),
+                    i18n::tr(
+                        lang,
+                        "Временно прячет персонажа перед захватом экрана (выключите, чтобы он попадал в кадр)",
+                        "Temporarily hides the character before screen capture (turn off to include it in shots)",
+                    ),
+                    &mut self.settings.hide_on_screenshot,
+                    false,
+                ) {
+                    self.commit_settings();
+                }
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(10.0);
+
+                #[cfg(windows)]
+                {
+                    self.search.anchor(ui, K::PrtSc);
+                    if tg_switch_row(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Отключить системный перехват PrtSc", "Disable system PrtSc capture"),
+                        i18n::tr(
+                            lang,
+                            "Отключает срабатывание системных Ножниц Windows в реестре и выставляет PrtSc / Ctrl + PrtSc",
+                            "Disables Windows Snipping Tool on Print Screen in Registry and sets PrtSc / Ctrl + PrtSc",
+                        ),
+                        &mut self.settings.disable_system_prtsc,
+                        false,
+                    ) {
+                        if self.settings.disable_system_prtsc {
+                            match crate::win_monitor::set_system_prtsc_disabled(true) {
+                                Ok(()) => {
+                                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                                        MOD_CONTROL, MOD_NOREPEAT,
+                                    };
+                                    let main_hwnd = self.bus.main_hwnd();
+                                    let prtsc_region = Some((MOD_NOREPEAT, 0x2C));
+                                    let prtsc_full = Some((MOD_NOREPEAT | MOD_CONTROL, 0x2C));
+                                    // Unbind swapped/conflicting old slots first so they cannot block each other.
+                                    if crate::screenshot::parse_hotkey(&self.settings.screenshot_hotkey)
+                                        == prtsc_full
+                                        && crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "",
+                                        )
+                                    {
+                                        self.settings.screenshot_hotkey.clear();
+                                    }
+                                    if crate::screenshot::parse_hotkey(
+                                        &self.settings.screenshot_full_hotkey,
+                                    ) == prtsc_region
+                                        && crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_FULL,
+                                            "",
+                                        )
+                                    {
+                                        self.settings.screenshot_full_hotkey.clear();
+                                    }
+                                    let mut region_ok = false;
+                                    let mut full_ok = false;
+                                    // Windows 11 explorer.exe releases VK_SNAPSHOT asynchronously (~30-250ms)
+                                    // after WM_SETTINGCHANGE("Keyboard"); micro-retry up to 250ms to claim
+                                    // native kernel RegisterHotKey immediately instead of leaving WH_KEYBOARD_LL active.
+                                    for attempt in 0..10 {
+                                        if !region_ok || crate::screenshot::is_prtsc_ll_active() {
+                                            region_ok = crate::screenshot::bind_shortcut(
+                                                main_hwnd,
+                                                crate::screenshot::HOTKEY_ID_REGION,
+                                                "PrintScreen",
+                                            );
+                                        }
+                                        if !full_ok || crate::screenshot::is_prtsc_ll_active() {
+                                            full_ok = crate::screenshot::bind_shortcut(
+                                                main_hwnd,
+                                                crate::screenshot::HOTKEY_ID_FULL,
+                                                "Ctrl+PrintScreen",
+                                            );
+                                        }
+                                        if region_ok
+                                            && full_ok
+                                            && !crate::screenshot::is_prtsc_ll_active()
+                                        {
+                                            break;
+                                        }
+                                        if attempt < 9 {
+                                            std::thread::sleep(Duration::from_millis(25));
+                                        }
+                                    }
+                                    if region_ok {
+                                        self.settings.screenshot_hotkey = "PrintScreen".to_string();
+                                    }
+                                    if full_ok {
+                                        self.settings.screenshot_full_hotkey =
+                                            "Ctrl+PrintScreen".to_string();
+                                    }
+                                    self.commit_settings();
+                                    self.set_toast(match (region_ok, full_ok) {
+                                        (true, true) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
+                                            "System PrtSc disabled: bound PrtSc and Ctrl + PrtSc",
+                                        ),
+                                        (true, false) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён: назначен PrtSc, но Ctrl + PrtSc занят",
+                                            "System PrtSc disabled: bound PrtSc, but Ctrl + PrtSc is unavailable",
+                                        ),
+                                        (false, true) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён: назначен Ctrl + PrtSc, но PrtSc занят",
+                                            "System PrtSc disabled: bound Ctrl + PrtSc, but PrtSc is unavailable",
+                                        ),
+                                        (false, false) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён, но не удалось назначить PrtSc и Ctrl + PrtSc",
+                                            "System PrtSc disabled, but failed to bind PrtSc and Ctrl + PrtSc",
+                                        ),
+                                    });
+                                }
+                                Err(err) => {
+                                    self.settings.disable_system_prtsc =
+                                        crate::win_monitor::is_system_prtsc_disabled();
+                                    self.set_toast(match lang {
+                                        Lang::Ru => format!("Не удалось изменить реестр: {err}"),
+                                        Lang::En => format!("Failed to update Registry: {err}"),
+                                    });
+                                }
+                            }
+                        } else {
+                            match crate::win_monitor::set_system_prtsc_disabled(false) {
+                                Ok(()) => {
+                                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                                        MOD_CONTROL, MOD_NOREPEAT,
+                                    };
+                                    let main_hwnd = self.bus.main_hwnd();
+                                    let mut region_reset_default = false;
+                                    let mut region_unbound = false;
+                                    let mut full_unbound = false;
+                                    let mut unbind_failed = false;
+                                    if crate::screenshot::parse_hotkey(&self.settings.screenshot_hotkey)
+                                        == Some((MOD_NOREPEAT, 0x2C))
+                                    {
+                                        if crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "Alt+Shift+S",
+                                        ) {
+                                            self.settings.screenshot_hotkey = "Alt+Shift+S".to_string();
+                                            region_reset_default = true;
+                                        } else if crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "",
+                                        ) {
+                                            self.settings.screenshot_hotkey.clear();
+                                            region_unbound = true;
+                                        } else {
+                                            unbind_failed = true;
+                                        }
+                                    }
+                                    if matches!(
+                                        crate::screenshot::parse_hotkey(
+                                            &self.settings.screenshot_full_hotkey,
+                                        ),
+                                        Some((m, 0x2C))
+                                            if m == (MOD_NOREPEAT | MOD_CONTROL)
+                                                || m == MOD_NOREPEAT
+                                    ) {
+                                        if crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_FULL,
+                                            "",
+                                        ) {
+                                            self.settings.screenshot_full_hotkey.clear();
+                                            full_unbound = true;
+                                        } else {
+                                            unbind_failed = true;
+                                        }
+                                    }
+                                    self.commit_settings();
+                                    self.set_toast(if unbind_failed {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен, но не удалось освободить хоткей скриншота",
+                                            "System PrtSc restored, but failed to release screenshot hotkey",
+                                        )
+                                    } else if region_unbound {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен; PrtSc отвязан (Alt + Shift + S занят)",
+                                            "System PrtSc restored; PrintScreen unbound (Alt + Shift + S is unavailable)",
+                                        )
+                                    } else if region_reset_default {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен; хоткей области сброшен на Alt + Shift + S",
+                                            "System PrtSc restored; area hotkey reset to Alt + Shift + S",
+                                        )
+                                    } else if full_unbound {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен; Ctrl + PrtSc отвязан",
+                                            "System PrtSc restored; Ctrl + PrtSc unbound",
+                                        )
+                                    } else {
+                                        i18n::tr(
+                                            lang,
+                                            "Системное срабатывание PrtSc восстановлено",
+                                            "System PrtSc behavior restored",
+                                        )
+                                    });
+                                }
+                                Err(err) => {
+                                    self.settings.disable_system_prtsc =
+                                        crate::win_monitor::is_system_prtsc_disabled();
+                                    self.set_toast(match lang {
+                                        Lang::Ru => format!("Не удалось изменить реестр: {err}"),
+                                        Lang::En => format!("Failed to update Registry: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                    ui.add_space(10.0);
+                }
+
                 let region_busy = !self.settings.screenshot_hotkey.is_empty()
                     && !crate::screenshot::registered(crate::screenshot::HOTKEY_ID_REGION);
                 let full_busy = !self.settings.screenshot_full_hotkey.is_empty()
@@ -3514,7 +4558,7 @@ impl SettingsWindow {
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
                 ui.add_space(10.0);
 
-                let btn_label = if cfg!(target_os = "macos") { i18n::mac_text(lang,"keyboard") } else { i18n::tr(lang, "Настройки Windows ↗", "Windows Settings ↗") };
+                let btn_label = if cfg!(target_os = "macos") { i18n::mac_text(lang,"keyboard") } else { i18n::tr(lang, "Настройки Windows →", "Windows Settings →") };
                 let btn_galley = ui.painter().layout_no_wrap(
                     btn_label.to_string(),
                     egui::FontId::proportional(13.5),
@@ -3943,7 +4987,7 @@ impl SettingsWindow {
                                 p.rect_stroke(
                                     card_r,
                                     0.0,
-                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                                     StrokeKind::Inside,
                                 );
                                 // Crisp 45° diamond pixel tail matching .monitor-preview-hud::after
@@ -3961,11 +5005,11 @@ impl SettingsWindow {
                                 ));
                                 p.line_segment(
                                     [Pos2::new(cx - 6.0, by), Pos2::new(cx, by + 6.0)],
-                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                                 );
                                 p.line_segment(
                                     [Pos2::new(cx, by + 6.0), Pos2::new(cx + 6.0, by)],
-                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                                 );
 
                                 if rows.is_empty() {
@@ -4204,8 +5248,8 @@ impl SettingsWindow {
                             }
                         }
                     }
-                    if available_drives.len() > 1 && selected_disks.len() < available_drives.len() {
-                        if tg_capsule_btn(
+                    if available_drives.len() > 1 && selected_disks.len() < available_drives.len()
+                        && tg_capsule_btn(
                             ui,
                             pal,
                             i18n::tr(lang, "Выбрать все", "Select all"),
@@ -4217,7 +5261,6 @@ impl SettingsWindow {
                             selected_disks = available_drives.clone();
                             disks_changed = true;
                         }
-                    }
                 });
                 if disks_changed {
                     let ordered: Vec<String> = available_drives
@@ -4263,12 +5306,25 @@ impl SettingsWindow {
         let lang_code = lang.as_str();
 
         // Card 1: Today
+        let mut do_share_daily_card = false;
         tg_card(
             ui,
             pal,
             i18n::tr(lang, "Сегодня", "Today"),
             &format_day_label(&today.date, lang_code),
-            |_| {},
+            |ui| {
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Поделиться карточкой дня (PNG)", "Share Daily Card (PNG)"),
+                    BtnKind::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    do_share_daily_card = true;
+                }
+            },
             |ui| {
                 let avail_w = ui.available_width();
                 let gap = 12.0;
@@ -4661,6 +5717,14 @@ impl SettingsWindow {
             },
         );
 
+        if do_share_daily_card {
+            self.bus.send(AppEvent::CopyDailyCard);
+            self.set_toast(i18n::tr(
+                lang,
+                "Карточка дня скопирована в буфер обмена!",
+                "Daily card copied to clipboard!",
+            ));
+        }
         if changed { self.commit_settings(); }
     }
 
@@ -4829,15 +5893,14 @@ impl SettingsWindow {
                             let next_tier = def.next_tier(lvl);
                             let preview_tier = next_tier.unwrap_or_else(|| def.tiers.last().unwrap());
                             let preview_item = achievements::item_by_id(preview_tier.reward);
-                            let tex = self.ensure_acc_thumb(preview_tier.reward, maxed);
                             let is_expanded = self.expanded_branch == Some(def.id);
 
                             let border = if is_expanded {
-                                Stroke::new(1.5, pal.primary)
+                                Stroke::new(1.5_f32, pal.primary)
                             } else if lvl > 0 {
-                                Stroke::new(1.5, pal.primary.gamma_multiply(0.45))
+                                Stroke::new(1.5_f32, pal.primary.gamma_multiply(0.45))
                             } else {
-                                Stroke::new(1.5, pal.border)
+                                Stroke::new(1.5_f32, pal.border)
                             };
 
                             let frame_resp = egui::Frame::NONE
@@ -4852,17 +5915,20 @@ impl SettingsWindow {
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             let (pr, _) = ui.allocate_exact_size(Vec2::new(62.0, 56.0), Sense::hover());
-                                            ui.painter().rect_filled(
-                                                pr,
-                                                CornerRadius::same(10),
-                                                Color32::from_rgba_unmultiplied(15, 23, 42, 145),
-                                            );
-                                            ui.painter().image(
-                                                tex.id(),
-                                                pr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
+                                            if ui.is_rect_visible(pr) {
+                                                let tex = self.ensure_acc_thumb(preview_tier.reward, maxed);
+                                                ui.painter().rect_filled(
+                                                    pr,
+                                                    CornerRadius::same(10),
+                                                    Color32::from_rgba_unmultiplied(15, 23, 42, 145),
+                                                );
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    pr,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            }
                                             ui.add_space(2.0);
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(title_w, 56.0),
@@ -4892,7 +5958,7 @@ impl SettingsWindow {
                                                         .map(|i| i.name(lang.as_str()))
                                                         .unwrap_or(preview_tier.reward);
                                                     let prize_lbl = if maxed {
-                                                        format!("★ {prize_name}")
+                                                        format!("• {prize_name}")
                                                     } else if lang == Lang::En {
                                                         format!("Next: {prize_name}")
                                                     } else {
@@ -4914,24 +5980,26 @@ impl SettingsWindow {
                                         let seg_gap = 4.0;
                                         let seg_w = ((inner_w - seg_gap * (segs.saturating_sub(1) as f32)) / segs as f32).max(12.0);
                                         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 7.0), Sense::hover());
-                                        for (si, td) in def.tiers.iter().enumerate() {
-                                            let sx = bar_rect.min.x + si as f32 * (seg_w + seg_gap);
-                                            let sr = Rect::from_min_size(Pos2::new(sx, bar_rect.min.y), Vec2::new(seg_w, 7.0));
-                                            ui.painter().rect_filled(
-                                                sr,
-                                                CornerRadius::same(3),
-                                                Color32::from_rgba_unmultiplied(148, 163, 184, 52),
-                                            );
-                                            let [r, g, b] = td.tier.color_rgb();
-                                            let col = Color32::from_rgb(r, g, b);
-                                            if lvl >= td.tier.level() {
-                                                ui.painter().rect_filled(sr, CornerRadius::same(3), col);
-                                            } else if lvl + 1 == td.tier.level() {
-                                                let cur = def.metric_for_tier(&self.achievements.stats, td.tier);
-                                                let f = (cur as f32 / td.target.max(1) as f32).clamp(0.0, 1.0);
-                                                if f > 0.01 {
-                                                    let fr = Rect::from_min_size(sr.min, Vec2::new((sr.width() * f).max(4.0), 7.0));
-                                                    ui.painter().rect_filled(fr, CornerRadius::same(3), col.gamma_multiply(0.85));
+                                        if ui.is_rect_visible(bar_rect) {
+                                            for (si, td) in def.tiers.iter().enumerate() {
+                                                let sx = bar_rect.min.x + si as f32 * (seg_w + seg_gap);
+                                                let sr = Rect::from_min_size(Pos2::new(sx, bar_rect.min.y), Vec2::new(seg_w, 7.0));
+                                                ui.painter().rect_filled(
+                                                    sr,
+                                                    CornerRadius::same(3),
+                                                    Color32::from_rgba_unmultiplied(148, 163, 184, 52),
+                                                );
+                                                let [r, g, b] = td.tier.color_rgb();
+                                                let col = Color32::from_rgb(r, g, b);
+                                                if lvl >= td.tier.level() {
+                                                    ui.painter().rect_filled(sr, CornerRadius::same(3), col);
+                                                } else if lvl + 1 == td.tier.level() {
+                                                    let cur = def.metric_for_tier(&self.achievements.stats, td.tier);
+                                                    let f = (cur as f32 / td.target.max(1) as f32).clamp(0.0, 1.0);
+                                                    if f > 0.01 {
+                                                        let fr = Rect::from_min_size(sr.min, Vec2::new((sr.width() * f).max(4.0), 7.0));
+                                                        ui.painter().rect_filled(fr, CornerRadius::same(3), col.gamma_multiply(0.85));
+                                                    }
                                                 }
                                             }
                                         }
@@ -4945,16 +6013,33 @@ impl SettingsWindow {
                                                     .color(pal.ink_secondary),
                                             );
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                let rem_txt = def
-                                                    .format_remaining(&self.achievements.stats, lvl, lang.as_str())
-                                                    .unwrap_or_else(|| {
-                                                        i18n::tr(lang, "Максимум ✓", "Maxed ✓").to_string()
-                                                    });
-                                                ui.label(
-                                                    RichText::new(rem_txt)
-                                                        .size(11.0)
-                                                        .color(if maxed { pal.success } else { pal.ink_muted }),
-                                                );
+                                                if let Some(rem_txt) = def.format_remaining(&self.achievements.stats, lvl, lang.as_str()) {
+                                                    ui.label(
+                                                        RichText::new(rem_txt)
+                                                            .size(11.0)
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                } else {
+                                                    let (chk_r, _) = ui.allocate_exact_size(
+                                                        Vec2::new(10.0, 10.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    let c = chk_r.center();
+                                                    let st = Stroke::new(1.6_f32, pal.success);
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(c.x - 3.2, c.y + 0.2), Pos2::new(c.x - 1.0, c.y + 2.5)],
+                                                        st,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(c.x - 1.0, c.y + 2.5), Pos2::new(c.x + 3.4, c.y - 2.3)],
+                                                        st,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(lang, "Максимум", "Maxed"))
+                                                            .size(11.0)
+                                                            .color(pal.success),
+                                                    );
+                                                }
                                             });
                                         });
 
@@ -5012,25 +6097,30 @@ impl SettingsWindow {
                         let lvl = achievements::branch_level(&self.achievements, exp_def.id);
                         egui::Frame::NONE
                             .fill(pal.surface_sunken)
-                            .stroke(Stroke::new(1.0, pal.primary.gamma_multiply(0.5)))
+                            .stroke(Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.5)))
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(exp_def.title(lang.as_str()))
                                             .size(13.5)
                                             .strong()
                                             .color(pal.ink),
                                     );
-                                    ui.label(
-                                        RichText::new(format!("— {}", exp_def.desc(lang.as_str())))
-                                            .size(12.0)
-                                            .color(pal.ink_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("— {}", exp_def.desc(lang.as_str())))
+                                                .size(12.0)
+                                                .color(pal.ink_secondary),
+                                        )
+                                        .wrap(),
                                     );
                                 });
                                 ui.add_space(8.0);
+                                let tier_row_avail = ui.available_width();
+                                let tier_item_max_w = (tier_row_avail - 76.0 - 92.0 - 110.0).max(84.0);
                                 for td in exp_def.tiers {
                                     let done = lvl >= td.tier.level();
                                     let item = achievements::item_by_id(td.reward);
@@ -5069,11 +6159,21 @@ impl SettingsWindow {
                                         );
                                         let slot_lbl = item.map(|i| i.slot.label(lang.as_str())).unwrap_or("");
                                         let name_lbl = item.map(|i| i.name(lang.as_str())).unwrap_or(td.reward);
-                                        ui.label(
-                                            RichText::new(format!("{name_lbl} ({slot_lbl})"))
+                                        let full_lbl = format!("{name_lbl} ({slot_lbl})");
+                                        let (disp_lbl, trunc) = truncate_text_to_width(
+                                            ui.painter(),
+                                            &full_lbl,
+                                            egui::FontId::proportional(12.0),
+                                            tier_item_max_w,
+                                        );
+                                        let lbl_resp = ui.label(
+                                            RichText::new(disp_lbl)
                                                 .size(12.0)
                                                 .color(if done { pal.ink } else { pal.ink_muted }),
                                         );
+                                        if trunc {
+                                            lbl_resp.on_hover_text(&full_lbl);
+                                        }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if done {
                                                 if let Some(it) = item {
@@ -5150,16 +6250,11 @@ impl SettingsWindow {
                             let equipped = item
                                 .map(|it| achievements::equipped_in(&self.achievements, it.slot) == Some(it.id))
                                 .unwrap_or(false);
-                            let tex_opt = if unlocked {
-                                Some(self.ensure_acc_thumb(sec.reward, true))
-                            } else {
-                                None
-                            };
 
                             egui::Frame::NONE
                                 .fill(if equipped { pal.accent_soft } else { pal.field_bg })
                                 .stroke(Stroke::new(
-                                    1.2,
+                                    1.2_f32,
                                     if equipped {
                                         pal.primary
                                     } else if unlocked {
@@ -5175,26 +6270,29 @@ impl SettingsWindow {
                                     ui.set_min_height(72.0);
                                     ui.horizontal(|ui| {
                                         let (pr, _) = ui.allocate_exact_size(Vec2::new(52.0, 48.0), Sense::hover());
-                                        ui.painter().rect_filled(
-                                            pr,
-                                            CornerRadius::same(10),
-                                            Color32::from_rgba_unmultiplied(15, 23, 42, 150),
-                                        );
-                                        if let Some(tex) = tex_opt {
-                                            ui.painter().image(
-                                                tex.id(),
+                                        if ui.is_rect_visible(pr) {
+                                            ui.painter().rect_filled(
                                                 pr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::WHITE,
+                                                CornerRadius::same(10),
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 150),
                                             );
-                                        } else {
-                                            ui.painter().text(
-                                                pr.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                "???",
-                                                egui::FontId::proportional(14.0),
-                                                pal.ink_muted,
-                                            );
+                                            if unlocked {
+                                                let tex = self.ensure_acc_thumb(sec.reward, true);
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    pr,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                ui.painter().text(
+                                                    pr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "???",
+                                                    egui::FontId::proportional(14.0),
+                                                    pal.ink_muted,
+                                                );
+                                            }
                                         }
                                         ui.add_space(4.0);
                                         ui.allocate_ui_with_layout(
@@ -5356,25 +6454,27 @@ impl SettingsWindow {
                     ui.vertical(|ui| {
                         ui.set_width(left_w);
                         let (pr, _) = ui.allocate_exact_size(Vec2::new(left_w, 196.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            pr,
-                            CornerRadius::same(14),
-                            Color32::from_rgba_unmultiplied(15, 23, 42, 180),
-                        );
-                        ui.painter().rect_stroke(
-                            pr,
-                            CornerRadius::same(14),
-                            Stroke::new(1.0, pal.border),
-                            StrokeKind::Inside,
-                        );
-                        if let Some(ref tex) = self.wardrobe_tex {
-                            let img_r = Rect::from_center_size(pr.center(), Vec2::new(210.0_f32.min(left_w - 8.0), 184.0));
-                            ui.painter().image(
-                                tex.id(),
-                                img_r,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
+                        if ui.is_rect_visible(pr) {
+                            ui.painter().rect_filled(
+                                pr,
+                                CornerRadius::same(14),
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 180),
                             );
+                            ui.painter().rect_stroke(
+                                pr,
+                                CornerRadius::same(14),
+                                Stroke::new(1.0_f32, pal.border),
+                                StrokeKind::Inside,
+                            );
+                            if let Some(ref tex) = self.wardrobe_tex {
+                                let img_r = Rect::from_center_size(pr.center(), Vec2::new(210.0_f32.min(left_w - 8.0), 184.0));
+                                ui.painter().image(
+                                    tex.id(),
+                                    img_r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
                         }
                         ui.add_space(10.0);
                         egui::Frame::NONE
@@ -5383,24 +6483,40 @@ impl SettingsWindow {
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(left_w - 20.0);
+                                let slot_font = egui::FontId::proportional(11.5);
                                 for &slot in &EquipSlot::ALL {
                                     let eq_name = achievements::equipped_in(&self.achievements, slot)
                                         .and_then(achievements::item_by_id)
                                         .map(|i| i.name(lang.as_str()));
+                                    let prefix = format!("{}:", slot.label(lang.as_str()));
+                                    let prefix_w = ui
+                                        .painter()
+                                        .layout_no_wrap(prefix.clone(), slot_font.clone(), pal.ink_muted)
+                                        .size()
+                                        .x;
+                                    let max_val_w = (left_w - 20.0 - prefix_w - 10.0).max(40.0);
+                                    let raw_val = eq_name.unwrap_or_else(|| i18n::tr(lang, "Пусто", "Empty"));
+                                    let (disp_val, trunc) = truncate_text_to_width(
+                                        ui.painter(),
+                                        raw_val,
+                                        slot_font.clone(),
+                                        max_val_w,
+                                    );
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("{}:", slot.label(lang.as_str())))
+                                            RichText::new(prefix)
                                                 .size(11.5)
                                                 .color(pal.ink_muted),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(
-                                                    eq_name.unwrap_or_else(|| i18n::tr(lang, "Пусто", "Empty")),
-                                                )
-                                                .size(11.5)
-                                                .color(if eq_name.is_some() { pal.ink } else { pal.ink_muted }),
+                                            let resp = ui.label(
+                                                RichText::new(disp_val)
+                                                    .size(11.5)
+                                                    .color(if eq_name.is_some() { pal.ink } else { pal.ink_muted }),
                                             );
+                                            if trunc {
+                                                resp.on_hover_text(raw_val);
+                                            }
                                         });
                                     });
                                 }
@@ -5421,7 +6537,7 @@ impl SettingsWindow {
 
                             egui::Frame::NONE
                                 .fill(pal.field_bg)
-                                .stroke(Stroke::new(1.0, pal.border))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
@@ -5723,8 +6839,8 @@ impl SettingsWindow {
                     }
 
                     if let Some(ref info) = status.info {
-                        if info.has_update {
-                            if info.download_url.is_some() {
+                        if info.has_update
+                            && info.download_url.is_some() {
                                 let release = info.clone();
                                 let inst_lbl = if status.installing {
                                     i18n::tr(lang, "Скачиваю обновление...", "Downloading update...")
@@ -5754,7 +6870,6 @@ impl SettingsWindow {
                                     });
                                 }
                             }
-                        }
                     }
                 });
 
@@ -5864,16 +6979,17 @@ impl SettingsWindow {
         tg_page_header(
             ui,
             pal,
-            i18n::tr(lang, "Внешний экран (Android)", "External Display (Android)"),
+            i18n::tr(lang, "Внешний экран (Android / iOS)", "External Display (Android / iOS)"),
             i18n::tr(
                 lang,
-                "Выведите помощника на старый Android-телефон или планшет по локальной сети Wi-Fi.",
-                "Show your companion on an old Android phone or tablet over local Wi-Fi.",
+                "Выведите помощника на Android-телефон, iPhone или iPad по локальной сети Wi-Fi.",
+                "Show your companion on an Android phone, iPhone, or iPad over local Wi-Fi.",
             ),
         );
 
         let mut changed = false;
         let st = self.remote.status();
+        let any_enabled = self.settings.remote_display_enabled || self.settings.ios_pwa_enabled;
 
         // Card 1: Connection & Pairing
         tg_card(
@@ -5891,7 +7007,7 @@ impl SettingsWindow {
                             dev
                         ),
                     )
-                } else if st.enabled && st.running {
+                } else if any_enabled && st.running {
                     (
                         pal.accent,
                         i18n::tr(lang, "Ожидание устройства", "Waiting for device").to_string(),
@@ -5912,7 +7028,7 @@ impl SettingsWindow {
             },
             |ui| {
                 self.search.anchor(ui, K::Pair);
-                changed |= tg_switch_row(
+                if tg_switch_row(
                     ui,
                     pal,
                     i18n::tr(lang, "Включить сервер внешнего экрана", "Enable external display server"),
@@ -5923,7 +7039,33 @@ impl SettingsWindow {
                     ),
                     &mut self.settings.remote_display_enabled,
                     false,
-                );
+                ) {
+                    self.remote.set_enabled(self.settings.remote_display_enabled);
+                    if self.settings.remote_display_enabled && !self.settings.ios_pwa_enabled {
+                        self.remote_qr_ios = false;
+                    }
+                    changed = true;
+                }
+
+                self.search.anchor(ui, K::IosPwa);
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Веб-сервер PWA для iOS (Safari)", "iOS PWA Web Server (Safari)"),
+                    i18n::tr(
+                        lang,
+                        "Локальный сервер внешнего экрана со StandBy-режимом и синхронизацией по QR-коду",
+                        "Local external screen server with StandBy mode and QR-code LAN sync",
+                    ),
+                    &mut self.settings.ios_pwa_enabled,
+                    true,
+                ) {
+                    self.remote.set_ios_pwa_enabled(self.settings.ios_pwa_enabled);
+                    if self.settings.ios_pwa_enabled {
+                        self.remote_qr_ios = true;
+                    }
+                    changed = true;
+                }
 
                 if let Some(ref err) = st.last_error {
                     ui.add(
@@ -5941,140 +7083,350 @@ impl SettingsWindow {
                     ui.add_space(6.0);
                 }
 
-                if self.settings.remote_display_enabled {
+                if self.settings.remote_display_enabled || self.settings.ios_pwa_enabled {
                     ui.add_space(4.0);
-                    let avail_w = ui.available_width();
-                    let qr_box_w = 176.0;
-                    let gap = 18.0;
-                    let right_w = (avail_w - qr_box_w - gap).max(180.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        // Left: QR code
-                        if let Some(tex) = self.ensure_qr_texture(&st.qr_uri) {
-                            egui::Frame::NONE
-                                .fill(Color32::WHITE)
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.image((tex.id(), Vec2::new(164.0, 164.0)));
-                                });
+                    ui.horizontal(|ui| {
+                        if personal::chip(ui, pal, "Android App", !self.remote_qr_ios).clicked() {
+                            self.remote_qr_ios = false;
                         }
-                        ui.add_space(gap);
-                        // Right: PIN, IP, instructions, buttons
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(right_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.set_width(right_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(i18n::tr(
-                                            lang,
-                                            "Отсканируйте QR в приложении Pixel Pal на Android или выберите этот ПК из списка в сети и введите код:",
-                                            "Scan the QR code in Pixel Pal on Android, or pick this PC from LAN discovery and enter the code:",
-                                        ))
-                                        .size(13.0)
-                                        .color(pal.ink_secondary),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(10.0);
-
-                                // Big 6-digit PIN badge
-                                let spaced_pin = if st.pin.len() == 6 {
-                                    format!("{} {}", &st.pin[..3], &st.pin[3..])
-                                } else {
-                                    st.pin.clone()
-                                };
-                                egui::Frame::NONE
-                                    .fill(pal.surface_sunken)
-                                    .stroke(Stroke::new(1.0, pal.border))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(14, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.set_min_height(24.0);
-                                            ui.label(
-                                                RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
-                                                    .size(13.0)
-                                                    .color(pal.ink_muted),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                RichText::new(spaced_pin)
-                                                    .size(19.0)
-                                                    .strong()
-                                                    .monospace()
-                                                    .color(pal.accent),
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(8.0);
-                                let addr_list = st
-                                    .local_ips
-                                    .iter()
-                                    .take(2)
-                                    .map(|ip| format!("{ip}:{}", st.port))
-                                    .collect::<Vec<_>>()
-                                    .join("  ·  ");
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{}: {}",
-                                            i18n::tr(lang, "Адрес в сети", "LAN address"),
-                                            addr_list
-                                        ))
-                                        .size(12.5)
-                                        .monospace()
-                                        .color(pal.ink_muted),
-                                    )
-                                    .wrap(),
-                                );
-
-                                ui.add_space(12.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if tg_capsule_btn(
-                                        ui,
-                                        pal,
-                                        i18n::tr(lang, "Обновить код", "New PIN"),
-                                        BtnKind::Secondary,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.remote.regenerate_pin();
-                                        self.qr_cache = None;
-                                        self.set_toast(i18n::tr(
-                                            lang,
-                                            "Код привязки обновлён",
-                                            "Pairing PIN updated",
-                                        ));
-                                    }
-                                    if tg_capsule_btn(
-                                        ui,
-                                        pal,
-                                        i18n::tr(lang, "Отвязать устройство", "Unpair device"),
-                                        BtnKind::DangerSoft,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        let (new_tok, _new_pin) = self.remote.unpair_and_reset();
-                                        self.settings.remote_display_token = new_tok;
-                                        self.qr_cache = None;
-                                        changed = true;
-                                        self.set_toast(i18n::tr(
-                                            lang,
-                                            "Устройство отвязано",
-                                            "Device unpaired",
-                                        ));
-                                    }
-                                });
-                            },
-                        );
+                        if personal::chip(ui, pal, "iOS PWA (Safari)", self.remote_qr_ios).clicked() {
+                            self.remote_qr_ios = true;
+                        }
                     });
+                    ui.add_space(10.0);
+
+                    if self.remote_qr_ios {
+                        if !self.settings.ios_pwa_enabled {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(i18n::tr(
+                                        lang,
+                                        "Включите веб-сервер PWA, чтобы открыть помощника в Safari на iPhone или iPad.",
+                                        "Enable the iOS PWA Web Server to open your companion in Safari on iPhone or iPad.",
+                                    ))
+                                    .size(13.0)
+                                    .color(pal.ink_secondary),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            if tg_capsule_btn(
+                                ui,
+                                pal,
+                                i18n::tr(lang, "Включить веб-сервер iOS PWA", "Enable iOS PWA server"),
+                                BtnKind::Primary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.settings.ios_pwa_enabled = true;
+                                self.remote.set_ios_pwa_enabled(true);
+                                changed = true;
+                            }
+                        } else {
+                            let ios_qr_url = self.remote.ios_pwa_qr_url();
+                            let avail_w = ui.available_width();
+                            let qr_box_w = 176.0;
+                            let gap = 18.0;
+                            let right_w = (avail_w - qr_box_w - gap).max(180.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if let Some(ref url) = ios_qr_url {
+                                    if let Some(tex) = self.ensure_qr_texture(url) {
+                                        egui::Frame::NONE
+                                            .fill(Color32::WHITE)
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.image((tex.id(), Vec2::new(164.0, 164.0)));
+                                            });
+                                    }
+                                }
+                                ui.add_space(gap);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.set_width(right_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(i18n::tr(
+                                                    lang,
+                                                    "1. Подключите iPhone/iPad к этой же Wi-Fi сети и наведите Камеру на QR-код.\n2. В Safari нажмите Поделиться → На экран «Домой».\n3. Поверните горизонтально для режима StandBy!",
+                                                    "1. Connect iPhone/iPad to the same Wi-Fi and point the Camera at the QR code.\n2. In Safari tap Share → Add to Home Screen.\n3. Rotate horizontally for StandBy mode!",
+                                                ))
+                                                .size(12.5)
+                                                .color(pal.ink_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(10.0);
+
+                                        let spaced_pin = if st.pin.len() == 6 {
+                                            format!("{} {}", &st.pin[..3], &st.pin[3..])
+                                        } else {
+                                            st.pin.clone()
+                                        };
+                                        egui::Frame::NONE
+                                            .fill(pal.surface_sunken)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(14, 8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.set_min_height(24.0);
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
+                                                            .size(13.0)
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new(spaced_pin)
+                                                            .size(19.0)
+                                                            .strong()
+                                                            .monospace()
+                                                            .color(pal.accent),
+                                                    );
+                                                });
+                                            });
+
+                                        if let Some(ref url) = ios_qr_url {
+                                            let base_url = url.split('?').next().unwrap_or(url);
+                                            ui.add_space(8.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(base_url)
+                                                        .size(12.5)
+                                                        .monospace()
+                                                        .color(pal.ink_muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some(ref url) = ios_qr_url {
+                                                if tg_capsule_btn(
+                                                    ui,
+                                                    pal,
+                                                    i18n::tr(lang, "Скопировать ссылку", "Copy link"),
+                                                    BtnKind::Primary,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                    && crate::watcher::set_clipboard_text(url).is_ok() {
+                                                        self.set_toast(i18n::tr(
+                                                            lang,
+                                                            "Ссылка для iOS скопирована",
+                                                            "iOS link copied",
+                                                        ));
+                                                    }
+                                            }
+                                            if tg_capsule_btn(
+                                                ui,
+                                                pal,
+                                                i18n::tr(lang, "Обновить код", "New PIN"),
+                                                BtnKind::Secondary,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.remote.regenerate_pin();
+                                                self.qr_cache = None;
+                                                self.set_toast(i18n::tr(
+                                                    lang,
+                                                    "Код привязки обновлён",
+                                                    "Pairing PIN updated",
+                                                ));
+                                            }
+                                            if tg_capsule_btn(
+                                                ui,
+                                                pal,
+                                                i18n::tr(lang, "Отвязать устройство", "Unpair device"),
+                                                BtnKind::DangerSoft,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                let (new_tok, _new_pin) = self.remote.unpair_and_reset();
+                                                self.settings.remote_display_token = new_tok;
+                                                self.qr_cache = None;
+                                                changed = true;
+                                                self.set_toast(i18n::tr(
+                                                    lang,
+                                                    "Устройство отвязано",
+                                                    "Device unpaired",
+                                                ));
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        }
+                    } else if !self.settings.remote_display_enabled {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(i18n::tr(
+                                    lang,
+                                    "Включите сервер внешнего экрана для подключения Android-приложения и автообнаружения.",
+                                    "Enable the external display server for the Android app and LAN auto-discovery.",
+                                ))
+                                .size(13.0)
+                                .color(pal.ink_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Включить сервер Android", "Enable Android server"),
+                            BtnKind::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.settings.remote_display_enabled = true;
+                            self.remote.set_enabled(true);
+                            changed = true;
+                        }
+                    } else {
+                        let avail_w = ui.available_width();
+                        let qr_box_w = 176.0;
+                        let gap = 18.0;
+                        let right_w = (avail_w - qr_box_w - gap).max(180.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            // Left: QR code
+                            if let Some(tex) = self.ensure_qr_texture(&st.qr_uri) {
+                                egui::Frame::NONE
+                                    .fill(Color32::WHITE)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.image((tex.id(), Vec2::new(164.0, 164.0)));
+                                    });
+                            }
+                            ui.add_space(gap);
+                            // Right: PIN, IP, instructions, buttons
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(right_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.set_width(right_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(i18n::tr(
+                                                lang,
+                                                "Отсканируйте QR в приложении Pixel Pal на Android или выберите этот ПК из списка в сети и введите код:",
+                                                "Scan the QR code in Pixel Pal on Android, or pick this PC from LAN discovery and enter the code:",
+                                            ))
+                                            .size(13.0)
+                                            .color(pal.ink_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(10.0);
+
+                                    // Big 6-digit PIN badge
+                                    let spaced_pin = if st.pin.len() == 6 {
+                                        format!("{} {}", &st.pin[..3], &st.pin[3..])
+                                    } else {
+                                        st.pin.clone()
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(pal.surface_sunken)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(14, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.set_min_height(24.0);
+                                                ui.label(
+                                                    RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
+                                                        .size(13.0)
+                                                        .color(pal.ink_muted),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(spaced_pin)
+                                                        .size(19.0)
+                                                        .strong()
+                                                        .monospace()
+                                                        .color(pal.accent),
+                                                );
+                                            });
+                                        });
+
+                                    ui.add_space(8.0);
+                                    let addr_list = st
+                                        .local_ips
+                                        .iter()
+                                        .take(2)
+                                        .map(|ip| format!("{ip}:{}", st.port))
+                                        .collect::<Vec<_>>()
+                                        .join("  ·  ");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{}: {}",
+                                                i18n::tr(lang, "Адрес в сети", "LAN address"),
+                                                addr_list
+                                            ))
+                                            .size(12.5)
+                                            .monospace()
+                                            .color(pal.ink_muted),
+                                        )
+                                        .wrap(),
+                                    );
+
+                                    ui.add_space(12.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if tg_capsule_btn(
+                                            ui,
+                                            pal,
+                                            i18n::tr(lang, "Обновить код", "New PIN"),
+                                            BtnKind::Secondary,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.remote.regenerate_pin();
+                                            self.qr_cache = None;
+                                            self.set_toast(i18n::tr(
+                                                lang,
+                                                "Код привязки обновлён",
+                                                "Pairing PIN updated",
+                                            ));
+                                        }
+                                        if tg_capsule_btn(
+                                            ui,
+                                            pal,
+                                            i18n::tr(lang, "Отвязать устройство", "Unpair device"),
+                                            BtnKind::DangerSoft,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            let (new_tok, _new_pin) = self.remote.unpair_and_reset();
+                                            self.settings.remote_display_token = new_tok;
+                                            self.qr_cache = None;
+                                            changed = true;
+                                            self.set_toast(i18n::tr(
+                                                lang,
+                                                "Устройство отвязано",
+                                                "Device unpaired",
+                                            ));
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                    }
                 }
             },
         );
@@ -6249,23 +7601,23 @@ fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
         CompanionMood::Neutral => {
             p.circle_filled(Pos2::new(c.x - 3.0, c.y - 1.8), 1.3, ink);
             p.circle_filled(Pos2::new(c.x + 3.0, c.y - 1.8), 1.3, ink);
-            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.0), Pos2::new(c.x + 3.2, c.y + 3.0)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.0), Pos2::new(c.x + 3.2, c.y + 3.0)], Stroke::new(1.5_f32, ink));
         }
         CompanionMood::Happy => {
             p.circle_filled(Pos2::new(c.x - 3.0, c.y - 2.0), 1.3, ink);
             p.circle_filled(Pos2::new(c.x + 3.0, c.y - 2.0), 1.3, ink);
             p.circle_filled(Pos2::new(c.x - 5.2, c.y + 0.5), 1.6, Color32::from_rgba_unmultiplied(244, 114, 182, 160));
             p.circle_filled(Pos2::new(c.x + 5.2, c.y + 0.5), 1.6, Color32::from_rgba_unmultiplied(244, 114, 182, 160));
-            p.line_segment([Pos2::new(c.x - 3.5, c.y + 1.8), Pos2::new(c.x, c.y + 3.8)], Stroke::new(1.5, ink));
-            p.line_segment([Pos2::new(c.x, c.y + 3.8), Pos2::new(c.x + 3.5, c.y + 1.8)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x - 3.5, c.y + 1.8), Pos2::new(c.x, c.y + 3.8)], Stroke::new(1.5_f32, ink));
+            p.line_segment([Pos2::new(c.x, c.y + 3.8), Pos2::new(c.x + 3.5, c.y + 1.8)], Stroke::new(1.5_f32, ink));
         }
         CompanionMood::Excited => {
             // Star eyes
             let star = Color32::from_rgb(234, 88, 12);
             for dx in [-3.2f32, 3.2] {
                 let ec = Pos2::new(c.x + dx, c.y - 2.0);
-                p.line_segment([Pos2::new(ec.x - 2.2, ec.y), Pos2::new(ec.x + 2.2, ec.y)], Stroke::new(1.4, star));
-                p.line_segment([Pos2::new(ec.x, ec.y - 2.2), Pos2::new(ec.x, ec.y + 2.2)], Stroke::new(1.4, star));
+                p.line_segment([Pos2::new(ec.x - 2.2, ec.y), Pos2::new(ec.x + 2.2, ec.y)], Stroke::new(1.4_f32, star));
+                p.line_segment([Pos2::new(ec.x, ec.y - 2.2), Pos2::new(ec.x, ec.y + 2.2)], Stroke::new(1.4_f32, star));
             }
             p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y + 3.2), Vec2::new(6.4, 3.4)), CornerRadius::same(2), ink);
         }
@@ -6275,16 +7627,16 @@ fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
             p.circle_filled(Pos2::new(c.x, c.y + 3.0), 2.3, ink);
         }
         CompanionMood::Angry => {
-            p.line_segment([Pos2::new(c.x - 4.6, c.y - 4.0), Pos2::new(c.x - 1.2, c.y - 2.4)], Stroke::new(1.4, ink));
-            p.line_segment([Pos2::new(c.x + 4.6, c.y - 4.0), Pos2::new(c.x + 1.2, c.y - 2.4)], Stroke::new(1.4, ink));
+            p.line_segment([Pos2::new(c.x - 4.6, c.y - 4.0), Pos2::new(c.x - 1.2, c.y - 2.4)], Stroke::new(1.4_f32, ink));
+            p.line_segment([Pos2::new(c.x + 4.6, c.y - 4.0), Pos2::new(c.x + 1.2, c.y - 2.4)], Stroke::new(1.4_f32, ink));
             p.circle_filled(Pos2::new(c.x - 2.8, c.y - 1.2), 1.2, ink);
             p.circle_filled(Pos2::new(c.x + 2.8, c.y - 1.2), 1.2, ink);
-            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.5), Pos2::new(c.x, c.y + 2.0)], Stroke::new(1.5, ink));
-            p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.2, c.y + 3.5)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.5), Pos2::new(c.x, c.y + 2.0)], Stroke::new(1.5_f32, ink));
+            p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.2, c.y + 3.5)], Stroke::new(1.5_f32, ink));
         }
         CompanionMood::Sleepy => {
-            p.line_segment([Pos2::new(c.x - 4.5, c.y - 1.0), Pos2::new(c.x - 1.3, c.y - 1.0)], Stroke::new(1.4, ink));
-            p.line_segment([Pos2::new(c.x + 1.3, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 1.0)], Stroke::new(1.4, ink));
+            p.line_segment([Pos2::new(c.x - 4.5, c.y - 1.0), Pos2::new(c.x - 1.3, c.y - 1.0)], Stroke::new(1.4_f32, ink));
+            p.line_segment([Pos2::new(c.x + 1.3, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 1.0)], Stroke::new(1.4_f32, ink));
             p.circle_filled(Pos2::new(c.x, c.y + 2.8), 1.6, ink);
             p.text(
                 Pos2::new(c.x + 6.5, c.y - 6.0),
@@ -6434,6 +7786,229 @@ fn vk_to_hotkey_name(vk: u32) -> Option<String> {
     }
 }
 
+fn run_pending_file_dialog(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Box<SettingsWindow>>>>,
+) -> bool {
+    let task = slot.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let win = guard.as_mut()?;
+        let dlg = win.pending_dialog.take()?;
+        Some((dlg, win.lang(), win.settings.notification_volume))
+    });
+    let Some((dlg, lang, notif_vol)) = task else {
+        return false;
+    };
+
+    match dlg {
+        PendingFileDialog::ImportSkin => {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Pixel Pal Skin (JSON)", &["json"])
+                .pick_file();
+            let Some(path) = picked else {
+                return false;
+            };
+            let meta_ok = std::fs::metadata(&path)
+                .map(|m| m.is_file() && m.len() <= 32 * 1024 * 1024);
+            match meta_ok {
+                Ok(false) => {
+                    slot.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(win) = guard.as_mut() {
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Файл слишком большой (макс. 32 МБ)",
+                                    "File is too large (max 32 MB)",
+                                ));
+                                win.dirty = true;
+                                #[cfg(windows)]
+                                unsafe {
+                                    let _ = InvalidateRect(win.hwnd, None, false);
+                                }
+                            }
+                        }
+                    });
+                    return true;
+                }
+                Err(_) => {
+                    slot.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(win) = guard.as_mut() {
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Не удалось прочитать файл",
+                                    "Failed to read file",
+                                ));
+                                win.dirty = true;
+                                #[cfg(windows)]
+                                unsafe {
+                                    let _ = InvalidateRect(win.hwnd, None, false);
+                                }
+                            }
+                        }
+                    });
+                    return true;
+                }
+                Ok(true) => {}
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                slot.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(win) = guard.as_mut() {
+                            win.set_toast(i18n::tr(
+                                lang,
+                                "Не удалось прочитать файл",
+                                "Failed to read file",
+                            ));
+                            win.dirty = true;
+                            #[cfg(windows)]
+                            unsafe {
+                                let _ = InvalidateRect(win.hwnd, None, false);
+                            }
+                        }
+                    }
+                });
+                return true;
+            };
+
+            let imported = String::from_utf8(bytes).map_err(|_| {
+                i18n::tr(
+                    lang,
+                    "Файл скина не является валидным UTF-8 JSON",
+                    "Skin file is not valid UTF-8 JSON",
+                )
+                .to_string()
+            });
+
+            slot.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        match imported {
+                            Ok(txt) => {
+                                win.studio_json = txt;
+                                win.studio_name_edited = false;
+                                win.revalidate_studio();
+                                win.sync_studio_name_from_json();
+                                if win.tab != SettingsTab::Studio {
+                                    win.navigate(SettingsTab::Studio, None);
+                                }
+                            }
+                            Err(msg) => {
+                                win.set_toast(msg);
+                            }
+                        }
+                        win.dirty = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            true
+        }
+        PendingFileDialog::ExportSkinJson { name, id, raw } => {
+            let fname = format!("{id}.json");
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&fname)
+                .add_filter("Pixel Pal Skin (JSON)", &["json"])
+                .save_file()
+            else {
+                return false;
+            };
+            let write_res = std::fs::write(&path, &raw);
+            slot.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        match write_res {
+                            Ok(()) => {
+                                win.set_toast(
+                                    i18n::tr(
+                                        lang,
+                                        "Скин «{name}» выгружен в .json",
+                                        "Exported «{name}» as .json",
+                                    )
+                                    .replace("{name}", &name),
+                                );
+                            }
+                            Err(err) => {
+                                win.set_toast(
+                                    i18n::tr(
+                                        lang,
+                                        "Не удалось сохранить скин: {err}",
+                                        "Failed to export skin: {err}",
+                                    )
+                                    .replace("{err}", &err.to_string()),
+                                );
+                            }
+                        }
+                        win.dirty = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            true
+        }
+        PendingFileDialog::PickNotificationSound => {
+            #[cfg(target_os = "macos")]
+            let (filter_label, filter_exts): (&str, &[&str]) = (
+                "Audio (WAV / MP3 / M4A / FLAC)",
+                &["wav", "mp3", "m4a", "flac", "aiff", "caf"],
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (filter_label, filter_exts): (&str, &[&str]) = (
+                "Audio (WAV / MP3 / M4A / FLAC / WMA)",
+                &["wav", "mp3", "m4a", "flac", "wma", "aiff", "caf"],
+            );
+            let picked = rfd::FileDialog::new()
+                .add_filter(filter_label, filter_exts)
+                .pick_file();
+            let Some(path) = picked else {
+                return false;
+            };
+            let path_str = path.to_string_lossy().to_string();
+            let res = crate::sound::validate_or_preview_custom_sound(
+                &path_str,
+                notif_vol.clamp(40, 100) as u8,
+            );
+            slot.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        match res {
+                            Ok(()) => {
+                                win.settings.custom_notification_sound = path_str;
+                                win.commit_settings();
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Свой звук уведомлений выбран",
+                                    "Custom notification sound selected",
+                                ));
+                            }
+                            Err(_) => {
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Не удалось прочитать аудиофайл",
+                                    "Could not read audio file",
+                                ));
+                            }
+                        }
+                        win.dirty = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            true
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 include!("macos/settings_ui.rs");
 
@@ -6442,6 +8017,7 @@ fn loword_i16(l: isize) -> f32 {
     ((l as u16) as i16) as f32
 }
 
+#[cfg(windows)]
 fn hiword_i16(l: isize) -> f32 {
     (((l >> 16) as u16) as i16) as f32
 }
@@ -6498,7 +8074,11 @@ unsafe fn panel_proc(
                         if nw > 0 && nh > 0 {
                             win.width = nw;
                             win.height = nh;
-                            win.fb.resize(nw * nh, [39, 30, 21, 255]);
+                            let needed = nw * nh;
+                            win.fb.resize(needed, [39, 30, 21, 255]);
+                            if win.fb.capacity() > needed.saturating_mul(2) {
+                                win.fb.shrink_to_fit();
+                            }
                             win.dirty = true;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -6544,7 +8124,8 @@ unsafe fn panel_proc(
         WM_MOUSEMOVE => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
-            slot.with(|c| {
+            let dragging = (wparam.0 & 0x0001) != 0;
+            let flush = slot.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         if !win.tracking_mouse_leave {
@@ -6560,12 +8141,21 @@ unsafe fn panel_proc(
                         }
                         let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                         win.cursor_pos = pos;
-                        win.pending_events.push(Event::PointerMoved(pos));
+                        if let Some(Event::PointerMoved(prev)) = win.pending_events.last_mut() {
+                            *prev = pos;
+                        } else {
+                            win.pending_events.push(Event::PointerMoved(pos));
+                        }
                         win.dirty = true;
                         let _ = InvalidateRect(hwnd, None, false);
+                        return dragging && win.last_present_at.elapsed() >= Duration::from_millis(8);
                     }
                 }
+                false
             });
+            if flush {
+                let _ = UpdateWindow(hwnd);
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -6585,43 +8175,49 @@ unsafe fn panel_proc(
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.cursor_pos = pos;
-                    win.pending_events.push(Event::PointerMoved(pos));
-                    win.pending_events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed: true,
-                        modifiers: current_modifiers(),
-                    });
-                    // Process press immediately in its own egui frame so fast clicks never merge down+up!
-                    win.render_frame();
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.cursor_pos = pos;
+                        win.pending_events.push(Event::PointerMoved(pos));
+                        win.pending_events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: current_modifiers(),
+                        });
+                        // Process press immediately in its own egui frame so fast clicks never merge down+up!
+                        win.render_frame();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
+            run_pending_file_dialog(slot);
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.cursor_pos = pos;
-                    win.pending_events.push(Event::PointerMoved(pos));
-                    win.pending_events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed: false,
-                        modifiers: current_modifiers(),
-                    });
-                    // Process release + follow-up paint so newly clicked state renders immediately
-                    win.render_frame();
-                    win.render_frame();
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.cursor_pos = pos;
+                        win.pending_events.push(Event::PointerMoved(pos));
+                        win.pending_events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: current_modifiers(),
+                        });
+                        // Process release + follow-up paint so newly clicked state renders immediately
+                        win.render_frame();
+                        win.render_frame();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
+            run_pending_file_dialog(slot);
             return LRESULT(0);
         }
         WM_RBUTTONDOWN | WM_RBUTTONUP => {
@@ -6629,34 +8225,61 @@ unsafe fn panel_proc(
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.pending_events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Secondary,
-                        pressed,
-                        modifiers: current_modifiers(),
-                    });
-                    win.dirty = true;
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.pending_events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Secondary,
+                            pressed,
+                            modifiers: current_modifiers(),
+                        });
+                        win.dirty = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16 as f32 / 120.0;
-            slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    win.pending_events.push(Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: Vec2::new(0.0, delta * 3.0),
-                        modifiers: current_modifiers(),
-                        phase: egui::TouchPhase::Move,
-                    });
-                    win.dirty = true;
-                    let _ = InvalidateRect(hwnd, None, false);
+            let flush = slot.with(|c| {
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let mods = current_modifiers();
+                        let dy = delta * 3.0;
+                        let coalesced = matches!(
+                            win.pending_events.last_mut(),
+                            Some(Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line,
+                                modifiers,
+                                ..
+                            }) if *modifiers == mods
+                        );
+                        if coalesced {
+                            if let Some(Event::MouseWheel { delta: prev, .. }) =
+                                win.pending_events.last_mut()
+                            {
+                                prev.y += dy;
+                            }
+                        } else {
+                            win.pending_events.push(Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line,
+                                delta: Vec2::new(0.0, dy),
+                                modifiers: mods,
+                                phase: egui::TouchPhase::Move,
+                            });
+                        }
+                        win.dirty = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return win.last_present_at.elapsed() >= Duration::from_millis(8);
+                    }
                 }
+                false
             });
+            if flush {
+                let _ = UpdateWindow(hwnd);
+            }
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -6664,11 +8287,13 @@ unsafe fn panel_proc(
             if ch >= 32 && ch != 127 {
                 if let Some(c) = char::from_u32(ch) {
                     slot.with(|cell| {
-                        if let Some(win) = cell.borrow_mut().as_mut() {
-                            if win.recording_hotkey == RecordingHotkey::None {
-                                win.pending_events.push(Event::Text(c.to_string()));
-                                win.dirty = true;
-                                let _ = InvalidateRect(hwnd, None, false);
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(win) = guard.as_mut() {
+                                if win.recording_hotkey == RecordingHotkey::None {
+                                    win.pending_events.push(Event::Text(c.to_string()));
+                                    win.dirty = true;
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
                             }
                         }
                     });
@@ -6696,19 +8321,18 @@ unsafe fn panel_proc(
             slot.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
-                        // Windows delivers PrintScreen (0x2C) only on KEYUP, and Alt+key / F10 via WM_SYSKEYDOWN!
-                        let trigger_record = pressed || vk == 0x2C;
-                        if trigger_record && win.handle_hotkey_record(vk) {
-                            win.dirty = true;
-                            let _ = InvalidateRect(hwnd, None, false);
-                            handled = true;
-                            return;
-                        }
                         if win.recording_hotkey != RecordingHotkey::None {
+                            // Windows delivers PrintScreen (0x2C) only on KEYUP, and Alt+key / F10 via WM_SYSKEYDOWN!
+                            let trigger_record = pressed || vk == 0x2C;
+                            if trigger_record && win.handle_hotkey_record(vk) {
+                                win.dirty = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
                             handled = true;
                             return;
                         }
-                        if is_sys {
+                        // Never interfere with VK_SNAPSHOT when not recording a hotkey
+                        if is_sys || vk == 0x2C {
                             return;
                         }
                         let mods = current_modifiers();
@@ -6736,7 +8360,7 @@ unsafe fn panel_proc(
                     }
                 }
             });
-            if handled || !is_sys {
+            if handled || (!is_sys && vk != 0x2C) {
                 return LRESULT(0);
             }
         }
@@ -6775,10 +8399,14 @@ unsafe fn panel_proc(
                             &bmi,
                             DIB_RGB_COLORS,
                         );
+                        win.last_present_at = Instant::now();
                     }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            if run_pending_file_dialog(slot) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -6798,6 +8426,7 @@ unsafe fn panel_proc(
                             if win.tab == SettingsTab::Quick {
                                 return;
                             }
+                            win.sync_live_desktop_fields(true);
                             win.settings.settings_win_x = Some(nr.left);
                             win.settings.settings_win_y = Some(nr.top);
                             win.settings.settings_win_w = Some(nw);
@@ -6816,12 +8445,15 @@ unsafe fn panel_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, SETTINGS_TIMER_ID);
             slot.with(|cell| {
-                if let Some(win) = cell.borrow_mut().take() {
-                    if win.tab != SettingsTab::Quick {
-                        win.preview_flag.store(false, Ordering::Relaxed);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.take() {
+                        if win.tab != SettingsTab::Quick {
+                            win.preview_flag.store(false, Ordering::Relaxed);
+                        }
                     }
                 }
             });
+            crate::win_monitor::trim_process_memory();
             return LRESULT(0);
         }
         _ => {}
@@ -6867,6 +8499,40 @@ pub(crate) fn read_clipboard_text_simple() -> Option<String> {
     }
 }
 
+fn truncate_text_to_width(
+    p: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_w: f32,
+) -> (String, bool) {
+    let max_w = max_w.max(16.0);
+    if p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max_w
+    {
+        return (text.to_string(), false);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate = format!("{}…", chars[..mid].iter().collect::<String>());
+        if p.layout_no_wrap(candidate, font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_w
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let prefix: String = chars[..lo].iter().collect();
+    (format!("{}…", prefix.trim_end()), true)
+}
+
 fn markdown_inline_job(text: &str, pal: Palette, size: f32, default_color: Color32) -> egui::text::LayoutJob {
     use egui::{FontId, TextFormat};
     let mut job = egui::text::LayoutJob::default();
@@ -6889,7 +8555,7 @@ fn markdown_inline_job(text: &str, pal: Palette, size: f32, default_color: Color
     let link_fmt = TextFormat {
         font_id: FontId::proportional(size),
         color: pal.primary,
-        underline: Stroke::new(1.0, pal.primary),
+        underline: Stroke::new(1.0_f32, pal.primary),
         ..Default::default()
     };
 
@@ -7053,15 +8719,17 @@ mod tests {
         let w = 1040usize;
         let h = 1120usize;
         let ctx = Context::default();
-        install_fonts(&ctx);
+        install_fonts(&ctx, false);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
             .with_caching(false)
-            .with_allow_raster_opt(true);
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
 
         let mut settings = AppSettings::default();
         settings.theme = "dark".to_string();
         settings.language = "ru".to_string();
         settings.remote_display_enabled = true;
+        settings.ios_pwa_enabled = true;
         settings.daily_summary_enabled = true;
         settings.daily_summary_time = "18:00".to_string();
 
@@ -7074,7 +8742,7 @@ mod tests {
             "Clawd".to_string(),
         );
         let skins = load_all_skins();
-        let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
+        let studio_compiled: Option<CompiledSkin> = None;
         let mut achievements = AchievementsData::default();
         if let Some(first) = BRANCHES.first() {
             achievements.levels.insert(first.id.to_string(), 1);
@@ -7084,6 +8752,7 @@ mod tests {
             achievements.levels.insert(second.id.to_string(), 1);
         }
 
+        let last_synced_scale = settings.scale;
         let mut win = SettingsWindow {
             popup: Default::default(),
             search: navigation::Search::new(),
@@ -7098,6 +8767,7 @@ mod tests {
             force_metrics_flag: Arc::new(AtomicBool::new(false)),
             remote,
             qr_cache: None,
+            remote_qr_ios: false,
             ctx,
             sw,
             fb: vec![[39, 30, 21, 255]; w * h],
@@ -7105,17 +8775,23 @@ mod tests {
             height: h,
             dpi_scale: 1.0,
             last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
             start_time: Instant::now(),
             pending_events: Vec::new(),
+            pending_dialog: None,
             cursor_pos: Pos2::ZERO,
             cursor_icon: egui::CursorIcon::Default,
             tracking_mouse_leave: false,
             tab: SettingsTab::Skins,
             settings,
+            last_synced_scale,
             achievements,
             period: Default::default(),
             daily_stats: DailyStatsData::default(),
             skins,
+            skins_loaded: true,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -7123,6 +8799,8 @@ mod tests {
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -7402,6 +9080,629 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn missed_reminder_delay_chip_strips_old_datetime_prefix() {
+        let now = chrono::Local::now();
+        let mut p = personal::Panel::default();
+        p.input = "01.01.2020 12:30 Позвонить врачу".to_string();
+        p.set_delay(15, now);
+        assert_eq!(p.input, "Позвонить врачу");
+        assert_eq!(p.selected_delay, Some(15));
+        assert!(p.preset.is_some_and(|ts| ts >= now.timestamp() + 14 * 60));
+    }
+
+    #[test]
+    fn settings_ram_fixes_live_field_sync_and_ios_pwa_tab_render() {
+        let ctx = Context::default();
+        install_fonts(&ctx, true);
+        let ctx_full = Context::default();
+        install_fonts(&ctx_full, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let mut settings = AppSettings::default();
+        settings.scale = 1.0;
+        settings.remote_display_enabled = false;
+        settings.ios_pwa_enabled = true;
+        let shared = Arc::new(Mutex::new(settings.clone()));
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(
+            bus.clone(),
+            false,
+            47831,
+            "test_tok".to_string(),
+            "Clawd".to_string(),
+        );
+        remote.set_ios_pwa_enabled(true);
+        let skins = load_all_skins();
+
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: shared.clone(),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: true,
+            ctx: ctx_full,
+            sw,
+            fb: vec![[0; 4]; 960 * 760],
+            width: 960,
+            height: 760,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Skins,
+            settings,
+            last_synced_scale: 1.0,
+            achievements: AchievementsData::default(),
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins,
+            skins_loaded: true,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: String::new(),
+            studio_skin_name: String::new(),
+            studio_name_edited: false,
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.0,
+            studio_gesture: false,
+            studio_compiled: None,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: Vec::new(),
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: false,
+        };
+
+        // 1. Static Skins tab does not burn timer frames; Studio & Wardrobe do.
+        assert!(!win.needs_timer_frame());
+        win.tab = SettingsTab::Studio;
+        assert!(win.needs_timer_frame());
+        win.tab = SettingsTab::Wardrobe;
+        assert!(win.needs_timer_frame());
+        win.tab = SettingsTab::Skins;
+
+        // 2. Wardrobe accessory thumbnails compile skin once and reuse wardrobe_compiled.
+        assert!(win.wardrobe_compiled.is_none());
+        let _ = win.ensure_acc_thumb("crown", true);
+        assert!(win.wardrobe_compiled.is_some());
+        let ptr_before = win.wardrobe_compiled.as_ref().unwrap().1.skin.id.as_ptr();
+        let _ = win.ensure_acc_thumb("wizard_hat", false);
+        assert_eq!(win.wardrobe_compiled.as_ref().unwrap().1.skin.id.as_ptr(), ptr_before);
+
+        // 3. Live desktop-mutated fields are preserved on commit and WM_CLOSE.
+        {
+            let mut live = shared.lock().unwrap();
+            live.pos_x = Some(444);
+            live.pos_y = Some(555);
+            live.scale = 1.35;
+            live.hub_width = Some(380);
+            live.hub_height = Some(290);
+            live.smoke_prompt_answered = true;
+        }
+        win.sync_live_desktop_fields(false);
+        assert_eq!(win.settings.pos_x, Some(444));
+        assert_eq!(win.settings.pos_y, Some(555));
+        assert!((win.settings.scale - 1.35).abs() < 1e-6);
+        assert_eq!(win.settings.hub_width, Some(380));
+        assert_eq!(win.settings.hub_height, Some(290));
+        assert!(win.settings.smoke_prompt_answered);
+
+        // User drags slider in Settings to 1.6 -> commit preserves slider change!
+        win.settings.scale = 1.6;
+        win.sync_live_desktop_fields(false);
+        assert!((win.settings.scale - 1.6).abs() < 1e-6);
+
+        // On WM_CLOSE (force_scale = true), live desktop scale wins.
+        shared.lock().unwrap().scale = 1.2;
+        win.sync_live_desktop_fields(true);
+        assert!((win.settings.scale - 1.2).abs() < 1e-6);
+
+        // 4. Remote tab renders iOS PWA QR mode cleanly even when Android server is off.
+        win.tab = SettingsTab::Remote;
+        win.remote_qr_ios = true;
+        win.render_frame();
+        win.render_frame();
+        assert!(win.fb.iter().any(|px| px != &win.fb[0]));
+        assert!(win.qr_cache.as_ref().is_some_and(|(u, _)| u.starts_with("http://")));
+    }
+
+    #[test]
+    fn studio_and_wardrobe_survive_150_frames_and_tab_switches_without_blank_ui() {
+        let w = 840usize;
+        let h = 620usize;
+        let ctx = Context::default();
+        install_fonts(&ctx, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let mut settings = AppSettings::default();
+        settings.theme = "dark".to_string();
+        settings.language = "en".to_string();
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(
+            bus.clone(),
+            false,
+            0,
+            "test_tok".to_string(),
+            "Clawd".to_string(),
+        );
+        let skins = load_all_skins();
+        let studio_compiled: Option<CompiledSkin> = None;
+
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: Arc::new(Mutex::new(settings.clone())),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: false,
+            ctx,
+            sw,
+            fb: vec![[0; 4]; w * h],
+            width: w,
+            height: h,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Studio,
+            settings,
+            last_synced_scale: 1.0,
+            achievements: AchievementsData::default(),
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins,
+            skins_loaded: true,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: String::new(),
+            studio_skin_name: String::new(),
+            studio_name_edited: false,
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.0,
+            studio_gesture: false,
+            studio_compiled,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: Vec::new(),
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: false,
+        };
+
+        let pal = Palette::for_mode(true);
+        let bg_px = [pal.bg.b(), pal.bg.g(), pal.bg.r(), 255];
+        let surf_px = [pal.surface.b(), pal.surface.g(), pal.surface.r(), 255];
+
+        // Count text/icon pixels in the sidebar (x: 16..220, y: 80..520) and right-pane header
+        // (x: 260..800, y: 16..120), both strictly outside the Studio/Wardrobe preview boxes.
+        let count_ui_pixels = |win: &SettingsWindow| -> (usize, usize) {
+            let mut sidebar_non_surf = 0usize;
+            for y in 80..520 {
+                let row = y * win.width;
+                for x in 16..220 {
+                    let px = win.fb[row + x];
+                    if px != surf_px && px != bg_px {
+                        sidebar_non_surf += 1;
+                    }
+                }
+            }
+            let mut header_non_bg = 0usize;
+            for y in 16..120 {
+                let row = y * win.width;
+                for x in 260..800 {
+                    let px = win.fb[row + x];
+                    if px != bg_px {
+                        header_non_bg += 1;
+                    }
+                }
+            }
+            (sidebar_non_surf, header_non_bg)
+        };
+
+        // 155 consecutive frames on Studio (previously went blank after frame 120!)
+        for _ in 0..155 {
+            win.render_frame();
+        }
+        let (sb_studio, hdr_studio) = count_ui_pixels(&win);
+        assert!(
+            sb_studio > 500,
+            "Sidebar text/widgets must remain rendered after 155 Studio frames (got {sb_studio} px)"
+        );
+        assert!(
+            hdr_studio > 500,
+            "Studio header/tabs outside preview rect must remain rendered after 155 frames (got {hdr_studio} px)"
+        );
+
+        // Switch to Wardrobe and render 155 more consecutive frames
+        win.navigate(SettingsTab::Wardrobe, None);
+        for _ in 0..155 {
+            win.render_frame();
+        }
+        let (sb_wardrobe, hdr_wardrobe) = count_ui_pixels(&win);
+        assert!(
+            sb_wardrobe > 500,
+            "Sidebar text/widgets must remain rendered after 155 Wardrobe frames (got {sb_wardrobe} px)"
+        );
+        assert!(
+            hdr_wardrobe > 500,
+            "Wardrobe header/tabs outside preview rect must remain rendered after 155 frames (got {hdr_wardrobe} px)"
+        );
+
+        // Switch to Skins and General tabs and confirm text/UI still renders cleanly
+        for tab in [SettingsTab::Skins, SettingsTab::General] {
+            win.navigate(tab, None);
+            win.render_frame();
+            win.render_frame();
+            let (sb, hdr) = count_ui_pixels(&win);
+            assert!(
+                sb > 500 && hdr > 500,
+                "Tab {tab:?} must render text/UI cleanly after Studio/Wardrobe (sb={sb}, hdr={hdr})"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshots_tab_renders_hide_on_screenshot_states_and_search() {
+        let w = 960usize;
+        let h = 680usize;
+        let ctx = Context::default();
+        install_fonts(&ctx, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let settings = AppSettings::default();
+        assert!(settings.hide_on_screenshot);
+
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(bus.clone(), false, 0, String::new(), "Test".into());
+        let last_synced_scale = settings.scale;
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: Arc::new(Mutex::new(settings.clone())),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: false,
+            ctx,
+            sw,
+            fb: vec![[39, 30, 21, 255]; w * h],
+            width: w,
+            height: h,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Screenshots,
+            settings,
+            last_synced_scale,
+            achievements: AchievementsData::default(),
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins: Vec::new(),
+            skins_loaded: false,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: String::new(),
+            studio_skin_name: String::new(),
+            studio_name_edited: false,
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.,
+            studio_gesture: false,
+            studio_compiled: None,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: Vec::new(),
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: true,
+        };
+
+        // Render with hide_on_screenshot = true and false in both RU and EN
+        for hide in [true, false] {
+            for lang in ["ru", "en"] {
+                win.settings.hide_on_screenshot = hide;
+                win.settings.language = lang.to_string();
+                win.render_frame();
+                win.render_frame();
+                assert!(
+                    win.fb.iter().any(|px| px != &win.fb[0]),
+                    "blank Screenshots tab for hide={hide}, lang={lang}"
+                );
+            }
+        }
+
+        // Verify i18n search terms for Screenshots cover RU & EN hide-companion queries
+        let terms = K::Screenshots.terms().to_lowercase();
+        for kw in ["скрывать", "помощника", "hide"] {
+            assert!(
+                terms.contains(kw),
+                "K::Screenshots search terms missing '{kw}': {terms}"
+            );
+        }
+
+        // Verify lazy skin loading: rendering Screenshots/Remote keeps skins unloaded,
+        // switching to Skins/Studio/Wardrobe loads them automatically on demand.
+        assert!(!win.skins_loaded, "Screenshots tab must not eagerly load all skins");
+        assert!(win.skins.is_empty());
+        win.tab = SettingsTab::Remote;
+        win.render_frame();
+        assert!(!win.skins_loaded, "Remote tab must not eagerly load all skins");
+        assert!(win.skins.is_empty());
+        win.tab = SettingsTab::Skins;
+        win.render_frame();
+        assert!(win.skins_loaded, "Entering Skins tab must lazily load skins");
+        assert!(!win.skins.is_empty());
+    }
+
+    #[test]
+    fn skins_long_cyrillic_name_studio_name_edit_and_narrow_layouts_render_cleanly() {
+        let ctx = Context::default();
+        install_fonts(&ctx, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let mut settings = AppSettings::default();
+        settings.theme = "dark".to_string();
+        settings.language = "ru".to_string();
+        settings.smoke_timer_enabled = false;
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(bus.clone(), false, 0, String::new(), "Test".into());
+
+        let mut skins = load_all_skins();
+        // Inject a custom skin with a 50+ char Cyrillic name (reproducing ChatGPT screenshot overflow)
+        let mut long_rec = skins[0].clone();
+        long_rec.id = "custom-long-chatgpt-test".to_string();
+        long_rec.name = "Изображение ChatGPT 24 Дек. 2026 Г., 22-45-01 Огромное".to_string();
+        long_rec.builtin = false;
+        skins.insert(0, long_rec);
+
+        let mut achievements = AchievementsData::default();
+        if let Some(first) = BRANCHES.first() {
+            achievements.levels.insert(first.id.to_string(), 3);
+            achievements::equip_item(&mut achievements, first.tiers[0].reward);
+        }
+
+        let sample_json = include_str!("../skins/clawd.json").to_string();
+        let studio_compiled: Option<CompiledSkin> = None;
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: Arc::new(Mutex::new(settings.clone())),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: false,
+            ctx,
+            sw,
+            fb: vec![[0; 4]; 680 * 720],
+            width: 680,
+            height: 720,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Skins,
+            settings,
+            last_synced_scale: 1.0,
+            achievements,
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins,
+            skins_loaded: true,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: BRANCHES.first().map(|b| b.id),
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: sample_json,
+            studio_skin_name: String::new(),
+            studio_name_edited: false,
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.0,
+            studio_gesture: false,
+            studio_compiled,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: vec![
+                "Очень длинное предупреждение валидации скина, которое должно аккуратно переноситься".to_string(),
+            ],
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: true,
+        };
+
+        // 1. Starts with studio_compiled = None; editing studio_skin_name updates JSON & compiles preview.
+        assert!(win.studio_compiled.is_none());
+        win.sync_studio_name_from_json();
+        assert!(!win.studio_skin_name.is_empty());
+        win.studio_skin_name = "Кибер Кот".to_string();
+        win.apply_studio_skin_name_to_json();
+        let parsed: serde_json::Value = serde_json::from_str(&win.studio_json).unwrap();
+        assert_eq!(parsed.get("name").and_then(|v| v.as_str()), Some("Кибер Кот"));
+
+        // 1b. Markdown-fenced ```json syncs studio_skin_name, and editing JSON does NOT overwrite or reformat the buffer.
+        let compact_fenced = format!(
+            "```json\n{}\n```",
+            include_str!("../skins/clawd.json").trim()
+        );
+        win.studio_name_edited = true;
+        win.studio_skin_name = "Edited Before Paste".to_string();
+        win.studio_json = compact_fenced.clone();
+        win.on_studio_json_changed();
+        assert!(
+            !win.studio_name_edited,
+            "editing JSON must reset studio_name_edited"
+        );
+        assert_eq!(
+            win.studio_json, compact_fenced,
+            "editing JSON must never reformat or overwrite the user's buffer"
+        );
+        assert_eq!(
+            win.studio_skin_name, "Clawd",
+            "fenced ```json must still populate studio_skin_name"
+        );
+        // Editing the name field on fenced JSON still strips fences and updates the name.
+        win.studio_skin_name = "Fenced Cat".to_string();
+        win.apply_studio_skin_name_to_json();
+        let reparsed: serde_json::Value = serde_json::from_str(&win.studio_json).unwrap();
+        assert_eq!(
+            reparsed.get("name").and_then(|v| v.as_str()),
+            Some("Fenced Cat")
+        );
+
+        // 2. Render Skins, Studio, Wardrobe, Achievements (expanded), and Breaks (disabled & enabled Smoke Timer)
+        // at both narrow 680px and default 940px widths; also verify studio_compiled is lazy & dropped off Studio tab.
+        for (w, h) in [(680usize, 720usize), (940usize, 740usize)] {
+            win.width = w;
+            win.height = h;
+            win.fb.resize(w * h, [0; 4]);
+            for tab in [
+                SettingsTab::Skins,
+                SettingsTab::Studio,
+                SettingsTab::Wardrobe,
+                SettingsTab::Achievements,
+                SettingsTab::Breaks,
+            ] {
+                win.tab = tab;
+                win.render_frame();
+                win.render_frame();
+                if tab == SettingsTab::Studio {
+                    assert!(win.studio_compiled.is_some(), "Studio tab must lazily compile preview");
+                } else {
+                    assert!(
+                        win.studio_compiled.is_none(),
+                        "Non-Studio tab {tab:?} must drop studio_compiled to save RAM"
+                    );
+                }
+                assert!(
+                    win.fb.iter().any(|px| px != &win.fb[0]),
+                    "Tab {tab:?} rendered blank at {w}x{h}"
+                );
+            }
+            win.settings.smoke_timer_enabled = true;
+            win.tab = SettingsTab::Breaks;
+            win.render_frame();
+            win.settings.smoke_timer_enabled = false;
         }
     }
 }

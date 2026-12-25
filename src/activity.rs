@@ -1,6 +1,11 @@
 use serde::Serialize;
+use std::collections::HashSet;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::time::SystemTime;
 #[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
 #[cfg(windows)]
@@ -10,6 +15,8 @@ use windows::Media::Control::{
 };
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS};
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
@@ -130,9 +137,306 @@ pub fn primary_mouse_seq() -> u64 {
     PRIMARY_MOUSE_SEQ.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+struct SmtcSessionEntry {
+    source_app: String,
+    playing: bool,
+    end_time: i64,
+    props_at: Instant,
+    title: String,
+    artist: String,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SmtcCache {
+    /// Caches up to 8 SMTC `(source_app, playing)` sessions independently so e.g. a paused browser
+    /// tab and a playing tab from the same browser never overwrite each other.
+    entries: Vec<SmtcSessionEntry>,
+}
+
+#[cfg(windows)]
+impl SmtcCache {
+    const MAX_ENTRIES: usize = 8;
+    const REFRESH_TTL: Duration = Duration::from_secs(4);
+
+    fn get_cached(
+        &self,
+        source_app: &str,
+        playing: bool,
+        end_time: i64,
+        force_props_refresh: bool,
+        now: Instant,
+    ) -> Option<(&str, &str)> {
+        if force_props_refresh || source_app.is_empty() {
+            return None;
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.source_app.eq_ignore_ascii_case(source_app) && e.playing == playing)?;
+        let timeline_changed = end_time > 0 && end_time != entry.end_time;
+        let stale = now.duration_since(entry.props_at) >= Self::REFRESH_TTL;
+        if timeline_changed || stale {
+            return None;
+        }
+        Some((entry.title.as_str(), entry.artist.as_str()))
+    }
+
+    fn upsert(
+        &mut self,
+        source_app: String,
+        playing: bool,
+        end_time: i64,
+        now: Instant,
+        title: String,
+        artist: String,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.source_app.eq_ignore_ascii_case(&source_app) && e.playing == playing)
+        {
+            entry.end_time = end_time;
+            entry.props_at = now;
+            entry.title = title;
+            entry.artist = artist;
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            if let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.props_at)
+            {
+                self.entries.remove(oldest_idx);
+            }
+        }
+        self.entries.push(SmtcSessionEntry {
+            source_app,
+            playing,
+            end_time,
+            props_at: now,
+            title,
+            artist,
+        });
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> Option<String> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(hobject: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed == 0 || needed > 65_536 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let buf_bytes = (words * std::mem::size_of::<usize>()) as u32;
+        let mut returned: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            buf_bytes,
+            &mut returned,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenUser>() {
+            return None;
+        }
+        let token_user: TokenUser = std::ptr::read_unaligned(buf.as_ptr() as *const TokenUser);
+        if token_user.user.sid.is_null() {
+            return None;
+        }
+        let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 && len < 256 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        let _ = LocalFree(sid_ptr as *mut c_void);
+        (!sid.is_empty()).then_some(sid)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RecycleBinMonitor {
+    initialized: bool,
+    user_sid: Option<String>,
+    sid_dirs: Vec<(PathBuf, Option<SystemTime>, i64)>,
+    last_fallback_poll: Option<Instant>,
+    last_fallback_count: Option<i64>,
+}
+
+#[cfg(windows)]
+fn count_recycle_bin_i_files(dir: &Path) -> Option<i64> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut count = 0i64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        if lossy.len() >= 2
+            && lossy.as_bytes()[0] == b'$'
+            && (lossy.as_bytes()[1] == b'I' || lossy.as_bytes()[1] == b'i')
+        {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+#[cfg(windows)]
+impl RecycleBinMonitor {
+    fn discover_sid_dirs(&mut self) {
+        self.sid_dirs.clear();
+        if self.user_sid.is_none() {
+            self.user_sid = current_user_sid_string();
+        }
+        let Some(ref sid) = self.user_sid else {
+            self.initialized = false;
+            return;
+        };
+
+        const DRIVE_FIXED: u32 = 3;
+        let mask = unsafe { GetLogicalDrives() };
+        let mut roots = Vec::new();
+        for bit in 0..26u32 {
+            if (mask & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let root_w: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+            if unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) } == DRIVE_FIXED {
+                roots.push(PathBuf::from(format!("{letter}:\\$Recycle.Bin")));
+            }
+        }
+        if roots.is_empty() {
+            if let Ok(sys_drive) = std::env::var("SystemDrive") {
+                roots.push(PathBuf::from(format!("{sys_drive}\\$Recycle.Bin")));
+            }
+        }
+        for rb_root in roots {
+            let user_dir = rb_root.join(sid);
+            if !user_dir.is_dir() {
+                continue;
+            }
+            if let Some(cnt) = count_recycle_bin_i_files(&user_dir) {
+                let mtime = std::fs::metadata(&user_dir)
+                    .and_then(|m| m.modified())
+                    .ok();
+                self.sid_dirs.push((user_dir, mtime, cnt));
+            }
+        }
+        // Only latch initialized once at least one current-user $Recycle.Bin\<SID> dir exists.
+        self.initialized = !self.sid_dirs.is_empty();
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<i64> {
+        if !self.initialized {
+            let should_probe = self
+                .last_fallback_poll
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+            if should_probe {
+                self.discover_sid_dirs();
+                if !self.sid_dirs.is_empty() {
+                    return Some(self.sid_dirs.iter().map(|(_, _, c)| *c).sum());
+                }
+            }
+        }
+        if !self.sid_dirs.is_empty() {
+            let mut total = 0i64;
+            for (dir, cached_mtime, cached_cnt) in &mut self.sid_dirs {
+                let mtime = std::fs::metadata(dir.as_path())
+                    .and_then(|m| m.modified())
+                    .ok();
+                if mtime != *cached_mtime || mtime.is_none() {
+                    if let Some(cnt) = count_recycle_bin_i_files(dir.as_path()) {
+                        *cached_cnt = cnt;
+                        *cached_mtime = mtime;
+                    }
+                }
+                total += *cached_cnt;
+            }
+            return Some(total);
+        }
+        // Fallback only if no readable current-user $Recycle.Bin\<SID> dir exists yet (throttled to 10s)
+        if self
+            .last_fallback_poll
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
+        {
+            return self.last_fallback_count;
+        }
+        self.last_fallback_poll = Some(now);
+        self.last_fallback_count = query_recycle_bin_count();
+        self.last_fallback_count
+    }
+}
+
 pub struct ActivityTracker {
     #[cfg(windows)]
     prev_keys: [bool; TYPING_VKS.len()],
+    #[cfg(windows)]
+    media_mgr: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    #[cfg(windows)]
+    smtc_cache: SmtcCache,
+    #[cfg(windows)]
+    recycle_mon: RecycleBinMonitor,
+    seen_playing_sessions: HashSet<String>,
     typing: typing::Meter,
     last_recycle_items: Option<i64>,
     cleaning_until: Option<Instant>,
@@ -159,18 +463,31 @@ impl ActivityTracker {
                 }
             }
         }
+        #[cfg(not(windows))]
         let initial_items = query_recycle_bin_count();
+        #[cfg(windows)]
+        let initial_items = None;
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
         Self {
             #[cfg(windows)]
             prev_keys,
+            #[cfg(windows)]
+            media_mgr: None,
+            #[cfg(windows)]
+            smtc_cache: SmtcCache::default(),
+            #[cfg(windows)]
+            recycle_mon: RecycleBinMonitor::default(),
+            seen_playing_sessions: HashSet::new(),
             typing: typing::Meter::default(),
             last_recycle_items: initial_items,
             cleaning_until: None,
             cached_media: MediaInfo::default(),
-            last_media_poll: Instant::now() - Duration::from_secs(10),
-            last_recycle_poll: Instant::now() - Duration::from_secs(10),
+            last_media_poll: past,
+            last_recycle_poll: past,
             cached_mic_in_call: false,
-            last_mic_poll: Instant::now() - Duration::from_secs(10),
+            last_mic_poll: past,
         }
     }
 
@@ -219,10 +536,14 @@ impl ActivityTracker {
     pub fn sample(&mut self) -> ActivityPayload {
         let now = Instant::now();
 
-        // 1. Recycle bin check (~every 1.2s)
+        // 1. Recycle bin check (~every 1.2s, zero Shell COM on Windows via $Recycle.Bin\<SID> mtime)
         if now.duration_since(self.last_recycle_poll) >= Duration::from_millis(1200) {
             self.last_recycle_poll = now;
-            if let Some(count) = query_recycle_bin_count() {
+            #[cfg(windows)]
+            let count_opt = self.recycle_mon.poll(now);
+            #[cfg(not(windows))]
+            let count_opt = query_recycle_bin_count();
+            if let Some(count) = count_opt {
                 if let Some(prev) = self.last_recycle_items {
                     if count > prev {
                         // User deleted something into Recycle Bin!
@@ -237,11 +558,24 @@ impl ActivityTracker {
         }
 
         // 2. Windows Media (SMTC) check (~every 1.5s, or faster right after a media command)
-        if take_media_refresh_step()
+        let force_media_refresh = take_media_refresh_step();
+        if force_media_refresh
             || now.duration_since(self.last_media_poll) >= Duration::from_millis(1500)
         {
             self.last_media_poll = now;
-            self.cached_media = query_playing_media();
+            #[cfg(windows)]
+            {
+                self.cached_media = query_playing_media_cached(
+                    &mut self.media_mgr,
+                    &mut self.seen_playing_sessions,
+                    &mut self.smtc_cache,
+                    force_media_refresh,
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                self.cached_media = query_playing_media();
+            }
         }
 
         // 3. Active call / microphone check (~every 2.0s)
@@ -380,6 +714,7 @@ fn read_reg_qword(hkey: HKEY, name: &str) -> Option<u64> {
             Some(&mut len),
         )
         .is_ok()
+            && kind == REG_QWORD
             && len == 8
         {
             Some(u64::from_le_bytes(buf))
@@ -513,38 +848,118 @@ fn query_recycle_bin_count() -> Option<i64> {
     }
 }
 
+/// Returns `true` when an SMTC title looks like a raw browser URL (e.g. a paused GitHub tab).
+fn is_raw_url_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+/// Decides whether a paused SMTC session should be ignored so stale paused browser tabs
+/// (raw URLs or sessions never seen `Playing` during this run) never pop up the Mini-Player.
+fn should_ignore_paused_media(title: &str, seen_playing: bool) -> bool {
+    is_raw_url_title(title) || !seen_playing
+}
+
+fn media_session_key(source_app: &str, title: &str) -> String {
+    format!("{}|{}", source_app.trim().to_ascii_lowercase(), title.trim())
+}
+
 #[cfg(windows)]
-fn query_playing_media() -> MediaInfo {
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return MediaInfo::default();
-    };
-    let Ok(manager) = op.get() else {
+fn query_playing_media_cached(
+    mgr_slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    seen_playing: &mut HashSet<String>,
+    cache: &mut SmtcCache,
+    force_props_refresh: bool,
+) -> MediaInfo {
+    if mgr_slot.is_none() {
+        *mgr_slot = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()
+            .and_then(|op| op.get().ok());
+    }
+    let Some(manager) = mgr_slot.as_ref() else {
         return MediaInfo::default();
     };
 
     let mut fallback_paused: Option<MediaInfo> = None;
 
-    // Prefer the current session; fall back to scanning all sessions for any Playing session
-    if let Ok(session) = manager.GetCurrentSession() {
-        if let Some(info) = inspect_media_session(&session) {
+    // Prefer the current session; fall back to scanning other sessions for any Playing session.
+    // Never inspect the current session twice!
+    let cur_res = manager.GetCurrentSession();
+    let sessions_res = manager.GetSessions();
+    if cur_res.is_err() && sessions_res.is_err() {
+        // Manager handle went stale (e.g. Shell restart) — re-request on next poll.
+        *mgr_slot = None;
+        *cache = SmtcCache::default();
+        return MediaInfo::default();
+    }
+
+    let mut current_source_app: Option<String> = None;
+    if let Ok(session) = cur_res {
+        current_source_app = session
+            .SourceAppUserModelId()
+            .ok()
+            .map(|s| s.to_string_lossy());
+        if let Some(info) = inspect_media_session(&session, cache, force_props_refresh, false) {
+            let key = media_session_key(&info.source_app, &info.title);
             if info.playing {
+                if seen_playing.len() >= 64 {
+                    seen_playing.clear();
+                }
+                seen_playing.insert(key);
                 return info;
             }
-            if !info.title.is_empty() {
+            if !info.title.is_empty()
+                && !should_ignore_paused_media(&info.title, seen_playing.contains(&key))
+            {
                 fallback_paused = Some(info);
             }
         }
     }
 
-    if let Ok(sessions) = manager.GetSessions() {
+    if let Ok(sessions) = sessions_res {
         let count = sessions.Size().unwrap_or(0);
+        let mut skipped_current = false;
         for i in 0..count {
             if let Ok(session) = sessions.GetAt(i) {
-                if let Some(info) = inspect_media_session(&session) {
+                let is_playing = session
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|pb| pb.PlaybackStatus().ok())
+                    == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                // Never skip a Playing session even if its source_app matches a paused current session
+                // (e.g. Chrome with one paused tab and one actively playing tab).
+                if !is_playing && !skipped_current {
+                    if let Some(ref cur_app) = current_source_app {
+                        let app = session
+                            .SourceAppUserModelId()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default();
+                        if app.eq_ignore_ascii_case(cur_app) {
+                            skipped_current = true;
+                            continue;
+                        }
+                    }
+                }
+                // Always inspect every Playing session; only inspect paused sessions if no fallback_paused yet.
+                let only_playing = fallback_paused.is_some();
+                if !is_playing && only_playing {
+                    continue;
+                }
+                if let Some(info) =
+                    inspect_media_session(&session, cache, force_props_refresh, only_playing)
+                {
+                    let key = media_session_key(&info.source_app, &info.title);
                     if info.playing {
+                        if seen_playing.len() >= 64 {
+                            seen_playing.clear();
+                        }
+                        seen_playing.insert(key);
                         return info;
                     }
-                    if fallback_paused.is_none() && !info.title.is_empty() {
+                    if fallback_paused.is_none()
+                        && !info.title.is_empty()
+                        && !should_ignore_paused_media(&info.title, seen_playing.contains(&key))
+                    {
                         fallback_paused = Some(info);
                     }
                 }
@@ -558,12 +973,15 @@ fn query_playing_media() -> MediaInfo {
 #[cfg(windows)]
 fn inspect_media_session(
     session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+    cache: &mut SmtcCache,
+    force_props_refresh: bool,
+    only_playing: bool,
 ) -> Option<MediaInfo> {
     let pb = session.GetPlaybackInfo().ok()?;
     let status = pb.PlaybackStatus().ok()?;
     let playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let paused = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
-    if !playing && !paused {
+    if !playing && (!paused || only_playing) {
         return None;
     }
     let source_app = session
@@ -571,29 +989,50 @@ fn inspect_media_session(
         .map(|s| s.to_string_lossy())
         .unwrap_or_default();
 
-    let props = session
-        .TryGetMediaPropertiesAsync()
-        .ok()
-        .and_then(|op| op.get().ok());
+    let (position, end_time) = session
+        .GetTimelineProperties()
+        .map(|tl| {
+            let pos = tl.Position().map(|v| v.Duration / 10_000_000).unwrap_or(0);
+            let end = tl.EndTime().map(|v| v.Duration / 10_000_000).unwrap_or(0);
+            (pos, end)
+        })
+        .unwrap_or((0, 0));
 
-    let title = props
-        .as_ref()
-        .and_then(|p| p.Title().ok())
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-
-    let artist = props
-        .as_ref()
-        .and_then(|p| p.Artist().ok())
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
+    let now = Instant::now();
+    // Avoid calling TryGetMediaPropertiesAsync().get() every 1.5s when paused or unchanged:
+    // that WinRT async call spawns SHCore/MediaControl proxy threads and scatters COM heap objects!
+    let (title, artist) = if let Some((t, a)) =
+        cache.get_cached(&source_app, playing, end_time, force_props_refresh, now)
+    {
+        (t.to_string(), a.to_string())
+    } else {
+        let props = session
+            .TryGetMediaPropertiesAsync()
+            .ok()
+            .and_then(|op| op.get().ok());
+        let title = props
+            .as_ref()
+            .and_then(|p| p.Title().ok())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let artist = props
+            .as_ref()
+            .and_then(|p| p.Artist().ok())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        cache.upsert(
+            source_app.clone(),
+            playing,
+            end_time,
+            now,
+            title.clone(),
+            artist.clone(),
+        );
+        (title, artist)
+    };
 
     Some(MediaInfo {
-        position: session
-            .GetTimelineProperties()
-            .and_then(|p| p.Position())
-            .map(|v| v.Duration / 10_000_000)
-            .unwrap_or(0),
+        position,
         has_session: true,
         playing,
         source_app,
@@ -659,9 +1098,10 @@ fn select_control_session(
     let mut fallback_paused_titled = None;
     let mut fallback_paused = None;
     let mut fallback_any = None;
+    let mut tmp_cache = SmtcCache::default();
 
     if let Ok(session) = manager.GetCurrentSession() {
-        if let Some(info) = inspect_media_session(&session) {
+        if let Some(info) = inspect_media_session(&session, &mut tmp_cache, true, false) {
             if info.playing {
                 return Some(session);
             }
@@ -679,7 +1119,7 @@ fn select_control_session(
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
             if let Ok(session) = sessions.GetAt(i) {
-                if let Some(info) = inspect_media_session(&session) {
+                if let Some(info) = inspect_media_session(&session, &mut tmp_cache, true, false) {
                     if info.playing {
                         return Some(session);
                     }
@@ -701,10 +1141,7 @@ fn select_control_session(
 }
 
 #[cfg(windows)]
-pub fn control_media(action: &str) -> Result<(), String> {
-    let parsed = parse_media_action(action)
-        .ok_or_else(|| format!("Unknown media action: {action}"))?;
-
+fn execute_media_action_blocking(parsed: MediaAction) -> Result<(), String> {
     let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .map_err(|e| e.to_string())?;
     let manager = op.get().map_err(|e| e.to_string())?;
@@ -757,6 +1194,107 @@ pub fn control_media(action: &str) -> Result<(), String> {
 
     request_media_refresh();
     Ok(())
+}
+
+#[cfg(windows)]
+const MAX_IN_FLIGHT_MEDIA_CTRL: usize = 2;
+#[cfg(windows)]
+static IN_FLIGHT_MEDIA_CTRL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct MediaCtrlSlotGuard;
+
+#[cfg(windows)]
+impl MediaCtrlSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = IN_FLIGHT_MEDIA_CTRL.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_IN_FLIGHT_MEDIA_CTRL {
+                return None;
+            }
+            match IN_FLIGHT_MEDIA_CTRL.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MediaCtrlSlotGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_MEDIA_CTRL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+struct MediaCtrlComGuard(bool);
+
+#[cfg(windows)]
+impl MediaCtrlComGuard {
+    fn init_mta() -> Self {
+        let owned = unsafe {
+            let hr = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+            hr == windows::Win32::Foundation::S_OK
+                || hr == windows::Win32::Foundation::S_FALSE
+        };
+        Self(owned)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MediaCtrlComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Dispatches SMTC media control onto a short-lived worker thread with a brief timeout so
+/// WinRT `.get()` never blocks the STA UI thread if a browser media endpoint hangs.
+#[cfg(windows)]
+pub fn control_media(action: &str) -> Result<(), String> {
+    let parsed = parse_media_action(action)
+        .ok_or_else(|| format!("Unknown media action: {action}"))?;
+    let Some(slot_guard) = MediaCtrlSlotGuard::try_acquire() else {
+        return Err("Too many concurrent media control requests".to_string());
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("media-ctrl".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _slot = slot_guard;
+            let _com = MediaCtrlComGuard::init_mta();
+            let res = execute_media_action_blocking(parsed);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Failed to spawn media control worker: {e}"))?;
+
+    match rx.recv_timeout(Duration::from_millis(120)) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            request_media_refresh();
+            Ok(())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Media control worker terminated".to_string())
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1105,6 +1643,128 @@ mod tests {
         assert_eq!(parse_media_action("play"), Some(MediaAction::Play));
         assert_eq!(parse_media_action("pause"), Some(MediaAction::Pause));
         assert_eq!(parse_media_action("unknown"), None);
+    }
+
+    #[test]
+    fn ignores_stale_paused_browser_url_sessions() {
+        assert!(is_raw_url_title("https://github.com/xikhar/paper"));
+        assert!(is_raw_url_title("HTTP://localhost:3000/page"));
+        assert!(!is_raw_url_title("Daft Punk - Harder Better Faster Stronger"));
+
+        // Paused raw URL is ALWAYS ignored, even if previously seen
+        assert!(should_ignore_paused_media("https://github.com/xikhar/paper", false));
+        assert!(should_ignore_paused_media("https://github.com/xikhar/paper", true));
+
+        // Paused normal track never seen Playing in this session is ignored
+        assert!(should_ignore_paused_media("Track Name", false));
+
+        // Paused normal track that WAS seen Playing stays available for Play/Resume
+        assert!(!should_ignore_paused_media("Track Name", true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recycle_bin_i_file_counter_counts_only_header_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pixel_pal_rb_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("$IABC123.txt"), b"hdr").unwrap();
+        std::fs::write(dir.join("$iDEF456.png"), b"hdr").unwrap();
+        std::fs::write(dir.join("$RABC123.txt"), b"data").unwrap();
+        std::fs::write(dir.join("desktop.ini"), b"ini").unwrap();
+        assert_eq!(count_recycle_bin_i_files(&dir), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn smtc_cache_keeps_paused_and_playing_sessions_simultaneously() {
+        let mut cache = SmtcCache::default();
+        let t0 = Instant::now();
+        cache.upsert(
+            "chrome.exe".into(),
+            false,
+            180,
+            t0,
+            "Paused Video".into(),
+            "YouTube".into(),
+        );
+        // Same source_app with an active playing tab must not overwrite the paused tab entry
+        cache.upsert(
+            "chrome.exe".into(),
+            true,
+            240,
+            t0,
+            "Playing Tab".into(),
+            "YouTube Music".into(),
+        );
+        cache.upsert(
+            "Spotify.exe".into(),
+            true,
+            240,
+            t0,
+            "Playing Track".into(),
+            "Artist".into(),
+        );
+
+        // All sessions hit cache cleanly within the 4s TTL without thrashing each other
+        assert_eq!(
+            cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(2)),
+            Some(("Paused Video", "YouTube"))
+        );
+        assert_eq!(
+            cache.get_cached("chrome.exe", true, 240, false, t0 + Duration::from_secs(2)),
+            Some(("Playing Tab", "YouTube Music"))
+        );
+        assert_eq!(
+            cache.get_cached("spotify.exe", true, 240, false, t0 + Duration::from_secs(2)),
+            Some(("Playing Track", "Artist"))
+        );
+        // Track duration change or >=4s elapsed invalidates cache for BOTH playing and paused
+        assert_eq!(
+            cache.get_cached("spotify.exe", true, 300, false, t0 + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            cache.get_cached("spotify.exe", true, 240, false, t0 + Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(
+            cache.get_cached("chrome.exe", false, 360, false, t0 + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(4)),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_user_sid_string_returns_valid_windows_sid() {
+        let sid = current_user_sid_string().expect("current process user SID");
+        assert!(
+            sid.starts_with("S-1-"),
+            "expected Windows SID starting with S-1-, got {sid}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_ctrl_slot_guard_caps_concurrency() {
+        let g1 = MediaCtrlSlotGuard::try_acquire().expect("slot 1");
+        let g2 = MediaCtrlSlotGuard::try_acquire().expect("slot 2");
+        assert!(
+            MediaCtrlSlotGuard::try_acquire().is_none(),
+            "must cap concurrent media-ctrl workers at MAX_IN_FLIGHT_MEDIA_CTRL"
+        );
+        drop(g1);
+        let g3 = MediaCtrlSlotGuard::try_acquire().expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
     }
 }
 

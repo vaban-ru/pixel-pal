@@ -157,4 +157,14 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
             _ => {}
         }
     });
+    if run_pending_file_dialog(slot) {
+        slot.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(win) = guard.as_mut() {
+                    win.render_frame();
+                    unsafe { pal_panel_frame(id, win.fb.as_ptr().cast(), win.width, win.height) }
+                }
+            }
+        });
+    }
 }

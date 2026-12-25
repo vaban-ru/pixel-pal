@@ -28,7 +28,7 @@ fn ease(t: f32) -> f32 {
 
 impl Parachute {
     pub fn launch(speed: f32, dpi: f32, roll: u64) -> Self {
-        if speed > 260. * dpi && roll % 5 == 0 {
+        if speed > 260. * dpi && roll.is_multiple_of(5) {
             Self::Armed
         } else {
             Self::Off

@@ -266,9 +266,9 @@ impl Memory {
             }
             self.last = now;
             self.seconds += 1;
-            if self.seconds % 3600 == 0 {
+            if self.seconds.is_multiple_of(3600) {
                 let h = self.seconds / 3600;
-                if [100, 250, 500].contains(&h) || h % 1000 == 0 {
+                if [100, 250, 500].contains(&h) || h.is_multiple_of(1000) {
                     self.milestone(format!("hours:{h}"), date, 1, h, now)
                 }
             }
@@ -337,7 +337,7 @@ impl Memory {
         let media_excluded = o.excluded.split(',').filter(|s| !s.trim().is_empty()).any(|s| {
             a.media_source
                 .to_lowercase()
-                .contains(&s.trim().to_lowercase().trim_end_matches(".exe"))
+                .contains(s.trim().to_lowercase().trim_end_matches(".exe"))
         });
         if o.music
             && !excluded

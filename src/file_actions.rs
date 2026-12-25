@@ -25,11 +25,17 @@ pub(crate) enum Action {
 }
 
 pub fn use_menu(paths: &[PathBuf]) -> bool {
-    !paths.is_empty()
-        && !(paths.len() == 1
-            && paths[0]
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("json")))
+    if paths.is_empty() {
+        return false;
+    }
+    if paths.len() == 1
+        && paths[0]
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn options(paths: &[PathBuf], trash: bool) -> Vec<Action> {
@@ -94,6 +100,7 @@ impl DropMenu {
                     .spawn(move || {
                         let result =
                             std::panic::catch_unwind(|| export_batch(&paths, action, lang));
+                        crate::win_monitor::trim_process_memory();
                         BUSY.store(false, Ordering::Release);
                         let (text, ok) =
                             result.unwrap_or_else(|_| (labels::error(lang).into(), false));

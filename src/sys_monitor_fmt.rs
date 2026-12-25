@@ -74,8 +74,6 @@ fn format_net_speed(kbs: f32) -> String {
         format!("{}M", (kbs / 1024.0).round() as i32)
     } else if kbs >= 1024.0 {
         format!("{:.1}M", kbs / 1024.0)
-    } else if kbs >= 10.0 {
-        format!("{}K", kbs.round() as i32)
     } else if kbs >= 0.5 {
         format!("{}K", kbs.round() as i32)
     } else {

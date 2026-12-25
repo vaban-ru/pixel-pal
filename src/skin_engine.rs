@@ -7,14 +7,14 @@ use std::sync::Arc;
 use crate::accessory_sprites::{ACCESSORY_COLORS, ACCESSORY_SPRITES};
 use crate::achievements::{self, EquipSlot};
 use crate::activity_sprites::{ACTIVITY_PROP_COLORS, DEFAULT_ACTIVITY_SPRITES};
-use crate::skins::{EyeFrameSpecRaw, SkinJson, SpriteDef};
+use crate::skins::{EyeFrameSpecRaw, SkinJson, SkinMeta, SpriteDef};
 
 pub const STAGE_W: usize = 180;
 pub const STAGE_H: usize = 158;
 pub const STAGE_CX: i32 = (STAGE_W as i32) / 2;
 pub const STAGE_CY: i32 = (STAGE_H as i32) / 2 + 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
 impl Rgba {
@@ -173,6 +173,7 @@ pub struct RenderState {
     pub trick_alpha: f32, // 1.0 = normal, < 1.0 = vanish trick
     pub trick_cursor_juggle: bool,
     pub wall_stick: Option<(WallStickSide, f32)>, // (stuck edge, elastic peel pull 0..1)
+    pub smoke_break_active: bool,
 }
 
 impl Default for RenderState {
@@ -224,6 +225,7 @@ impl Default for RenderState {
             trick_alpha: 1.0,
             trick_cursor_juggle: false,
             wall_stick: None,
+            smoke_break_active: false,
         }
     }
 }
@@ -239,8 +241,8 @@ pub struct SpriteBounds {
 pub struct CompiledFrame {
     pub width: i32,
     pub height: i32,
-    /// Straight RGBA8 pixels (alpha 0 = transparent, 255 = opaque).
-    pub pixels: Vec<Rgba>,
+    /// Compact 1-byte palette indices (0 = transparent, 1.. = index into `CompiledSprite::palette`).
+    pub indices: Vec<u8>,
 }
 
 pub struct CompiledSprite {
@@ -248,8 +250,10 @@ pub struct CompiledSprite {
     pub width: i32,
     pub height: i32,
     pub bounds: SpriteBounds,
-    pub frames: HashMap<String, CompiledFrame>,
+    pub palette: Arc<Vec<Rgba>>,
+    pub frames: Arc<HashMap<String, CompiledFrame>>,
     pub first_frame: String,
+    pub mirrored: bool,
 }
 
 impl CompiledSprite {
@@ -258,12 +262,19 @@ impl CompiledSprite {
             .get(name)
             .or_else(|| self.frames.get(&self.first_frame))
     }
+
+    #[inline]
+    pub(crate) fn pixel_at(&self, frame: &CompiledFrame, x: i32, y: i32) -> Rgba {
+        let sx = if self.mirrored { frame.width - 1 - x } else { x };
+        let idx = frame.indices[(y * frame.width + sx) as usize] as usize;
+        self.palette[idx]
+    }
 }
 
 /// Pre-compiled skin ready for ultra-fast pixel blitting.
 pub struct CompiledSkin {
     pub motion: crate::motion::Profile,
-    pub skin: Arc<SkinJson>,
+    pub skin: Arc<SkinMeta>,
     pub sprites: HashMap<String, CompiledSprite>,
     pub props: HashMap<String, CompiledSprite>,
     pub eye_offset: [i32; 2],
@@ -345,62 +356,83 @@ fn compile_sprite_def(
     def: &SpriteDef,
     palette: &HashMap<String, Rgba>,
     mirror_src: Option<&CompiledSprite>,
-) -> Option<CompiledSprite> {
+) -> Result<CompiledSprite, String> {
     if let Some(base) = mirror_src {
-        let mut frames = HashMap::new();
-        for (fk, cf) in &base.frames {
-            let w = cf.width as usize;
-            let h = cf.height as usize;
-            let mut pixels = vec![Rgba::TRANSPARENT; w * h];
-            for y in 0..h {
-                for x in 0..w {
-                    pixels[y * w + (w - 1 - x)] = cf.pixels[y * w + x];
-                }
-            }
-            frames.insert(
-                fk.clone(),
-                CompiledFrame {
-                    width: cf.width,
-                    height: cf.height,
-                    pixels,
-                },
-            );
+        if base.width <= 0 || base.height <= 0 {
+            return Err("mirrored base sprite has empty dimensions".into());
         }
-        let anchor = [base.width - 1 - base.anchor[0], base.anchor[1]];
-        let bounds = frames
-            .get(&base.first_frame)
-            .map(compute_bounds)
-            .unwrap_or(base.bounds);
-        return Some(CompiledSprite {
+        // Share underlying palette and frame buffers via Arc with zero pixel duplication!
+        let anchor = [
+            (base.width - 1).saturating_sub(base.anchor[0]).clamp(-512, 512),
+            base.anchor[1].clamp(-512, 512),
+        ];
+        let bounds = SpriteBounds {
+            min_x: (base.width - 1 - base.bounds.max_x).max(0),
+            max_x: (base.width - 1 - base.bounds.min_x).max(0),
+            min_y: base.bounds.min_y,
+            max_y: base.bounds.max_y,
+        };
+        return Ok(CompiledSprite {
             anchor,
             width: base.width,
             height: base.height,
             bounds,
-            frames,
+            palette: Arc::clone(&base.palette),
+            frames: Arc::clone(&base.frames),
             first_frame: base.first_frame.clone(),
+            mirrored: !base.mirrored,
         });
     }
 
-    let frames_raw = def.frames.as_ref()?;
+    let frames_raw = def
+        .frames
+        .as_ref()
+        .ok_or_else(|| "sprite is missing frames".to_string())?;
     if frames_raw.is_empty() {
-        return None;
+        return Err("sprite has no frames".into());
     }
     let keys = def.keys.as_ref();
     let first_key = if frames_raw.contains_key("base") {
         "base".to_string()
     } else {
-        frames_raw.keys().next()?.clone()
+        frames_raw
+            .keys()
+            .next()
+            .ok_or_else(|| "sprite has no frames".to_string())?
+            .clone()
     };
-    let first_rows = frames_raw.get(&first_key)?;
+    let first_rows = frames_raw
+        .get(&first_key)
+        .ok_or_else(|| format!("sprite is missing primary frame \"{first_key}\""))?;
+    if first_rows.is_empty() {
+        return Err(format!("sprite frame \"{first_key}\" has no rows"));
+    }
     let height = first_rows.len() as i32;
     let width = first_rows.first().map(|r| r.chars().count()).unwrap_or(0) as i32;
-    let anchor = def.anchor.unwrap_or([width / 2, height / 2]);
+    if width <= 0 || height <= 0 {
+        return Err(format!(
+            "sprite frame \"{first_key}\" has empty dimensions {width}x{height}"
+        ));
+    }
+    let raw_anchor = def.anchor.unwrap_or([width / 2, height / 2]);
+    let anchor = [
+        raw_anchor[0].clamp(-512, 512),
+        raw_anchor[1].clamp(-512, 512),
+    ];
 
+    let mut local_palette: Vec<Rgba> = vec![Rgba::TRANSPARENT];
+    let mut color_to_idx: HashMap<Rgba, u8> = HashMap::new();
     let mut compiled_frames = HashMap::new();
     for (fk, rows) in frames_raw {
+        if rows.is_empty() {
+            return Err(format!("sprite frame \"{fk}\" has no rows"));
+        }
         let fh = rows.len() as i32;
         let fw = rows.first().map(|r| r.chars().count()).unwrap_or(0) as i32;
-        let mut pixels = vec![Rgba::TRANSPARENT; (fw.max(0) as usize) * (fh.max(0) as usize)];
+        if fw <= 0 || fh <= 0 {
+            return Err(format!("sprite frame \"{fk}\" has empty dimensions {fw}x{fh}"));
+        }
+        let mut indices = vec![0u8; (fw as usize) * (fh as usize)];
         for (y, row) in rows.iter().enumerate() {
             for (x, ch) in row.chars().enumerate() {
                 if (x as i32) >= fw || ch == '.' || ch == ' ' {
@@ -411,7 +443,32 @@ fn compile_sprite_def(
                     let ks = ch.encode_utf8(&mut buf);
                     if let Some(cname) = kmap.get(ks) {
                         if let Some(&col) = palette.get(cname) {
-                            pixels[y * (fw as usize) + x] = col;
+                            if col.3 == 0 {
+                                continue;
+                            }
+                            let idx = if let Some(&existing) = color_to_idx.get(&col) {
+                                existing
+                            } else if local_palette.len() < 256 {
+                                let next = local_palette.len() as u8;
+                                local_palette.push(col);
+                                color_to_idx.insert(col, next);
+                                next
+                            } else {
+                                // Fallback: nearest existing palette entry if >255 unique colors
+                                local_palette
+                                    .iter()
+                                    .enumerate()
+                                    .skip(1)
+                                    .min_by_key(|(_, c)| {
+                                        let dr = c.0 as i32 - col.0 as i32;
+                                        let dg = c.1 as i32 - col.1 as i32;
+                                        let db = c.2 as i32 - col.2 as i32;
+                                        dr * dr + dg * dg + db * db
+                                    })
+                                    .map(|(i, _)| i as u8)
+                                    .unwrap_or(1)
+                            };
+                            indices[y * (fw as usize) + x] = idx;
                         }
                     }
                 }
@@ -422,7 +479,7 @@ fn compile_sprite_def(
             CompiledFrame {
                 width: fw,
                 height: fh,
-                pixels,
+                indices,
             },
         );
     }
@@ -437,13 +494,15 @@ fn compile_sprite_def(
             max_y: (height - 1).max(0),
         });
 
-    Some(CompiledSprite {
+    Ok(CompiledSprite {
         anchor,
         width,
         height,
         bounds,
-        frames: compiled_frames,
+        palette: Arc::new(local_palette),
+        frames: Arc::new(compiled_frames),
         first_frame: first_key,
+        mirrored: false,
     })
 }
 
@@ -456,7 +515,7 @@ fn compute_bounds(frame: &CompiledFrame) -> SpriteBounds {
     let mut max_y = -1;
     for y in 0..h {
         for x in 0..w {
-            if frame.pixels[(y * w + x) as usize].3 > 0 {
+            if frame.indices[(y * w + x) as usize] != 0 {
                 if x < min_x {
                     min_x = x;
                 }
@@ -491,14 +550,28 @@ fn compute_bounds(frame: &CompiledFrame) -> SpriteBounds {
 
 impl CompiledSkin {
     pub fn compile(skin: Arc<SkinJson>) -> Self {
+        Self::compile_inner(skin, false).expect("non-strict CompiledSkin::compile never fails")
+    }
+
+    pub fn try_compile(skin: Arc<SkinJson>) -> Result<Self, String> {
+        Self::compile_inner(skin, true)
+    }
+
+    fn compile_inner(skin: Arc<SkinJson>, strict: bool) -> Result<Self, String> {
         let palette = build_palette(&skin);
         let mut sprites = HashMap::new();
 
         // First pass: non-mirror sprites
         for (name, def) in &skin.sprites {
             if def.mirror.is_none() {
-                if let Some(cs) = compile_sprite_def(def, &palette, None) {
-                    sprites.insert(name.clone(), cs);
+                match compile_sprite_def(def, &palette, None) {
+                    Ok(cs) => {
+                        sprites.insert(name.clone(), cs);
+                    }
+                    Err(e) if strict => {
+                        return Err(format!("Failed to compile sprite \"{name}\": {e}"));
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -506,9 +579,19 @@ impl CompiledSkin {
         for (name, def) in &skin.sprites {
             if let Some(ref target) = def.mirror {
                 if let Some(base) = sprites.get(target) {
-                    if let Some(cs) = compile_sprite_def(def, &palette, Some(base)) {
-                        sprites.insert(name.clone(), cs);
+                    match compile_sprite_def(def, &palette, Some(base)) {
+                        Ok(cs) => {
+                            sprites.insert(name.clone(), cs);
+                        }
+                        Err(e) if strict => {
+                            return Err(format!("Failed to compile mirrored sprite \"{name}\": {e}"));
+                        }
+                        Err(_) => {}
                     }
+                } else if strict {
+                    return Err(format!(
+                        "Mirrored sprite \"{name}\" references missing sprite \"{target}\""
+                    ));
                 }
             }
         }
@@ -516,7 +599,7 @@ impl CompiledSkin {
         // Compile fallback activity props & accessory sprites tinted with this skin's palette
         let mut props = HashMap::new();
         for (&pname, def) in DEFAULT_ACTIVITY_SPRITES.iter().chain(ACCESSORY_SPRITES.iter()) {
-            if let Some(cs) = compile_sprite_def(def, &palette, None) {
+            if let Ok(cs) = compile_sprite_def(def, &palette, None) {
                 props.insert(pname.to_string(), cs);
             }
         }
@@ -525,6 +608,20 @@ impl CompiledSkin {
             .face_base
             .clone()
             .unwrap_or_else(|| "faceBase".to_string());
+        if strict {
+            let fb = sprites.get(&face_base_name).ok_or_else(|| {
+                format!("Missing or empty faceBase sprite \"{face_base_name}\"")
+            })?;
+            let frame = fb.frame("base").ok_or_else(|| {
+                format!("faceBase sprite \"{face_base_name}\" is missing a valid \"base\" frame")
+            })?;
+            if frame.width <= 0 || frame.height <= 0 {
+                return Err(format!(
+                    "faceBase sprite \"{face_base_name}\" has empty \"base\" frame ({}x{})",
+                    frame.width, frame.height
+                ));
+            }
+        }
         let mouth_name = skin.mouth.clone().unwrap_or_else(|| "mouth".to_string());
         let eye_offset = skin
             .layout
@@ -540,10 +637,10 @@ impl CompiledSkin {
         let (rel_left, rel_right, rel_top, rel_bottom) =
             if let Some(fb) = sprites.get(&face_base_name) {
                 (
-                    fb.bounds.min_x - fb.anchor[0],
-                    fb.bounds.max_x - fb.anchor[0],
-                    fb.bounds.min_y - fb.anchor[1],
-                    fb.bounds.max_y - fb.anchor[1],
+                    fb.bounds.min_x.saturating_sub(fb.anchor[0]),
+                    fb.bounds.max_x.saturating_sub(fb.anchor[0]),
+                    fb.bounds.min_y.saturating_sub(fb.anchor[1]),
+                    fb.bounds.max_y.saturating_sub(fb.anchor[1]),
                 )
             } else {
                 (-48, 48, -36, 46)
@@ -554,6 +651,7 @@ impl CompiledSkin {
         // Head attachment: top of silhouette of frame `base`
         let attach_head = custom_attach
             .and_then(|a| a.head)
+            .map(|[x, y]| [x.clamp(-90, 90), y.clamp(-90, 90)])
             .unwrap_or([0, rel_top]);
 
         // Hand attachment: side edge of silhouette in lower third
@@ -562,6 +660,9 @@ impl CompiledSkin {
             .get(&face_base_name)
             .and_then(|fb| {
                 let frame = fb.frame("base")?;
+                if frame.height <= 0 || frame.width <= 0 {
+                    return None;
+                }
                 let y0 = (fb.bounds.min_y + (fb.bounds.max_y - fb.bounds.min_y) * 58 / 100)
                     .clamp(0, frame.height - 1);
                 let y1 = (fb.bounds.min_y + (fb.bounds.max_y - fb.bounds.min_y) * 85 / 100)
@@ -570,11 +671,10 @@ impl CompiledSkin {
                 let mut sum_r = 0i32;
                 let mut cnt = 0i32;
                 for y in y0..=y1 {
-                    let row = (y * frame.width) as usize;
                     let mut rl = None;
                     let mut rr = None;
                     for x in 0..frame.width {
-                        if frame.pixels[row + x as usize].3 > 0 {
+                        if fb.pixel_at(frame, x, y).3 > 0 {
                             if rl.is_none() {
                                 rl = Some(x);
                             }
@@ -596,7 +696,9 @@ impl CompiledSkin {
             .unwrap_or((rel_left, rel_right));
 
         let (attach_hand_left, attach_hand_right) = if let Some([hx, hy]) = custom_attach.and_then(|a| a.hand) {
-            ([-hx.abs(), hy], [hx.abs(), hy])
+            let ax = hx.saturating_abs().clamp(0, 90);
+            let ay = hy.clamp(-90, 90);
+            ([-ax, ay], [ax, ay])
         } else {
             ([computed_l_edge - 6, default_hand_y], [computed_r_edge + 6, default_hand_y])
         };
@@ -604,13 +706,15 @@ impl CompiledSkin {
         // Back attachment: center of silhouette behind body
         let attach_back = custom_attach
             .and_then(|a| a.back)
+            .map(|[x, y]| [x.clamp(-90, 90), y.clamp(-90, 90)])
             .unwrap_or([0, (rel_top + rel_bottom) / 2]);
 
         let mut motion = skin.motion.clone().unwrap_or_default();
         motion.check(&skin);
-        Self {
+        let skin_meta = Arc::new(SkinMeta::from_skin(&skin));
+        Ok(Self {
             motion,
-            skin,
+            skin: skin_meta,
             sprites,
             props,
             eye_offset,
@@ -625,7 +729,7 @@ impl CompiledSkin {
             attach_hand_right,
             attach_hand_left,
             attach_back,
-        }
+        })
     }
 
     pub fn get_prop(&self, name: &str) -> Option<&CompiledSprite> {
@@ -751,7 +855,7 @@ impl PixelStage {
             let mut slice_shift = 0;
             if use_glitch {
                 let band = (r / 6) as f32;
-                let hash = (band * 12.9898 + glitch_tick * 78.233).sin() * 43758.5453;
+                let hash = (band * 12.9898 + glitch_tick * 78.233).sin() * 43_758.547;
                 let frac = hash - hash.floor();
                 if frac > 0.72 {
                     slice_shift = ((frac - 0.86) * 24.0 * glitch_level).round() as i32;
@@ -761,9 +865,8 @@ impl PixelStage {
             if dy < 0 || dy >= self.clip_max_y {
                 continue;
             }
-            let row_off = (r * fw) as usize;
             for c in 0..fw {
-                let src = frame.pixels[row_off + c as usize];
+                let src = sp.pixel_at(frame, c, r);
                 if src.3 == 0 {
                     continue;
                 }
@@ -820,10 +923,9 @@ impl PixelStage {
             if dy < 0 || dy >= self.clip_max_y {
                 continue;
             }
-            let row_off = (r * fw) as usize;
             for c in 0..fw {
                 let sc = if flip_x { fw - 1 - c } else { c };
-                let src = frame.pixels[row_off + sc as usize];
+                let src = sp.pixel_at(frame, sc, r);
                 if src.3 == 0 {
                     continue;
                 }
@@ -837,22 +939,36 @@ impl PixelStage {
         }
     }
 
+    /// Fast 64-bit FNV-1a content hash of the rendered pixel buffer (for dirty-frame detection).
+    pub fn fnv1a_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for px in &self.pixels {
+            let v = u32::from_le_bytes([px.0, px.1, px.2, px.3]) as u64;
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
     /// Exports the stage scaled to (dst_w, dst_h) as straight RGBA8 (for egui::ColorImage).
     pub fn to_rgba_scaled(&self, dst_w: usize, dst_h: usize) -> Vec<u8> {
         let mut out = vec![0u8; dst_w * dst_h * 4];
-        let scale = (dst_w as f32 / STAGE_W as f32)
-            .min(dst_h as f32 / STAGE_H as f32)
+        if self.width == 0 || self.height == 0 || dst_w == 0 || dst_h == 0 {
+            return out;
+        }
+        let scale = (dst_w as f32 / self.width as f32)
+            .min(dst_h as f32 / self.height as f32)
             .max(0.1);
-        let draw_w = (STAGE_W as f32 * scale).round() as usize;
-        let draw_h = (STAGE_H as f32 * scale).round() as usize;
+        let draw_w = (self.width as f32 * scale).round() as usize;
+        let draw_h = (self.height as f32 * scale).round() as usize;
         let ox = dst_w.saturating_sub(draw_w) / 2;
         let oy = dst_h.saturating_sub(draw_h) / 2;
 
         for y in 0..draw_h.min(dst_h - oy) {
-            let sy = ((y as f32 / scale).floor() as usize).min(STAGE_H - 1);
+            let sy = ((y as f32 / scale).floor() as usize).min(self.height - 1);
             for x in 0..draw_w.min(dst_w - ox) {
-                let sx = ((x as f32 / scale).floor() as usize).min(STAGE_W - 1);
-                let px = self.pixels[sy * STAGE_W + sx];
+                let sx = ((x as f32 / scale).floor() as usize).min(self.width - 1);
+                let px = self.pixels[sy * self.width + sx];
                 let di = ((oy + y) * dst_w + (ox + x)) * 4;
                 out[di] = px.0;
                 out[di + 1] = px.1;
@@ -890,7 +1006,7 @@ impl PixelStage {
 }
 
 fn pick_eye_frames(
-    skin: &SkinJson,
+    skin: &SkinMeta,
     mood: CompanionMood,
     blink_stage: u8,
 ) -> (&'static str, &'static str) {
@@ -1088,7 +1204,7 @@ fn draw_pixel_ball(stage: &mut PixelStage, cx0: i32, cy0: i32, col: Rgba, hi: Rg
         ".kcccck.",
         "..kkkk..",
     ];
-    let ink = Rgba(0x11, 0x18, 0x27, 255);
+    let ink = Rgba(0x11, 0x18, 0x27, col.3);
     for (r, row) in ROWS.iter().enumerate() {
         for (c, ch) in row.chars().enumerate() {
             let p = match ch {
@@ -1113,6 +1229,7 @@ fn draw_pixel_z(stage: &mut PixelStage, cx0: i32, cy0: i32, col: Rgba) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_aligned_glasses(
     stage: &mut PixelStage,
     eye_l: &CompiledSprite,
@@ -1121,7 +1238,13 @@ fn draw_aligned_glasses(
     eye_rx: i32,
     eye_y: i32,
     mode: &str,
+    alpha: f32,
 ) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.005 {
+        return;
+    }
+    let ca = |c: Rgba| c.with_alpha(a);
     let pad = 2;
     let lx0 = eye_lx - eye_l.anchor[0] - pad;
     let ly0 = eye_y - eye_l.anchor[1] - pad;
@@ -1133,23 +1256,23 @@ fn draw_aligned_glasses(
     let rx1 = rx0 + eye_r.width + pad * 2 - 1;
     let ry1 = ry0 + eye_r.height + pad * 2 - 1;
 
-    let frame_outer = Rgba(0x11, 0x18, 0x27, 255);
-    let frame_inner = match mode {
+    let frame_outer = ca(Rgba(0x11, 0x18, 0x27, 255));
+    let frame_inner = ca(match mode {
         "3d" => Rgba(0xf8, 0xfa, 0xfc, 255),
         "vibe" => Rgba(0x6d, 0x28, 0xd9, 255),
         "deal" => Rgba(0x11, 0x18, 0x27, 255),
         _ => Rgba(0x33, 0x41, 0x55, 255),
-    };
-    let frame_hi = match mode {
+    });
+    let frame_hi = ca(match mode {
         "3d" => Rgba(0xe2, 0xe8, 0xf0, 255),
         "vibe" => Rgba(0xc0, 0x84, 0xfc, 255),
         "deal" => Rgba(0xff, 0xff, 0xff, 255),
         _ => Rgba(0x64, 0x74, 0x8b, 255),
-    };
+    });
 
     let draw_lens_frame = |stage: &mut PixelStage, x0: i32, y0: i32, x1: i32, y1: i32, tint: Option<Rgba>| {
         if let Some(t) = tint {
-            stage.fill_rect(x0 + 2, y0 + 2, (x1 - x0 - 3).max(0), (y1 - y0 - 3).max(0), t);
+            stage.fill_rect(x0 + 2, y0 + 2, (x1 - x0 - 3).max(0), (y1 - y0 - 3).max(0), ca(t));
         }
         for x in (x0 + 1)..=(x1 - 1) {
             stage.blend_px(x, y0, frame_outer);
@@ -1165,17 +1288,17 @@ fn draw_aligned_glasses(
         }
         stage.blend_px(x0 + 2, y0 + 1, frame_hi);
         stage.blend_px(x0 + 3, y0 + 1, frame_hi);
-        let glint = if mode == "vibe" {
+        let glint = ca(if mode == "vibe" {
             Rgba(0xe8, 0x79, 0xf9, 217)
         } else {
             Rgba(0x38, 0xbd, 0xf8, 217)
-        };
+        });
         stage.blend_px(x0 + 4, y0 + 3, glint);
         stage.blend_px(x0 + 5, y0 + 3, glint);
         stage.blend_px(x0 + 3, y0 + 4, glint);
         stage.blend_px(x0 + 4, y0 + 4, glint);
         if mode == "vibe" {
-            let g2 = Rgba(0x38, 0xbd, 0xf8, 191);
+            let g2 = ca(Rgba(0x38, 0xbd, 0xf8, 191));
             stage.blend_px(x0 + 7, y0 + 3, g2);
             stage.blend_px(x0 + 6, y0 + 4, g2);
             stage.blend_px(x0 + 5, y0 + 5, g2);
@@ -1183,13 +1306,11 @@ fn draw_aligned_glasses(
     };
 
     if mode == "eyepatch" {
-        // Pirate eyepatch over left eye + diagonal strap
         let (x0, y0, x1, y1) = (lx0, ly0, lx1, ly1);
-        stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Rgba(0x11, 0x18, 0x27, 255));
-        stage.fill_rect(x0 + 2, y0 + 2, (x1 - x0 - 3).max(1), (y1 - y0 - 3).max(1), Rgba(0x1f, 0x29, 0x37, 255));
-        stage.fill_rect(x0 + 3, y0 + 3, 3, 2, Rgba(0x47, 0x55, 0x69, 255));
-        // Diagonal strap from top-right across bridge to left temple
-        let strap_col = Rgba(0x11, 0x18, 0x27, 255);
+        stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, ca(Rgba(0x11, 0x18, 0x27, 255)));
+        stage.fill_rect(x0 + 2, y0 + 2, (x1 - x0 - 3).max(1), (y1 - y0 - 3).max(1), ca(Rgba(0x1f, 0x29, 0x37, 255)));
+        stage.fill_rect(x0 + 3, y0 + 3, 3, 2, ca(Rgba(0x47, 0x55, 0x69, 255)));
+        let strap_col = ca(Rgba(0x11, 0x18, 0x27, 255));
         for i in 0..=4 {
             stage.fill_rect(x0 - i - 1, y0 + 2 - (i / 2), 2, 2, strap_col);
         }
@@ -1203,40 +1324,34 @@ fn draw_aligned_glasses(
     }
 
     if mode == "visor" {
-        // Continuous glowing neon cyberpunk visor spanning both eyes
         let vx0 = lx0 - 1;
         let vx1 = rx1 + 1;
         let vy0 = ly0 + 1;
         let vy1 = ly1 - 1;
         let vw = (vx1 - vx0 + 1).max(4);
         let vh = (vy1 - vy0 + 1).max(4);
-        stage.fill_rect(vx0, vy0, vw, vh, Rgba(0x0f, 0x17, 0x2a, 240));
-        // Neon cyan/magenta visor glass
-        stage.fill_rect(vx0 + 2, vy0 + 2, (vw - 4).max(1), (vh - 4).max(1), Rgba(0x08, 0x91, 0xb2, 210));
-        // Glowing scanline bar
+        stage.fill_rect(vx0, vy0, vw, vh, ca(Rgba(0x0f, 0x17, 0x2a, 240)));
+        stage.fill_rect(vx0 + 2, vy0 + 2, (vw - 4).max(1), (vh - 4).max(1), ca(Rgba(0x08, 0x91, 0xb2, 210)));
         let mid_y = (vy0 + vy1) / 2;
-        stage.fill_rect(vx0 + 2, mid_y, (vw - 4).max(1), 2, Rgba(0x67, 0xe8, 0xf9, 255));
-        // Magenta top trim & white specular streaks
-        stage.fill_rect(vx0 + 2, vy0 + 1, (vw - 4).max(1), 1, Rgba(0xe8, 0x79, 0xf9, 255));
-        stage.fill_rect(vx0 + 2, vy1 - 1, (vw - 4).max(1), 1, Rgba(0x22, 0xd3, 0xee, 255));
-        stage.fill_rect(vx0 + 5, vy0 + 3, 6, 2, Rgba(0xff, 0xff, 0xff, 230));
-        stage.fill_rect(vx1 - 12, vy0 + 3, 4, 2, Rgba(0xff, 0xff, 0xff, 200));
-        // Side earpieces
-        stage.fill_rect(vx0 - 3, mid_y - 1, 3, 4, Rgba(0x0f, 0x17, 0x2a, 255));
-        stage.fill_rect(vx1 + 1, mid_y - 1, 3, 4, Rgba(0x0f, 0x17, 0x2a, 255));
-        stage.blend_px(vx0 - 2, mid_y, Rgba(0xe8, 0x79, 0xf9, 255));
-        stage.blend_px(vx1 + 2, mid_y, Rgba(0xe8, 0x79, 0xf9, 255));
+        stage.fill_rect(vx0 + 2, mid_y, (vw - 4).max(1), 2, ca(Rgba(0x67, 0xe8, 0xf9, 255)));
+        stage.fill_rect(vx0 + 2, vy0 + 1, (vw - 4).max(1), 1, ca(Rgba(0xe8, 0x79, 0xf9, 255)));
+        stage.fill_rect(vx0 + 2, vy1 - 1, (vw - 4).max(1), 1, ca(Rgba(0x22, 0xd3, 0xee, 255)));
+        stage.fill_rect(vx0 + 5, vy0 + 3, 6, 2, ca(Rgba(0xff, 0xff, 0xff, 230)));
+        stage.fill_rect(vx1 - 12, vy0 + 3, 4, 2, ca(Rgba(0xff, 0xff, 0xff, 200)));
+        stage.fill_rect(vx0 - 3, mid_y - 1, 3, 4, ca(Rgba(0x0f, 0x17, 0x2a, 255)));
+        stage.fill_rect(vx1 + 1, mid_y - 1, 3, 4, ca(Rgba(0x0f, 0x17, 0x2a, 255)));
+        stage.blend_px(vx0 - 2, mid_y, ca(Rgba(0xe8, 0x79, 0xf9, 255)));
+        stage.blend_px(vx1 + 2, mid_y, ca(Rgba(0xe8, 0x79, 0xf9, 255)));
         return;
     }
 
     if mode == "monocle" {
-        // Gentleman's golden monocle over right eye + dangling gold chain
         let (x0, y0, x1, y1) = (rx0 - 1, ry0 - 1, rx1 + 1, ry1 + 1);
-        let ink = Rgba(0x11, 0x18, 0x27, 255);
-        let gold = Rgba(0xfb, 0xbf, 0x24, 255);
-        let gold_hi = Rgba(0xfe, 0xf0, 0x8a, 255);
-        let gold_dk = Rgba(0xb4, 0x53, 0x09, 255);
-        let glass = Rgba(0xba, 0xe6, 0xfd, 96);
+        let ink = ca(Rgba(0x11, 0x18, 0x27, 255));
+        let gold = ca(Rgba(0xfb, 0xbf, 0x24, 255));
+        let gold_hi = ca(Rgba(0xfe, 0xf0, 0x8a, 255));
+        let gold_dk = ca(Rgba(0xb4, 0x53, 0x09, 255));
+        let glass = ca(Rgba(0xba, 0xe6, 0xfd, 96));
         let inner_w = (x1 - x0 - 3).max(1);
         let inner_h = (y1 - y0 - 3).max(1);
         stage.fill_rect(x0 + 2, y0 + 2, inner_w, inner_h, glass);
@@ -1252,7 +1367,6 @@ fn draw_aligned_glasses(
             stage.blend_px(x1, y, ink);
             stage.blend_px(x1 - 1, y, gold);
         }
-        // Rounded corners
         for &(cx_c, cy_c, gx, gy) in &[
             (x0 + 1, y0 + 1, x0 + 2, y0 + 2),
             (x1 - 1, y0 + 1, x1 - 2, y0 + 2),
@@ -1262,11 +1376,9 @@ fn draw_aligned_glasses(
             stage.blend_px(cx_c, cy_c, ink);
             stage.blend_px(gx, gy, gold);
         }
-        // Top highlight + crisp glass glint
         stage.fill_rect(x0 + 3, y0 + 1, 3, 1, gold_hi);
-        stage.fill_rect(x0 + 3, y0 + 3, 2, 2, Rgba(0xff, 0xff, 0xff, 220));
-        stage.blend_px(x0 + 5, y0 + 5, Rgba(0xe0, 0xf2, 0xfe, 190));
-        // Dangling chain from right outer rim downward
+        stage.fill_rect(x0 + 3, y0 + 3, 2, 2, ca(Rgba(0xff, 0xff, 0xff, 220)));
+        stage.blend_px(x0 + 5, y0 + 5, ca(Rgba(0xe0, 0xf2, 0xfe, 190)));
         let chain_y0 = (y0 + y1) / 2;
         stage.fill_rect(x1 + 1, chain_y0, 2, 2, ink);
         for i in 0..6 {
@@ -1282,7 +1394,6 @@ fn draw_aligned_glasses(
     }
 
     if mode == "star_glasses" {
-        // Rockstar 5-pointed pixel star shades over both eyes with golden bridge
         const STAR_ROWS: &[&str] = &[
             "....kk....",
             "....kp....",
@@ -1295,15 +1406,14 @@ fn draw_aligned_glasses(
             ".kpkkkkpk.",
             "kk......kk",
         ];
-        let ink = Rgba(0x11, 0x18, 0x27, 255);
-        let pink = Rgba(0xec, 0x48, 0x99, 255);
-        let hi = Rgba(0xfb, 0xcf, 0xe8, 255);
-        let gold = Rgba(0xfb, 0xbf, 0x24, 255);
+        let ink = ca(Rgba(0x11, 0x18, 0x27, 255));
+        let pink = ca(Rgba(0xec, 0x48, 0x99, 255));
+        let hi = ca(Rgba(0xfb, 0xcf, 0xe8, 255));
+        let gold = ca(Rgba(0xfb, 0xbf, 0x24, 255));
         let lc_x = (lx0 + lx1) / 2;
         let lc_y = (ly0 + ly1) / 2;
         let rc_x = (rx0 + rx1) / 2;
         let rc_y = (ry0 + ry1) / 2;
-        // Bridge & temples behind stars
         let by = (lc_y + rc_y) / 2 - 1;
         for x in (lc_x + 4)..=(rc_x - 4) {
             stage.blend_px(x, by - 1, ink);
@@ -1335,16 +1445,14 @@ fn draw_aligned_glasses(
     }
 
     if mode == "aviator_goggles" {
-        // Chunky brass & leather pilot goggles with warm amber lenses
-        let ink = Rgba(0x11, 0x18, 0x27, 255);
-        let brass = Rgba(0xd9, 0x77, 0x06, 255);
-        let brass_hi = Rgba(0xfb, 0xbf, 0x24, 255);
-        let leather = Rgba(0x78, 0x35, 0x0f, 255);
-        let leather_dk = Rgba(0x45, 0x1a, 0x03, 255);
-        let amber = Rgba(0xf5, 0x9e, 0x0b, 155);
-        let glint = Rgba(0xfe, 0xf3, 0xc7, 235);
+        let ink = ca(Rgba(0x11, 0x18, 0x27, 255));
+        let brass = ca(Rgba(0xd9, 0x77, 0x06, 255));
+        let brass_hi = ca(Rgba(0xfb, 0xbf, 0x24, 255));
+        let leather = ca(Rgba(0x78, 0x35, 0x0f, 255));
+        let leather_dk = ca(Rgba(0x45, 0x1a, 0x03, 255));
+        let amber = ca(Rgba(0xf5, 0x9e, 0x0b, 155));
+        let glint = ca(Rgba(0xfe, 0xf3, 0xc7, 235));
         let mid_y = (ly0 + ly1) / 2;
-        // Thick leather strap extending to both sides
         for i in 1..=5 {
             stage.fill_rect(lx0 - 1 - i, mid_y - 2, 1, 5, leather);
             stage.blend_px(lx0 - 1 - i, mid_y - 3, ink);
@@ -1353,14 +1461,12 @@ fn draw_aligned_glasses(
             stage.blend_px(rx1 + 1 + i, mid_y - 3, ink);
             stage.blend_px(rx1 + 1 + i, mid_y + 3, ink);
         }
-        // Leather bridge between lenses
         for x in (lx1 + 1)..=(rx0 - 1) {
             stage.blend_px(x, mid_y - 2, ink);
             stage.blend_px(x, mid_y - 1, leather);
             stage.blend_px(x, mid_y, leather_dk);
             stage.blend_px(x, mid_y + 1, ink);
         }
-        // Rounded brass lens frames
         for &(gx0, gy0, gx1, gy1) in &[(lx0 - 1, ly0 - 1, lx1 + 1, ly1 + 1), (rx0 - 1, ry0 - 1, rx1 + 1, ry1 + 1)] {
             stage.fill_rect(gx0 + 2, gy0 + 2, (gx1 - gx0 - 3).max(1), (gy1 - gy0 - 3).max(1), amber);
             for x in (gx0 + 2)..=(gx1 - 2) {
@@ -1384,20 +1490,19 @@ fn draw_aligned_glasses(
                 stage.blend_px(cx_c, cy_c, ink);
                 stage.blend_px(bx_c, by_c, brass_hi);
             }
-            // Diagonal reflective sheen on amber glass
             stage.fill_rect(gx0 + 3, gy0 + 3, 3, 2, glint);
-            stage.fill_rect(gx0 + 5, gy0 + 5, 2, 2, Rgba(0xfe, 0xf3, 0xc7, 175));
+            stage.fill_rect(gx0 + 5, gy0 + 5, 2, 2, ca(Rgba(0xfe, 0xf3, 0xc7, 175)));
         }
         return;
     }
 
     if mode == "deal" {
         for (x0, y0, x1, y1) in [(lx0, ly0, lx1, ly1), (rx0, ry0, rx1, ry1)] {
-            stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Rgba(0x0b, 0x0f, 0x19, 255));
+            stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, ca(Rgba(0x0b, 0x0f, 0x19, 255)));
             for i in 0..6 {
-                stage.blend_px(x0 + 4 + i, y0 + 2 + i, Rgba(255, 255, 255, 255));
-                stage.blend_px(x0 + 5 + i, y0 + 2 + i, Rgba(255, 255, 255, 255));
-                stage.blend_px(x0 + 10 + i, y0 + 2 + i, Rgba(0xe2, 0xe8, 0xf0, 255));
+                stage.blend_px(x0 + 4 + i, y0 + 2 + i, ca(Rgba(255, 255, 255, 255)));
+                stage.blend_px(x0 + 5 + i, y0 + 2 + i, ca(Rgba(255, 255, 255, 255)));
+                stage.blend_px(x0 + 10 + i, y0 + 2 + i, ca(Rgba(0xe2, 0xe8, 0xf0, 255)));
             }
         }
     } else if mode == "3d" {
@@ -1451,13 +1556,11 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     let cy = STAGE_CY + bob_y;
 
     let base_body_top = STAGE_CY + compiled.rel_top;
-    let body_top = cy + compiled.rel_top;
     let body_left = cx + compiled.rel_left;
     let body_right = cx + compiled.rel_right;
     let body_half_w = ((compiled.rel_right - compiled.rel_left) / 2).max(20);
     let base_body_bottom = STAGE_CY + compiled.rel_bottom;
     let foot_floor_y = base_body_bottom + 1;
-    let body_bottom = cy + compiled.rel_bottom;
     let side_sign = if state.prefer_left { -1 } else { 1 };
 
     let vfx_time = state.vfx_time;
@@ -1469,7 +1572,11 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         0.0
     };
 
-    if state.docked_floor {
+    let pose_angle = state.animation.map_or(0.0, |a| a.pose.angle);
+    let is_upright = pose_angle.abs() < 0.01 && state.trick_flip_progress.abs() < 0.01;
+    let clamp_docked_floor = state.docked_floor && is_upright;
+
+    if clamp_docked_floor {
         stage.clip_max_y = foot_floor_y.clamp(0, STAGE_H as i32);
     }
 
@@ -1541,11 +1648,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
     }
 
-    // 0.7. Back part of aura (behind back slot & body)
-    if let Some(ref aura_id) = state.equipped.aura {
-        draw_aura_back(stage, compiled, state, aura_id, cx, cy, body_left, body_top, body_right, body_bottom);
-    }
-
+    // 0.7. Compute flip arc & body frame early so back-aura, behind parts & back equipment move cohesively.
     let wall_body_left = STAGE_CX + compiled.rel_left;
     let wall_body_right = STAGE_CX + compiled.rel_right;
     let wall_body_top = STAGE_CY + compiled.rel_top;
@@ -1564,59 +1667,10 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         );
     }
 
-    if let Some(anim) = state.animation {
-        stage.layer.resize(STAGE_W * STAGE_H, Rgba::TRANSPARENT);
-        std::mem::swap(&mut stage.layer, &mut stage.pixels);
-        stage.pixels.fill(Rgba::TRANSPARENT);
-        anim.parts(stage, compiled, cx, cy, vfx_time, true, state.trick_alpha);
-    } else {
-        crate::motion::Animation::default().parts(stage, compiled, cx, cy, 0., true, state.trick_alpha);
-    }
-
-    // 0.8. Back equipment slot (behind body, flank-adapted to body_left..body_right)
-    if let Some(ref back_id) = state.equipped.back {
-        if let Some(sp_key) = achievements::item_by_id(back_id).and_then(|i| i.sprite_key) {
-            let sp = compiled.get_prop(sp_key);
-            let by = cy + compiled.attach_back[1];
-            match back_id.as_str() {
-                "shoulder_drone" => {
-                    let hover = if state.aura_frozen { 0 } else { ((vfx_time * 3.5).sin() * 2.5).round() as i32 };
-                    let sx = if state.prefer_left { body_left - 12 } else { body_right + 12 };
-                    let sy = body_top - 4 + hover;
-                    stage.draw_sprite_clamped(sp, "on", sx, sy, state.prefer_left, state.trick_alpha);
-                }
-                "parachute" => {
-                    let py = (body_top + 2).max(24);
-                    stage.draw_sprite_clamped(sp, "on", cx, py, false, state.trick_alpha);
-                }
-                // Flank-paired back props: mirror right wing onto left flank so narrow & wide skins both fit
-                "cape" | "royal_mantle" | "lotus" | "speakers" | "turbine" | "jetpack" | "tripod" | "extra_paws" => {
-                    let (in_dx, dy) = match back_id.as_str() {
-                        "cape" | "royal_mantle" => (-4, 8),
-                        "lotus" => (-4, 6),
-                        "speakers" => (1, 4),
-                        "turbine" => (-3, 0),
-                        "jetpack" => (-2, 4),
-                        "tripod" => (-1, 12),
-                        "extra_paws" => (-4, 6),
-                        _ => (0, 0),
-                    };
-                    let rx = body_right + in_dx;
-                    let lx = body_left - in_dx;
-                    stage.draw_sprite_clamped(sp, "on", rx, by + dy, false, state.trick_alpha);
-                    stage.draw_sprite_clamped(sp, "on", lx, by + dy, true, state.trick_alpha);
-                }
-                _ => {
-                    let bx = cx + compiled.attach_back[0];
-                    stage.draw_sprite_clamped(sp, "on", bx, by, false, state.trick_alpha);
-                }
-            }
-        }
-    }
-
-    // 1. Face / Body base (supports BestFriend somersault flip + vanish alpha)
     let face_base = compiled.sprites.get(&compiled.face_base_name);
-    let body_frame = state.animation.and_then(|anim| compiled.motion.frame(&anim.cue))
+    let body_frame = state
+        .animation
+        .and_then(|anim| compiled.motion.frame(&anim.cue))
         .unwrap_or_else(|| pick_body_frame(face_base, state.body_frame));
     let body_alpha = state.trick_alpha.clamp(0.0, 1.0);
     let flip_upside_down = state.trick_flip_progress > 0.22 && state.trick_flip_progress < 0.78;
@@ -1632,6 +1686,78 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     let body_top = cy + compiled.rel_top;
     let body_bottom = cy + compiled.rel_bottom;
 
+    let use_char_layer = state.animation.is_some() || flip_upside_down;
+    if use_char_layer {
+        stage.layer.resize(STAGE_W * STAGE_H, Rgba::TRANSPARENT);
+        std::mem::swap(&mut stage.layer, &mut stage.pixels);
+        stage.pixels.fill(Rgba::TRANSPARENT);
+    }
+
+    // Back part of aura (inside character layer so outline moves & flips with pet)
+    if let Some(ref aura_id) = state.equipped.aura {
+        draw_aura_back(
+            stage,
+            compiled,
+            state,
+            aura_id,
+            body_frame,
+            cx,
+            cy,
+            body_left,
+            body_top,
+            body_right,
+            body_bottom,
+        );
+    }
+
+    if let Some(anim) = state.animation {
+        anim.parts(stage, compiled, cx, cy, vfx_time, true, body_alpha);
+    } else {
+        crate::motion::Animation::default().parts(stage, compiled, cx, cy, 0., true, body_alpha);
+    }
+
+    // 0.8. Back equipment slot (behind body, flank-adapted to body_left..body_right)
+    if let Some(ref back_id) = state.equipped.back {
+        if let Some(sp_key) = achievements::item_by_id(back_id).and_then(|i| i.sprite_key) {
+            let sp = compiled.get_prop(sp_key);
+            let by = cy + compiled.attach_back[1];
+            match back_id.as_str() {
+                "shoulder_drone" => {
+                    let hover = if state.aura_frozen { 0 } else { ((vfx_time * 3.5).sin() * 2.5).round() as i32 };
+                    let sx = if state.prefer_left { body_left - 12 } else { body_right + 12 };
+                    let sy = body_top - 4 + hover;
+                    stage.draw_sprite_clamped(sp, "on", sx, sy, state.prefer_left, body_alpha);
+                }
+                "parachute" => {
+                    let py = (body_top + 2).max(24);
+                    stage.draw_sprite_clamped(sp, "on", cx, py, false, body_alpha);
+                }
+                // Flank-paired back props: mirror right wing onto left flank so narrow & wide skins both fit
+                "cape" | "royal_mantle" | "lotus" | "speakers" | "turbine" | "jetpack" | "tripod" | "extra_paws" => {
+                    let (in_dx, dy) = match back_id.as_str() {
+                        "cape" | "royal_mantle" => (-4, 8),
+                        "lotus" => (-4, 6),
+                        "speakers" => (1, 4),
+                        "turbine" => (-3, 0),
+                        "jetpack" => (-2, 4),
+                        "tripod" => (-1, 12),
+                        "extra_paws" => (-4, 6),
+                        _ => (0, 0),
+                    };
+                    let rx = body_right + in_dx;
+                    let lx = body_left - in_dx;
+                    stage.draw_sprite_clamped(sp, "on", rx, by + dy, false, body_alpha);
+                    stage.draw_sprite_clamped(sp, "on", lx, by + dy, true, body_alpha);
+                }
+                _ => {
+                    let bx = cx + compiled.attach_back[0];
+                    stage.draw_sprite_clamped(sp, "on", bx, by, false, body_alpha);
+                }
+            }
+        }
+    }
+
+    // 1. Face / Body base (full character layer flips cohesively during somersault!)
     if glitch_level > 0.12 && face_base.is_some() {
         let rgb_off = (3.0 * glitch_level).round().max(2.0) as i32;
         stage.draw_sprite(
@@ -1655,29 +1781,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             vfx_time,
         );
     }
-    if flip_upside_down {
-        if let Some(fb) = face_base {
-            if let Some(frame) = fb.frame(body_frame) {
-                let fw = frame.width;
-                let fh = frame.height;
-                let ax = fb.anchor[0];
-                let ay = fb.anchor[1];
-                for r in 0..fh {
-                    let dy = cy + (fh - 1 - r) - ay;
-                    if dy < 0 || dy >= stage.clip_max_y {
-                        continue;
-                    }
-                    let row_off = (r * fw) as usize;
-                    for c in 0..fw {
-                        let src = frame.pixels[row_off + c as usize];
-                        if src.3 > 0 {
-                            stage.blend_px(cx + c - ax, dy, src.with_alpha(body_alpha));
-                        }
-                    }
-                }
-            }
-        }
-    } else if let Some((anim, sprite, frame)) = state.animation.and_then(|anim| {
+    if let Some((anim, sprite, frame)) = state.animation.and_then(|anim| {
         let sprite = face_base?;
         (glitch_level <= 0.15 && anim.has_local_motion()).then_some((anim, sprite, sprite.frame(body_frame)?))
     }) {
@@ -1799,8 +1903,10 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         };
 
         if show_pl {
-            let (plx, ply) = compute_pos(eye_l.unwrap(), eye_lx, false, spec_l);
-            stage.draw_sprite(pupil_l, pupil_size, plx, ply, None, body_alpha, 0.0, vfx_time);
+            if let Some(el) = eye_l {
+                let (plx, ply) = compute_pos(el, eye_lx, false, spec_l);
+                stage.draw_sprite(pupil_l, pupil_size, plx, ply, None, body_alpha, 0.0, vfx_time);
+            }
         }
         if show_pr {
             if let (Some(er), Some(pr)) = (eye_r, pupil_r) {
@@ -1851,23 +1957,23 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, body_alpha, 0.0, vfx_time);
 
     // 4. Reactive eyewear (activity glasses override Eyes slot)
-    let frame_key = if state.anim_frame % 2 == 0 { "a" } else { "b" };
+    let frame_key = if state.anim_frame.is_multiple_of(2) { "a" } else { "b" };
     if !state.is_cleaning {
         if let (Some(el), Some(er)) = (eye_l, eye_r) {
             if act == "watching" || state.is_watching {
-                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "3d");
+                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "3d", body_alpha);
             } else if act == "vibecoding" {
-                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "vibe");
+                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "vibe", body_alpha);
             } else if act == "coding" {
-                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "coding");
+                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "coding", body_alpha);
             } else {
                 match state.equipped.eyes.as_deref() {
-                    Some("deal_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "deal"),
-                    Some("neon_visor") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "visor"),
-                    Some("eyepatch") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "eyepatch"),
-                    Some("monocle") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "monocle"),
-                    Some("star_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "star_glasses"),
-                    Some("aviator_goggles") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "aviator_goggles"),
+                    Some("deal_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "deal", body_alpha),
+                    Some("neon_visor") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "visor", body_alpha),
+                    Some("eyepatch") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "eyepatch", body_alpha),
+                    Some("monocle") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "monocle", body_alpha),
+                    Some("star_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "star_glasses", body_alpha),
+                    Some("aviator_goggles") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "aviator_goggles", body_alpha),
                     _ => {}
                 }
             }
@@ -1878,7 +1984,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     // regular skin headphones appear on top of any hat when music/gaming plays).
     if let Some(ref acc_name) = compiled.skin.accessory {
         if let Some(sp) = compiled.sprites.get(acc_name) {
-            stage.draw_sprite(Some(sp), "on", cx, cy, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(Some(sp), "on", cx, cy, None, body_alpha, 0.0, vfx_time);
         }
     }
 
@@ -1886,7 +1992,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     let head_y = cy + compiled.attach_head[1];
     let wearing_gold_hp = state.equipped.head.as_deref() == Some("gold_headphones");
     if wearing_gold_hp {
-        draw_aligned_gold_headphones(stage, body_left, body_right, head_y, eye_y, state.trick_alpha);
+        draw_aligned_gold_headphones(stage, body_left, body_right, head_y, eye_y, body_alpha);
     } else if let Some(ref head_id) = state.equipped.head {
         if let Some(sp_key) = achievements::item_by_id(head_id).and_then(|i| i.sprite_key) {
             let (ox, oy) = match head_id.as_str() {
@@ -1913,7 +2019,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 head_x + ox,
                 head_y + oy,
                 false,
-                state.trick_alpha,
+                body_alpha,
             );
         }
     }
@@ -1923,33 +2029,34 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     if !wearing_gold_hp && wear_hp {
         if let Some(ref hp_name) = compiled.skin.headphones {
             if let Some(sp) = compiled.sprites.get(hp_name) {
-                stage.draw_sprite(Some(sp), "on", cx, cy, None, 1.0, 0.0, vfx_time);
+                stage.draw_sprite(Some(sp), "on", cx, cy, None, body_alpha, 0.0, vfx_time);
             }
         }
     }
 
     // Call headset + boom mic + LED
     if state.is_in_call {
+        let ba = |c: Rgba| c.with_alpha(body_alpha);
         let ear_x = body_left - 2;
         let ear_y = eye_y + 2;
         for dy in -6..=6 {
-            stage.blend_px(ear_x - 2, ear_y + dy, Rgba(0x0f, 0x17, 0x2a, 255));
-            stage.blend_px(ear_x - 1, ear_y + dy, Rgba(0x33, 0x41, 0x55, 255));
-            stage.blend_px(ear_x, ear_y + dy, Rgba(0x47, 0x55, 0x69, 255));
-            stage.blend_px(ear_x + 1, ear_y + dy, Rgba(0x1e, 0x29, 0x3b, 255));
+            stage.blend_px(ear_x - 2, ear_y + dy, ba(Rgba(0x0f, 0x17, 0x2a, 255)));
+            stage.blend_px(ear_x - 1, ear_y + dy, ba(Rgba(0x33, 0x41, 0x55, 255)));
+            stage.blend_px(ear_x, ear_y + dy, ba(Rgba(0x47, 0x55, 0x69, 255)));
+            stage.blend_px(ear_x + 1, ear_y + dy, ba(Rgba(0x1e, 0x29, 0x3b, 255)));
         }
-        stage.blend_px(ear_x - 1, ear_y - 4, Rgba(0x94, 0xa3, 0xb8, 255));
-        stage.blend_px(ear_x - 1, ear_y - 3, Rgba(0x94, 0xa3, 0xb8, 255));
+        stage.blend_px(ear_x - 1, ear_y - 4, ba(Rgba(0x94, 0xa3, 0xb8, 255)));
+        stage.blend_px(ear_x - 1, ear_y - 3, ba(Rgba(0x94, 0xa3, 0xb8, 255)));
         if !wear_hp && !wearing_gold_hp {
             let band_top = body_top - 3;
             for y in band_top..=(ear_y - 6) {
-                stage.blend_px(ear_x - 1, y, Rgba(0x0f, 0x17, 0x2a, 255));
-                stage.blend_px(ear_x, y, Rgba(0x33, 0x41, 0x55, 255));
+                stage.blend_px(ear_x - 1, y, ba(Rgba(0x0f, 0x17, 0x2a, 255)));
+                stage.blend_px(ear_x, y, ba(Rgba(0x33, 0x41, 0x55, 255)));
             }
             for x in ear_x..=body_right {
                 let arch = if x < ear_x + 5 || x > body_right - 5 { 1 } else { 0 };
-                stage.blend_px(x, band_top + arch, Rgba(0x0f, 0x17, 0x2a, 255));
-                stage.blend_px(x, band_top + arch + 1, Rgba(0x33, 0x41, 0x55, 255));
+                stage.blend_px(x, band_top + arch, ba(Rgba(0x0f, 0x17, 0x2a, 255)));
+                stage.blend_px(x, band_top + arch + 1, ba(Rgba(0x33, 0x41, 0x55, 255)));
             }
         }
         let mic_tx = mouth_x - 10;
@@ -1961,20 +2068,20 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 + (mic_ty - (ear_y + 5)) as f32 * t
                 + (t * std::f32::consts::PI).sin() * 3.0)
                 .round() as i32;
-            stage.blend_px(mx, my, Rgba(0x0f, 0x17, 0x2a, 255));
-            stage.blend_px(mx, my - 1, Rgba(0x64, 0x74, 0x8b, 255));
+            stage.blend_px(mx, my, ba(Rgba(0x0f, 0x17, 0x2a, 255)));
+            stage.blend_px(mx, my - 1, ba(Rgba(0x64, 0x74, 0x8b, 255)));
         }
         let led_on = (vfx_time * 6.0).sin() > -0.2;
-        stage.fill_rect(mic_tx - 1, mic_ty - 2, 4, 4, Rgba(0x0f, 0x17, 0x2a, 255));
-        stage.fill_rect(mic_tx, mic_ty - 1, 2, 2, Rgba(0x33, 0x41, 0x55, 255));
+        stage.fill_rect(mic_tx - 1, mic_ty - 2, 4, 4, ba(Rgba(0x0f, 0x17, 0x2a, 255)));
+        stage.fill_rect(mic_tx, mic_ty - 1, 2, 2, ba(Rgba(0x33, 0x41, 0x55, 255)));
         stage.blend_px(
             mic_tx + 2,
             mic_ty - 1,
-            if led_on {
+            ba(if led_on {
                 Rgba(0x4a, 0xde, 0x80, 255)
             } else {
                 Rgba(0x15, 0x80, 0x3d, 255)
-            },
+            }),
         );
     }
 
@@ -2001,11 +2108,48 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         for (r, row) in CURSOR_ROWS.iter().enumerate() {
             for (c, ch) in row.chars().enumerate() {
                 if ch == 'k' {
-                    stage.blend_px(cx0 + c as i32, cy0 + r as i32, Rgba(0x0b, 0x11, 0x20, 255));
+                    stage.blend_px(cx0 + c as i32, cy0 + r as i32, Rgba(0x0b, 0x11, 0x20, 255).with_alpha(body_alpha));
                 } else if ch == 'w' {
-                    stage.blend_px(cx0 + c as i32, cy0 + r as i32, Rgba(0xf8, 0xfa, 0xfc, 255));
+                    stage.blend_px(cx0 + c as i32, cy0 + r as i32, Rgba(0xf8, 0xfa, 0xfc, 255).with_alpha(body_alpha));
                 }
             }
+        }
+    }
+
+    // 5.1. Smoke break prop (cute pixel cigarette + pulsing ember + rising smoke wisps)
+    if state.smoke_break_active {
+        let ba = |c: Rgba| c.with_alpha(body_alpha);
+        let dir = side_sign;
+        let cig_x = if dir > 0 { mouth_x + 4 } else { mouth_x - 16 };
+        let cig_y = mouth_y + 1;
+        let ink = ba(Rgba(0x0f, 0x17, 0x2a, 255));
+        let filter = ba(Rgba(0xf5, 0x9e, 0x0b, 255));
+        let paper = ba(Rgba(0xf8, 0xfa, 0xfc, 255));
+        let ember_bright = (vfx_time * 4.5).sin() > 0.0;
+        let ember = ba(if ember_bright {
+            Rgba(0xf9, 0x73, 0x16, 255)
+        } else {
+            Rgba(0xef, 0x44, 0x44, 255)
+        });
+        // Outline + body (12x4 px)
+        stage.fill_rect(cig_x - 1, cig_y - 1, 14, 4, ink);
+        if dir > 0 {
+            stage.fill_rect(cig_x, cig_y, 3, 2, filter);
+            stage.fill_rect(cig_x + 3, cig_y, 7, 2, paper);
+            stage.fill_rect(cig_x + 10, cig_y, 2, 2, ember);
+        } else {
+            stage.fill_rect(cig_x, cig_y, 2, 2, ember);
+            stage.fill_rect(cig_x + 2, cig_y, 7, 2, paper);
+            stage.fill_rect(cig_x + 9, cig_y, 3, 2, filter);
+        }
+        let tip_x = if dir > 0 { cig_x + 11 } else { cig_x };
+        for i in 0..3 {
+            let u = (vfx_time * 0.65 + i as f32 * 0.33).fract();
+            let wx = tip_x + ((u * std::f32::consts::TAU + i as f32).sin() * 3.5).round() as i32;
+            let wy = cig_y - 3 - (u * 22.0).round() as i32;
+            let wa = (u * std::f32::consts::PI).sin() * 0.68 * body_alpha;
+            let sz = if u > 0.55 { 4 } else { 3 };
+            stage.fill_rect(wx, wy, sz, sz, Rgba(0xe2, 0xe8, 0xf0, 255).with_alpha(wa));
         }
     }
 
@@ -2081,14 +2225,14 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 .round() as i32
                 + sip;
             let sf = if ((vfx_time * 3.5) as i32) % 2 == 0 { "a" } else { "b" };
-            stage.draw_sprite(compiled.get_prop("propCoffee"), sf, mug_x, mug_y, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(compiled.get_prop("propCoffee"), sf, mug_x, mug_y, None, body_alpha, 0.0, vfx_time);
             stage.draw_sprite(
                 compiled.get_prop("propSmallPaw"),
                 "a",
                 mug_x - coffee_sign * 8,
                 mug_y + 2,
                 None,
-                1.0,
+                body_alpha,
                 0.0,
                 vfx_time,
             );
@@ -2098,16 +2242,16 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             let wf = WFS[((vfx_time * 8.0) as usize) % 4];
             let paw_x = if side_sign > 0 { body_right + 10 } else { body_left - 10 };
             let paw_y = cy + 8;
-            stage.draw_sprite(compiled.get_prop("propWavePaw"), wf, paw_x, paw_y, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(compiled.get_prop("propWavePaw"), wf, paw_x, paw_y, None, body_alpha, 0.0, vfx_time);
             if wf == "a" || wf == "c" {
                 let mx = if wf == "a" { paw_x - 11 } else { paw_x + 9 };
-                stage.fill_rect(mx, paw_y - 16, 2, 2, Rgba(0x7d, 0xd3, 0xfc, 230));
+                stage.fill_rect(mx, paw_y - 16, 2, 2, Rgba(0x7d, 0xd3, 0xfc, 230).with_alpha(body_alpha));
                 stage.fill_rect(
                     mx + if wf == "a" { -2 } else { 2 },
                     paw_y - 12,
                     2,
                     2,
-                    Rgba(0xba, 0xe6, 0xfd, 191),
+                    Rgba(0xba, 0xe6, 0xfd, 191).with_alpha(body_alpha),
                 );
             }
         }
@@ -2131,8 +2275,8 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 let bx = (x0 + (x1 - x0) * t).round() as i32;
                 let arc = 4.0 * t * (1.0 - t);
                 let by = ((paw_base_y - 6) as f32 - arc * peak_h).round().max(8.0) as i32;
-                draw_pixel_ball(stage, bx, by, col, hi);
-                if t < 0.14 || t > 0.86 {
+                draw_pixel_ball(stage, bx, by, col.with_alpha(body_alpha), hi.with_alpha(body_alpha));
+                if !(0.14..=0.86).contains(&t) {
                     if (going_r && t < 0.14) || (!going_r && t > 0.86) {
                         paw_l_b = -3;
                     } else {
@@ -2141,15 +2285,15 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 }
             }
             let paw = compiled.get_prop("propSmallPaw");
-            stage.draw_sprite(paw, "a", cx - paw_off_x, paw_base_y + paw_l_b, None, 1.0, 0.0, vfx_time);
-            stage.draw_sprite(paw, "a", cx + paw_off_x, paw_base_y + paw_r_b, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(paw, "a", cx - paw_off_x, paw_base_y + paw_l_b, None, body_alpha, 0.0, vfx_time);
+            stage.draw_sprite(paw, "a", cx + paw_off_x, paw_base_y + paw_r_b, None, body_alpha, 0.0, vfx_time);
         }
         IdleSceneKind::ButterflyChase => {
             if let Some([bx, by]) = state.butterfly_pos {
                 let ff = if ((vfx_time * 9.0) as i32) % 2 == 0 { "a" } else { "b" };
-                stage.fill_rect(bx - 6, by + 4, 2, 2, Rgba(0xfd, 0xe0, 0x47, 140));
-                stage.fill_rect(bx - 12, by + 6, 2, 2, Rgba(0x7d, 0xd3, 0xfc, 90));
-                stage.draw_sprite(compiled.get_prop("propButterfly"), ff, bx, by, None, 1.0, 0.0, vfx_time);
+                stage.fill_rect(bx - 6, by + 4, 2, 2, Rgba(0xfd, 0xe0, 0x47, 140).with_alpha(body_alpha));
+                stage.fill_rect(bx - 12, by + 6, 2, 2, Rgba(0x7d, 0xd3, 0xfc, 90).with_alpha(body_alpha));
+                stage.draw_sprite(compiled.get_prop("propButterfly"), ff, bx, by, None, body_alpha, 0.0, vfx_time);
             }
         }
         IdleSceneKind::ReadingChill => {
@@ -2158,92 +2302,84 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             let paw = compiled.get_prop("propSmallPaw");
             let by = clamp_prop_y(state.docked_floor, foot_floor_y, book, body_bottom - 1);
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, paw, body_bottom + 1);
-            stage.draw_sprite(book, pf, cx, by, None, 1.0, 0.0, vfx_time);
-            stage.draw_sprite(paw, "a", cx - 18, py, None, 1.0, 0.0, vfx_time);
-            stage.draw_sprite(paw, "a", cx + 18, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(book, pf, cx, by, None, body_alpha, 0.0, vfx_time);
+            stage.draw_sprite(paw, "a", cx - 18, py, None, body_alpha, 0.0, vfx_time);
+            stage.draw_sprite(paw, "a", cx + 18, py, None, body_alpha, 0.0, vfx_time);
         }
         IdleSceneKind::GamingHandheld => {
             let hf = if ((vfx_time * 6.5) as i32) % 2 == 0 { "a" } else { "b" };
             let hh = compiled.get_prop("propHandheld");
             let hy = clamp_prop_y(state.docked_floor, foot_floor_y, hh, body_bottom - 3);
-            stage.draw_sprite(hh, hf, cx, hy, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(hh, hf, cx, hy, None, body_alpha, 0.0, vfx_time);
         }
         IdleSceneKind::Fishing => {
             // Rank Friend scene: pixel fishing rod, line, bobber & jumping fish catch!
+            let ba = |c: Rgba| c.with_alpha(body_alpha);
             let s = side_sign;
             let grip_x = if s > 0 { body_right + 2 } else { body_left - 2 };
             let grip_y = body_bottom - 16;
             let tip_x = (grip_x + s * 22).clamp(6, STAGE_W as i32 - 7);
             let tip_y = (body_top - 6).max(6);
-            // Wooden fishing rod
             for i in 0..=11 {
                 let f = i as f32 / 11.0;
                 let rx = (grip_x as f32 + (tip_x - grip_x) as f32 * f).round() as i32;
                 let ry = (grip_y as f32 + (tip_y - grip_y) as f32 * f).round() as i32;
-                stage.fill_rect(rx, ry, 2, 2, Rgba(0xa1, 0x62, 0x07, 255));
-                stage.blend_px(rx, ry, Rgba(0xca, 0x8a, 0x04, 255));
+                stage.fill_rect(rx, ry, 2, 2, ba(Rgba(0xa1, 0x62, 0x07, 255)));
+                stage.blend_px(rx, ry, ba(Rgba(0xca, 0x8a, 0x04, 255)));
             }
-            // Fishing line down to bobber
             let bob_wave = ((vfx_time * 5.0).sin() * 2.0).round() as i32;
             let bob_y = (body_bottom - 4 + bob_wave).min(STAGE_H as i32 - 8);
             for y in tip_y..=bob_y {
                 if y % 2 == 0 {
-                    stage.blend_px(tip_x, y, Rgba(0xe2, 0xe8, 0xf0, 210));
+                    stage.blend_px(tip_x, y, ba(Rgba(0xe2, 0xe8, 0xf0, 210)));
                 }
             }
-            // Red & white bobber
-            stage.fill_rect(tip_x - 2, bob_y - 2, 4, 2, Rgba(0xef, 0x44, 0x44, 255));
-            stage.fill_rect(tip_x - 2, bob_y, 4, 2, Rgba(0xf8, 0xfa, 0xfc, 255));
-            // Water ripples + fish catch jump near end of scene
-            stage.fill_rect(tip_x - 6, bob_y + 3, 12, 1, Rgba(0x38, 0xbd, 0xf8, 175));
+            stage.fill_rect(tip_x - 2, bob_y - 2, 4, 2, ba(Rgba(0xef, 0x44, 0x44, 255)));
+            stage.fill_rect(tip_x - 2, bob_y, 4, 2, ba(Rgba(0xf8, 0xfa, 0xfc, 255)));
+            stage.fill_rect(tip_x - 6, bob_y + 3, 12, 1, ba(Rgba(0x38, 0xbd, 0xf8, 175)));
             if scene_p > 0.68 {
                 let fp = ((scene_p - 0.68) / 0.32).clamp(0.0, 1.0);
                 let fy = (bob_y as f32 - (fp * std::f32::consts::PI).sin() * 20.0).round() as i32;
                 let fx = tip_x - s * (fp * 8.0).round() as i32;
-                stage.fill_rect(fx - 3, fy - 2, 6, 4, Rgba(0x38, 0xbd, 0xf8, 255));
-                stage.fill_rect(fx + s * 3, fy - 1, 2, 2, Rgba(0x7d, 0xd3, 0xfc, 255));
-                stage.blend_px(fx - s * 2, fy - 1, Rgba(0x11, 0x18, 0x27, 255));
+                stage.fill_rect(fx - 3, fy - 2, 6, 4, ba(Rgba(0x38, 0xbd, 0xf8, 255)));
+                stage.fill_rect(fx + s * 3, fy - 1, 2, 2, ba(Rgba(0x7d, 0xd3, 0xfc, 255)));
+                stage.blend_px(fx - s * 2, fy - 1, ba(Rgba(0x11, 0x18, 0x27, 255)));
             }
         }
         IdleSceneKind::Drawing => {
-            // Rank Friend scene: mini pixel easel + paintbrush progressively drawing art
+            let ba = |c: Rgba| c.with_alpha(body_alpha);
             let s = side_sign;
             let ex = if s > 0 { (body_right + 14).min(STAGE_W as i32 - 14) } else { (body_left - 14).max(14) };
             let ey = (body_bottom - 16).clamp(24, STAGE_H as i32 - 18);
-            // Wooden easel legs
-            stage.fill_rect(ex - 6, ey + 6, 2, 10, Rgba(0xa1, 0x62, 0x07, 255));
-            stage.fill_rect(ex + 5, ey + 6, 2, 10, Rgba(0xa1, 0x62, 0x07, 255));
-            // Canvas frame
-            stage.fill_rect(ex - 9, ey - 8, 18, 15, Rgba(0x11, 0x18, 0x27, 255));
-            stage.fill_rect(ex - 7, ey - 6, 14, 11, Rgba(0xf8, 0xfa, 0xfc, 255));
-            // Progressive colorful strokes appearing on canvas
+            stage.fill_rect(ex - 6, ey + 6, 2, 10, ba(Rgba(0xa1, 0x62, 0x07, 255)));
+            stage.fill_rect(ex + 5, ey + 6, 2, 10, ba(Rgba(0xa1, 0x62, 0x07, 255)));
+            stage.fill_rect(ex - 9, ey - 8, 18, 15, ba(Rgba(0x11, 0x18, 0x27, 255)));
+            stage.fill_rect(ex - 7, ey - 6, 14, 11, ba(Rgba(0xf8, 0xfa, 0xfc, 255)));
             if scene_p > 0.15 {
-                stage.fill_rect(ex - 6, ey - 5, 12, 4, Rgba(0x7d, 0xd3, 0xfc, 255)); // sky
+                stage.fill_rect(ex - 6, ey - 5, 12, 4, ba(Rgba(0x7d, 0xd3, 0xfc, 255)));
             }
             if scene_p > 0.35 {
-                stage.fill_rect(ex - 6, ey - 1, 12, 5, Rgba(0x4a, 0xde, 0x80, 255)); // hills
+                stage.fill_rect(ex - 6, ey - 1, 12, 5, ba(Rgba(0x4a, 0xde, 0x80, 255)));
             }
             if scene_p > 0.58 {
-                stage.fill_rect(ex + 1, ey - 5, 4, 4, Rgba(0xfb, 0xbf, 0x24, 255)); // sun
+                stage.fill_rect(ex + 1, ey - 5, 4, 4, ba(Rgba(0xfb, 0xbf, 0x24, 255)));
             }
             if scene_p > 0.78 {
-                stage.fill_rect(ex - 4, ey - 2, 3, 3, Rgba(0xef, 0x44, 0x44, 255)); // tiny house
+                stage.fill_rect(ex - 4, ey - 2, 3, 3, ba(Rgba(0xef, 0x44, 0x44, 255)));
             }
-            // Animated paintbrush moving across canvas
             let bx = ex - 4 + ((vfx_time * 6.0).sin() * 5.0).round() as i32;
             let by = ey - 1 + ((vfx_time * 4.5).cos() * 3.0).round() as i32;
-            stage.fill_rect(bx, by, 2, 2, Rgba(0xec, 0x48, 0x99, 255));
-            stage.fill_rect(bx - s * 2, by + 2, 2, 5, Rgba(0xca, 0x8a, 0x04, 255));
+            stage.fill_rect(bx, by, 2, 2, ba(Rgba(0xec, 0x48, 0x99, 255)));
+            stage.fill_rect(bx - s * 2, by + 2, 2, 5, ba(Rgba(0xca, 0x8a, 0x04, 255)));
         }
         IdleSceneKind::PaperPlane => {
-            // Rank Friend scene: white paper airplane soaring in a loop above the pet
+            let ba = |c: Rgba| c.with_alpha(body_alpha);
             let p = scene_p;
             let px = (16.0 + p * (STAGE_W as f32 - 32.0)).round() as i32;
             let py = ((body_top - 4) as f32 - (p * std::f32::consts::PI).sin() * 24.0
                 + (p * std::f32::consts::TAU * 1.5).sin() * 4.0)
                 .round()
                 .clamp(8.0, STAGE_H as f32 - 20.0) as i32;
-            // Dotted flight trail behind plane
             for k in 1..=5 {
                 let tp = (p - k as f32 * 0.06).max(0.0);
                 if tp > 0.01 {
@@ -2252,17 +2388,15 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                         + (tp * std::f32::consts::TAU * 1.5).sin() * 4.0)
                         .round()
                         .clamp(8.0, STAGE_H as f32 - 20.0) as i32;
-                    stage.fill_rect(tx, ty, 2, 2, Rgba(0xba, 0xe6, 0xfd, (200 - k * 32).max(40) as u8));
+                    stage.fill_rect(tx, ty, 2, 2, ba(Rgba(0xba, 0xe6, 0xfd, (200 - k * 32).max(40) as u8)));
                 }
             }
-            // Crisp pixel paper plane
-            stage.fill_rect(px - 6, py - 2, 12, 2, Rgba(0xf8, 0xfa, 0xfc, 255));
-            stage.fill_rect(px - 4, py, 10, 2, Rgba(0xe2, 0xe8, 0xf0, 255));
-            stage.fill_rect(px - 2, py + 2, 4, 2, Rgba(0x94, 0xa3, 0xb8, 255));
-            stage.fill_rect(px + 6, py - 1, 2, 2, Rgba(0xff, 0xff, 0xff, 255));
+            stage.fill_rect(px - 6, py - 2, 12, 2, ba(Rgba(0xf8, 0xfa, 0xfc, 255)));
+            stage.fill_rect(px - 4, py, 10, 2, ba(Rgba(0xe2, 0xe8, 0xf0, 255)));
+            stage.fill_rect(px - 2, py + 2, 4, 2, ba(Rgba(0x94, 0xa3, 0xb8, 255)));
+            stage.fill_rect(px + 6, py - 1, 2, 2, ba(Rgba(0xff, 0xff, 0xff, 255)));
         }
         IdleSceneKind::Celebration => {
-            // Rank Legend scene: anniversary & holiday pixel confetti shower
             let colors = [
                 Rgba(0xfb, 0xbf, 0x24, 255),
                 Rgba(0xf4, 0x72, 0xb6, 255),
@@ -2274,7 +2408,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 let u = (vfx_time * 0.55 + i as f32 * 0.19).fract();
                 let x = 14 + ((i * 29 + ((vfx_time * 18.0 + i as f32).sin() * 6.0) as i32).rem_euclid(STAGE_W as i32 - 28));
                 let y = 4 + (u * (STAGE_H as f32 - 12.0)) as i32;
-                let a = (u * std::f32::consts::PI).sin().clamp(0.2, 1.0);
+                let a = (u * std::f32::consts::PI).sin().clamp(0.2, 1.0) * body_alpha;
                 let col = colors[i as usize % colors.len()].with_alpha(a);
                 if i % 3 == 0 {
                     draw_tiny_star(stage, x, y, col);
@@ -2447,7 +2581,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     if state.mood == CompanionMood::Heart || state.petting_level > 0.25 {
         for i in 0..3 {
             let th = (vfx_time * 0.95 + i as f32 * 0.33).fract();
-            let hx = (cx as f32 + (i as i32 - 1) as f32 * 32.0 + (th * std::f32::consts::TAU + i as f32).sin() * 5.0).round() as i32;
+            let hx = (cx as f32 + (i - 1) as f32 * 32.0 + (th * std::f32::consts::TAU + i as f32).sin() * 5.0).round() as i32;
             let hy = ((body_top + 4) as f32 - th * 24.0).round() as i32;
             let ha = (th * std::f32::consts::PI).sin() * state.petting_level.max(0.75);
             if i == 1 {
@@ -2479,63 +2613,78 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     // 6. Reactive foreground & side activity props
     if !has_mini_prop {
         let right_px = if side_sign > 0 { body_right + 11 } else { body_left - 11 };
-        let left_px = if !state.prefer_left { body_right + 11 } else { body_left - 11 };
+        let left_px = if side_sign > 0 { body_left - 11 } else { body_right + 11 };
 
         if act == "cleaning" || state.is_cleaning {
             let sp = compiled.get_prop("propBroom");
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, sp, body_bottom - 16);
-            stage.draw_sprite(sp, frame_key, right_px, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite_clamped(sp, frame_key, right_px, py, false, body_alpha);
         } else if act == "gaming" {
             let sp = compiled.get_prop("propGamepad");
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, sp, body_bottom - 2);
-            stage.draw_sprite(sp, frame_key, cx, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(sp, frame_key, cx, py, None, body_alpha, 0.0, vfx_time);
         } else if act == "watching" || state.is_watching {
             let sp = compiled.get_prop("propPopcorn");
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, sp, body_bottom - 12);
-            stage.draw_sprite(sp, frame_key, right_px, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite_clamped(sp, frame_key, right_px, py, false, body_alpha);
             if state.is_typing {
                 let kb = compiled.get_prop("propKeyboard");
                 let ky = clamp_prop_y(state.docked_floor, foot_floor_y, kb, body_bottom + 1);
-                stage.draw_sprite(kb, frame_key, cx, ky, None, 1.0, 0.0, vfx_time);
+                stage.draw_sprite(kb, frame_key, cx, ky, None, body_alpha, 0.0, vfx_time);
             }
         } else if act == "coding" || act == "vibecoding" {
             let sp = compiled.get_prop("propCoffee");
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, sp, body_bottom - 10);
-            stage.draw_sprite(sp, frame_key, left_px, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite_clamped(sp, frame_key, left_px, py, false, body_alpha);
             if state.is_typing {
                 let kb = compiled.get_prop("propKeyboard");
                 let ky = clamp_prop_y(state.docked_floor, foot_floor_y, kb, body_bottom + 1);
-                stage.draw_sprite(kb, frame_key, cx, ky, None, 1.0, 0.0, vfx_time);
+                stage.draw_sprite(kb, frame_key, cx, ky, None, body_alpha, 0.0, vfx_time);
             }
         } else if act == "typing" || state.is_typing {
             let kb = compiled.get_prop("propKeyboard");
             let ky = clamp_prop_y(state.docked_floor, foot_floor_y, kb, body_bottom + 1);
-            stage.draw_sprite(kb, frame_key, cx, ky, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(kb, frame_key, cx, ky, None, body_alpha, 0.0, vfx_time);
         } else if act == "chatting" {
-            stage.draw_sprite(
+            stage.draw_sprite_clamped(
                 compiled.get_prop("propChat"),
                 frame_key,
                 right_px,
                 body_top + 14,
-                None,
-                1.0,
-                0.0,
-                vfx_time,
+                false,
+                body_alpha,
             );
         } else if act == "reading" {
             let sp = compiled.get_prop("propBook");
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, sp, body_bottom - 1);
-            stage.draw_sprite(sp, frame_key, cx, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(sp, frame_key, cx, py, None, body_alpha, 0.0, vfx_time);
         } else if state.is_watching_task {
             let sp = compiled.get_prop("propMagnifier");
             let py = clamp_prop_y(state.docked_floor, foot_floor_y, sp, body_bottom - 18);
-            stage.draw_sprite(sp, frame_key, right_px, py, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite_clamped(sp, frame_key, right_px, py, false, body_alpha);
         }
     }
 
-    if let Some(anim) = state.animation {
+    if use_char_layer {
+        if flip_upside_down {
+            // Invert the entire character layer vertically around `cy` in-place (zero allocation)
+            // so eyes, mouth, hats & glasses flip together!
+            flip_rows_vertical_in_place(&mut stage.pixels, STAGE_W, STAGE_H, cy);
+        }
         std::mem::swap(&mut stage.layer, &mut stage.pixels);
-        anim.composite(stage, compiled, cx, cy, vfx_time);
+        if let Some(anim) = state.animation {
+            anim.composite(stage, compiled, cx, cy, vfx_time, clamp_docked_floor);
+        } else {
+            for y in 0..STAGE_H as i32 {
+                let row_off = y as usize * STAGE_W;
+                for x in 0..STAGE_W as i32 {
+                    let col = stage.layer[row_off + x as usize];
+                    if col.3 != 0 {
+                        stage.blend_px(x, y, col);
+                    }
+                }
+            }
+        }
     }
 
     if let Some((stick_side, stick_pull)) = state.wall_stick {
@@ -2551,17 +2700,24 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         );
     }
 
+    let (anim_ox, anim_oy) = state.animation.map_or((0, 0), |anim| {
+        let ox = (anim.pose.dx + anim.pose.tilt * 8.0).round() as i32;
+        let raw_oy = (anim.pose.dy + anim.pose.squash * 4.0).round() as i32;
+        let oy = if clamp_docked_floor { raw_oy.min(0) } else { raw_oy };
+        (ox, oy)
+    });
+
     // 7. 5-bar pixel equalizer when audio is playing
     let max_band = state.audio_bands.iter().copied().fold(0.0f32, f32::max);
     if max_band > 0.03 && !(state.animation.is_some() && compiled.motion.style == "mechanical" && state.is_music) {
         let bar_w = 4;
         let bar_gap = 2;
         let total_w = 5 * bar_w + 4 * bar_gap;
-        let start_x = cx - total_w / 2;
+        let start_x = cx + anim_ox - total_w / 2;
         let base_y = if state.docked_floor {
             base_body_bottom
         } else {
-            (base_body_bottom + 8).min(STAGE_H as i32 - 4)
+            (base_body_bottom + 8 + anim_oy).min(STAGE_H as i32 - 4)
         };
         let eq_colors = [
             Rgba(0x38, 0xbd, 0xf8, 235),
@@ -2570,16 +2726,81 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             Rgba(0xc0, 0x84, 0xfc, 235),
             Rgba(0xf4, 0x72, 0xb6, 235),
         ];
-        for i in 0..5 {
-            let h = ((state.audio_bands[i] * 14.0).round() as i32).clamp(2, 14);
+        for (i, (&band, &color)) in state.audio_bands.iter().zip(eq_colors.iter()).enumerate() {
+            let h = ((band * 14.0).round() as i32).clamp(2, 14);
             let bx = start_x + (i as i32) * (bar_w + bar_gap);
-            stage.fill_rect(bx, base_y - h + 1, bar_w, h, eq_colors[i]);
+            stage.fill_rect(bx, base_y - h + 1, bar_w, h, color.with_alpha(body_alpha));
         }
     }
 
-    // 8. Front part of aura (in front of pet & props)
+    // 8. Front part of aura (in front of pet & props, tracking motion offset & rotation cohesively)
     if let Some(ref aura_id) = state.equipped.aura {
-        draw_aura_front(stage, compiled, state, aura_id, cx, cy, body_left, body_top, body_right, body_bottom);
+        if pose_angle.abs() >= 0.5_f32.to_radians() {
+            stage.layer.resize(STAGE_W * STAGE_H, Rgba::TRANSPARENT);
+            std::mem::swap(&mut stage.layer, &mut stage.pixels);
+            stage.pixels.fill(Rgba::TRANSPARENT);
+            draw_aura_front(
+                stage,
+                compiled,
+                state,
+                aura_id,
+                cx,
+                cy,
+                body_left,
+                body_top,
+                body_right,
+                body_bottom,
+            );
+            std::mem::swap(&mut stage.layer, &mut stage.pixels);
+            let (sin_a, cos_a) = pose_angle.sin_cos();
+            let pcx = cx as f32;
+            let pcy = cy as f32;
+            for y in 0..STAGE_H as i32 {
+                let dy_rot = (y - anim_oy) as f32 - pcy;
+                for x in 0..STAGE_W as i32 {
+                    let dx_rot = (x - anim_ox) as f32 - pcx;
+                    let ix = (pcx + dx_rot * cos_a + dy_rot * sin_a).round() as i32;
+                    let iy = (pcy - dx_rot * sin_a + dy_rot * cos_a).round() as i32;
+                    if !(0..STAGE_W as i32).contains(&ix) || !(0..STAGE_H as i32).contains(&iy) {
+                        continue;
+                    }
+                    let col = stage.layer[iy as usize * STAGE_W + ix as usize];
+                    if col.3 != 0 {
+                        stage.blend_px(x, y, col);
+                    }
+                }
+            }
+        } else {
+            draw_aura_front(
+                stage,
+                compiled,
+                state,
+                aura_id,
+                cx + anim_ox,
+                cy + anim_oy,
+                body_left + anim_ox,
+                body_top + anim_oy,
+                body_right + anim_ox,
+                body_bottom + anim_oy,
+            );
+        }
+    }
+}
+
+/// Flips `pixels` vertically around row `cy` in-place (mapping row `y` <-> `2 * cy - y`,
+/// clearing rows whose reflection falls outside `0..height`) with zero heap allocations.
+fn flip_rows_vertical_in_place(pixels: &mut [Rgba], width: usize, height: usize, cy: i32) {
+    let h = height as i32;
+    for y in 0..h {
+        let dy = 2 * cy - y;
+        if !(0..h).contains(&dy) {
+            let row = y as usize * width;
+            pixels[row..row + width].fill(Rgba::TRANSPARENT);
+        } else if y < dy {
+            let (first, second) = pixels.split_at_mut(dy as usize * width);
+            let row_y = y as usize * width;
+            first[row_y..row_y + width].swap_with_slice(&mut second[..width]);
+        }
     }
 }
 
@@ -2746,6 +2967,7 @@ fn draw_aura_back(
     compiled: &CompiledSkin,
     state: &RenderState,
     aura_id: &str,
+    active_body_frame: &str,
     cx: i32,
     cy: i32,
     body_left: i32,
@@ -2759,8 +2981,8 @@ fn draw_aura_back(
     match aura_id {
         "aura_gold_outline" => {
             // Fast silhouette outline: draw tinted faceBase at cardinal/diagonal offsets behind body
+            // using the exact active motion body frame so it moves & flips cohesively with the pet!
             let face_base = compiled.sprites.get(&compiled.face_base_name);
-            let body_frame = pick_body_frame(face_base, state.body_frame);
             let pulse = 0.72 + ((t * 2.8).sin() + 1.0) * 0.14;
             let gold = if state.is_anniversary {
                 Rgba(0xfe, 0xf0, 0x8a, 255)
@@ -2774,7 +2996,7 @@ fn draw_aura_back(
                 &[(-2, 0), (2, 0), (0, -2), (0, 2)]
             };
             for &(ox, oy) in offsets {
-                stage.draw_sprite(face_base, body_frame, cx + ox, cy + oy, Some(gold), a, 0.0, t);
+                stage.draw_sprite(face_base, active_body_frame, cx + ox, cy + oy, Some(gold), a, 0.0, t);
             }
         }
         "aura_code_rain" => {
@@ -2817,7 +3039,7 @@ fn draw_aura_back(
                         let fade = (1.0 - k as f32 / tail as f32) * (if is_ai { 0.95 } else { 0.78 }) * alpha;
                         let col = if k == 0 {
                             Rgba(0x86, 0xef, 0xac, 255).with_alpha(fade)
-                        } else if (i + k as usize) % 3 == 0 {
+                        } else if (i + k as usize).is_multiple_of(3) {
                             Rgba(0x22, 0xd3, 0xee, 255).with_alpha(fade)
                         } else {
                             Rgba(0x22, 0xc5, 0x5e, 255).with_alpha(fade)
@@ -3038,7 +3260,7 @@ fn draw_aura_front(
             let mut idx = 0usize;
             let wave = (t * 3.5) as usize;
             let mut draw_bulb = |bx: i32, by: i32, i: usize| {
-                let bright = (i + wave) % 2 == 0;
+                let bright = (i + wave).is_multiple_of(2);
                 let base = bulbs[i % bulbs.len()];
                 let a = if bright { 0.98 } else { 0.45 } * alpha;
                 if bright {
@@ -3321,7 +3543,7 @@ mod tests {
             let sheet_h = rows * STAGE_H;
             let mut rgba = vec![0u8; sheet_w * sheet_h * 4];
             // Dark slate background for easy visual inspection
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[0] = 24; px[1] = 32; px[2] = 46; px[3] = 255;
             }
             for (r, (_sid, comp)) in skins.iter().enumerate() {
@@ -3405,7 +3627,7 @@ mod tests {
                 let sw = cols * STAGE_W;
                 let sh = rows * STAGE_H;
                 let mut rgba = vec![0u8; sw * sh * 4];
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     px[0] = 24; px[1] = 32; px[2] = 46; px[3] = 255;
                 }
                 let mut stg = PixelStage::new();
@@ -3541,7 +3763,7 @@ mod tests {
             let sw = cols * STAGE_W;
             let sh = rows * STAGE_H;
             let mut rgba = vec![0u8; sw * sh * 4];
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[0] = 20; px[1] = 27; px[2] = 40; px[3] = 255;
             }
             for (r, comp) in demo_skins.iter().enumerate() {
@@ -3580,5 +3802,190 @@ mod tests {
             let mut writer = enc.write_header().unwrap();
             writer.write_image_data(&rgba).unwrap();
         }
+    }
+
+    #[test]
+    fn compact_skin_shares_mirrored_sprites_and_to_rgba_scaled_uses_stage_dims() {
+        let clawd = CompiledSkin::compile(crate::skins::load_single_skin("clawd"));
+        let eye_l = clawd.sprites.get("eyeL").expect("eyeL");
+        let eye_r = clawd.sprites.get("eyeR").expect("eyeR");
+        assert!(Arc::ptr_eq(&eye_l.frames, &eye_r.frames), "mirrored eyeR must share frames Arc");
+        assert!(Arc::ptr_eq(&eye_l.palette, &eye_r.palette), "mirrored eyeR must share palette Arc");
+        assert_ne!(eye_l.mirrored, eye_r.mirrored);
+
+        // Non-default stage dimensions must not panic or read out of bounds in to_rgba_scaled
+        let mut custom = PixelStage::with_size(64, 48);
+        custom.fill_rect(10, 10, 20, 20, Rgba(255, 80, 40, 255));
+        let scaled = custom.to_rgba_scaled(128, 96);
+        assert_eq!(scaled.len(), 128 * 96 * 4);
+        assert!(scaled.as_chunks::<4>().0.iter().any(|px| px[0] == 255 && px[3] == 255));
+    }
+
+    #[test]
+    fn left_and_right_activity_props_render_on_opposite_sides() {
+        let clawd = CompiledSkin::compile(crate::skins::load_single_skin("clawd"));
+        let mut base = PixelStage::new();
+        render_skin(&mut base, &clawd, &RenderState::default());
+
+        let mut coding = PixelStage::new();
+        let mut st_code = RenderState::default();
+        st_code.activity = "coding".to_string();
+        st_code.prefer_left = false;
+        render_skin(&mut coding, &clawd, &st_code);
+
+        let mut watching = PixelStage::new();
+        let mut st_watch = RenderState::default();
+        st_watch.activity = "watching".to_string();
+        st_watch.prefer_left = false;
+        render_skin(&mut watching, &clawd, &st_watch);
+
+        // Compute average X of pixels outside the body silhouette (the side prop: coffee vs popcorn)
+        let body_l = STAGE_CX + clawd.rel_left;
+        let body_r = STAGE_CX + clawd.rel_right;
+        let side_avg_x = |stg: &PixelStage| -> f32 {
+            let (mut sum_x, mut cnt) = (0i64, 0i64);
+            for y in 0..STAGE_H as i32 {
+                for x in 0..STAGE_W as i32 {
+                    if x >= body_l && x <= body_r {
+                        continue;
+                    }
+                    let idx = y as usize * STAGE_W + x as usize;
+                    if stg.pixels[idx] != base.pixels[idx] && stg.pixels[idx].3 > 0 {
+                        sum_x += x as i64;
+                        cnt += 1;
+                    }
+                }
+            }
+            assert!(cnt > 10, "expected side prop pixels");
+            sum_x as f32 / cnt as f32
+        };
+        let coffee_x = side_avg_x(&coding);
+        let popcorn_x = side_avg_x(&watching);
+        assert!(
+            coffee_x < STAGE_CX as f32 && popcorn_x > STAGE_CX as f32,
+            "coding coffee ({coffee_x}) and watching popcorn ({popcorn_x}) must sit on opposite sides"
+        );
+    }
+
+    #[test]
+    fn somersault_flips_entire_character_and_vanish_fades_eyewear() {
+        let clawd = CompiledSkin::compile(crate::skins::load_single_skin("clawd"));
+        let mut normal = PixelStage::new();
+        let mut st = RenderState::default();
+        st.activity = "coding".to_string();
+        st.show_headphones = true;
+        render_skin(&mut normal, &clawd, &st);
+
+        let mut flipped = PixelStage::new();
+        st.trick_flip_progress = 0.5;
+        render_skin(&mut flipped, &clawd, &st);
+        assert_ne!(normal.pixels, flipped.pixels, "somersault at p=0.5 must visibly invert character");
+
+        let mut vanished = PixelStage::new();
+        st.trick_flip_progress = 0.0;
+        st.trick_alpha = 0.08;
+        render_skin(&mut vanished, &clawd, &st);
+        let max_alpha = vanished.pixels.iter().map(|p| p.3).max().unwrap_or(0);
+        // Only ground shadow (alpha <= 56) or faded pet/eyewear/headphones (<= ~35) may remain
+        assert!(
+            max_alpha < 80,
+            "vanish trick must fade eyewear, headphones & props too (got max_alpha={max_alpha})"
+        );
+    }
+
+    #[test]
+    fn empty_face_base_frame_returns_err_without_panicking() {
+        let bad_json = r##"{
+            "id": "corrupt-empty",
+            "name": "Corrupt Empty",
+            "colors": { "body": "#7dd3fc" },
+            "sprites": {
+                "faceBase": {
+                    "keys": { "b": "body" },
+                    "frames": { "base": [] }
+                }
+            }
+        }"##;
+        let skin: SkinJson = serde_json::from_str(bad_json).expect("JSON syntax parses");
+        let res = CompiledSkin::try_compile(Arc::new(skin.clone()));
+        assert!(res.is_err(), "try_compile must reject empty base frame without panicking");
+
+        // Non-strict compile must also never panic on corrupt empty frames.
+        let _compiled = CompiledSkin::compile(Arc::new(skin));
+
+        // validate_skin_json must also reject empty base frame cleanly.
+        let val = crate::skins::validate_skin_json(bad_json);
+        assert!(!val.valid, "validate_skin_json must reject empty base frame");
+    }
+
+    #[test]
+    fn in_place_vertical_flip_matches_out_of_place_reference() {
+        let w = 16usize;
+        let h = 24usize;
+        let mut src = vec![Rgba::TRANSPARENT; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                src[y * w + x] = Rgba(x as u8 * 10, y as u8 * 10, 128, 255);
+            }
+        }
+        for cy in [-5, 0, 7, 12, 18, 23, 30] {
+            let mut expected = vec![Rgba::TRANSPARENT; w * h];
+            for y in 0..h as i32 {
+                let dy = 2 * cy - y;
+                if (0..h as i32).contains(&dy) {
+                    let s = y as usize * w;
+                    let d = dy as usize * w;
+                    expected[d..d + w].copy_from_slice(&src[s..s + w]);
+                }
+            }
+            let mut actual = src.clone();
+            flip_rows_vertical_in_place(&mut actual, w, h, cy);
+            assert_eq!(actual, expected, "in-place flip mismatch for cy={cy}");
+        }
+    }
+
+    #[test]
+    fn extreme_anchor_and_attach_coords_do_not_overflow_or_panic() {
+        let malicious_json = r##"{
+            "id": "extreme-coords",
+            "name": "Extreme Coords",
+            "colors": { "body": "#7dd3fc" },
+            "attach": { "hand": [-2147483648, 0], "head": [-2147483648, 2147483647], "back": [2147483647, -2147483648] },
+            "sprites": {
+                "faceBase": {
+                    "keys": { "b": "body" },
+                    "anchor": [-2147483648, 0],
+                    "frames": { "base": ["bbbb", "bbbb"] }
+                },
+                "faceMirror": {
+                    "mirror": "faceBase"
+                }
+            }
+        }"##;
+
+        let val = crate::skins::validate_skin_json(malicious_json);
+        assert!(!val.valid, "out-of-range anchor and attach must fail validation");
+        assert!(
+            val.errors.iter().any(|e| e.contains("anchor")),
+            "validation must report anchor range error: {:?}",
+            val.errors
+        );
+
+        let parsed = crate::skins::parse_skin_for_preview(malicious_json, None)
+            .expect("raw preview JSON parses");
+        let compiled = CompiledSkin::try_compile(Arc::new(parsed))
+            .expect("try_compile must clamp extreme anchor/attach without panicking");
+        let fb = compiled.sprites.get("faceBase").expect("faceBase");
+        assert_eq!(fb.anchor, [-512, 0]);
+        assert_eq!(compiled.attach_hand_left, [-90, 0]);
+        assert_eq!(compiled.attach_hand_right, [90, 0]);
+        assert_eq!(compiled.attach_head, [-90, 90]);
+        assert_eq!(compiled.attach_back, [90, -90]);
+
+        let mut stage = PixelStage::new();
+        let anim = crate::motion::Animation::default();
+        let frame = fb.frame("base").unwrap();
+        anim.draw_body(&mut stage, fb, frame, STAGE_CX, STAGE_CY, 1.0, 1.0);
+        render_skin(&mut stage, &compiled, &RenderState::default());
     }
 }

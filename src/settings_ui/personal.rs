@@ -38,7 +38,7 @@ pub(super) fn chip(ui: &mut egui::Ui, p: Palette, text: &str, selected: bool) ->
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1., p.accent),
+            Stroke::new(1.0_f32, p.accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -70,10 +70,45 @@ pub(super) fn delay_label(min: i64, l: Lang) -> String {
     }
 }
 
+fn strip_leading_datetime_prefix(input: &str) -> Option<&str> {
+    let trimmed = input.trim_start();
+    let bytes = trimmed.as_bytes();
+    // Match "DD.MM.YYYY HH:MM" followed by whitespace (e.g. from Edit on a missed reminder where ts <= now).
+    if bytes.len() < 16 {
+        return None;
+    }
+    let is_d = |idx: usize| bytes[idx].is_ascii_digit();
+    if is_d(0)
+        && is_d(1)
+        && bytes[2] == b'.'
+        && is_d(3)
+        && is_d(4)
+        && bytes[5] == b'.'
+        && is_d(6)
+        && is_d(7)
+        && is_d(8)
+        && is_d(9)
+        && bytes[10].is_ascii_whitespace()
+        && is_d(11)
+        && is_d(12)
+        && bytes[13] == b':'
+        && is_d(14)
+        && is_d(15)
+    {
+        let rest = &trimmed[16..];
+        if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
 impl Panel {
     pub(super) fn set_delay(&mut self, min: i64, now: chrono::DateTime<Local>) {
         if let Some((_, body)) = reminders::parse(&self.input, now) {
             self.input = body;
+        } else if let Some(body) = strip_leading_datetime_prefix(&self.input) {
+            self.input = body.to_owned();
         }
         self.selected_delay = Some(min);
         self.preset = Some(now.timestamp() + 60 * min);
@@ -391,17 +426,23 @@ impl SettingsWindow {
                         ("#ff587a", [255, 88, 122]),
                         ("#42f7a4", [66, 247, 164]),
                     ] {
-                        if ui
-                            .add_sized(
-                                [34., 34.],
-                                egui::Button::new(
-                                    RichText::new(if o.color == hex { "✓" } else { " " })
-                                        .color(Color32::BLACK),
-                                )
-                                .fill(Color32::from_rgb(col[0], col[1], col[2])),
-                            )
-                            .clicked()
-                        {
+                        let resp = ui.add_sized(
+                            [34., 34.],
+                            egui::Button::new("").fill(Color32::from_rgb(col[0], col[1], col[2])),
+                        );
+                        if o.color == hex {
+                            let c = resp.rect.center();
+                            let st = Stroke::new(2.0_f32, Color32::BLACK);
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x - 5.0, c.y + 0.5), Pos2::new(c.x - 1.5, c.y + 4.0)],
+                                st,
+                            );
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x - 1.5, c.y + 4.0), Pos2::new(c.x + 5.5, c.y - 3.5)],
+                                st,
+                            );
+                        }
+                        if resp.clicked() {
                             o.color = hex.into();
                             changed = true
                         }
@@ -454,7 +495,7 @@ impl SettingsWindow {
         ui.add_space(8.);
         controls(ui, |ui| {
             for min in DELAYS {
-                if chip(ui, p, &delay_label(min, l), false).clicked() {
+                if chip(ui, p, &delay_label(min, l), self.personal.selected_delay == Some(min)).clicked() {
                     self.personal.set_delay(min, now);
                     input.request_focus()
                 }
@@ -470,7 +511,8 @@ impl SettingsWindow {
                         .on_hover_text(tr(l, "Сбросить время", "Reset time"))
                         .clicked()
                 {
-                    self.personal.preset = None
+                    self.personal.preset = None;
+                    self.personal.selected_delay = None;
                 }
             });
         } else {
@@ -590,6 +632,7 @@ impl SettingsWindow {
                                     self.personal.input = format!("{} {}", reminders::display(r.due), r.text);
                                     self.personal.editing = Some(r.id);
                                     self.personal.preset = None;
+                                    self.personal.selected_delay = None;
                                     self.personal.focus = true;
                                 }
                                 for (m, label) in [
@@ -604,7 +647,7 @@ impl SettingsWindow {
                                         },
                                     ),
                                 ] {
-                                    if chip(ui, p, &label, false).clicked() {
+                                    if chip(ui, p, label, false).clicked() {
                                         if !reminders::update(|q| {
                                             q.change(r.id, m, if past { now } else { r.due })
                                         }) {

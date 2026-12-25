@@ -127,7 +127,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
 }
 fn outline(p: &egui::Painter, r: Rect, c: Color32) {
-    p.rect_stroke(r, 0, Stroke::new(2., c), StrokeKind::Inside);
+    p.rect_stroke(r, 0, Stroke::new(2.0_f32, c), StrokeKind::Inside);
 }
 // Consolas includes asymmetric line padding. Align the actual glyphs with
 // the icon center, including small right-hand labels and fractional DPI.
@@ -165,8 +165,8 @@ fn frame(ui: &egui::Ui, panel: &Panel, title: &str) -> (f32, bool) {
     let b = Pos2::new(x, edge + sign * 9.);
     let c = Pos2::new(x + 9., edge);
     p.add(Shape::convex_polygon(vec![a, b, c], BG, Stroke::NONE));
-    p.line_segment([a, b], Stroke::new(2., EDGE));
-    p.line_segment([b, c], Stroke::new(2., EDGE));
+    p.line_segment([a, b], Stroke::new(2.0_f32, EDGE));
+    p.line_segment([b, c], Stroke::new(2.0_f32, EDGE));
     let head = rect(11., y + 10., WIDTH - 57., 26.);
     text(p, head, title, 15., EDGE, Align::LEFT);
     let close = rect(WIDTH - 37., y + 10., 26., 26.);
@@ -458,7 +458,7 @@ impl SettingsWindow {
                 .frame(
                     egui::Frame::NONE
                         .fill(DARK)
-                        .stroke(Stroke::new(2., LINE))
+                        .stroke(Stroke::new(2.0_f32, LINE))
                         .inner_margin(8),
                 )
                 .vertical_align(Align::Center),

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -122,14 +123,56 @@ pub struct SkinJson {
     pub attach: Option<SkinAttach>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SkinMeta {
+    pub id: String,
+    pub name: String,
+    pub author: Option<String>,
+    pub accent: Option<String>,
+    pub colors: HashMap<String, String>,
+    pub eyes: Option<EyesConfig>,
+    pub mouth: Option<String>,
+    pub face_base: Option<String>,
+    pub headphones: Option<String>,
+    pub accessory: Option<String>,
+    pub layout: Option<SkinLayout>,
+    pub attach: Option<SkinAttach>,
+}
+
+impl SkinMeta {
+    pub fn from_skin(skin: &SkinJson) -> Self {
+        Self {
+            id: skin.id.clone(),
+            name: skin.name.clone(),
+            author: skin.author.clone(),
+            accent: skin.accent.clone(),
+            colors: skin.colors.clone(),
+            eyes: skin.eyes.clone(),
+            mouth: skin.mouth.clone(),
+            face_base: skin.face_base.clone(),
+            headphones: skin.headphones.clone(),
+            accessory: skin.accessory.clone(),
+            layout: skin.layout.clone(),
+            attach: skin.attach.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SkinRecord {
     pub id: String,
     pub name: String,
     pub author: Option<String>,
     pub builtin: bool,
-    pub raw_json: String,
-    pub skin: Arc<SkinJson>,
+    pub raw_json: Cow<'static, str>,
+}
+
+#[derive(Deserialize)]
+struct SkinHeader {
+    id: String,
+    name: String,
+    #[serde(default)]
+    author: Option<String>,
 }
 
 pub struct ValidationResult {
@@ -175,9 +218,12 @@ pub fn load_single_skin(id: &str) -> Arc<SkinJson> {
     if let Ok(customs) = storage::list_custom_skins() {
         for entry in customs {
             if entry.id == id {
-                if let Ok(mut skin) = serde_json::from_str::<SkinJson>(&entry.raw_json) {
-                    skin.id = entry.id;
-                    return Arc::new(skin);
+                let res = validate_skin_json(&entry.raw_json);
+                if res.valid {
+                    if let Some(mut skin) = res.skin {
+                        skin.id = entry.id;
+                        return Arc::new(skin);
+                    }
                 }
             }
         }
@@ -188,31 +234,38 @@ pub fn load_single_skin(id: &str) -> Arc<SkinJson> {
     Arc::new(clawd)
 }
 
+/// Parses a full `SkinJson` on demand (e.g. for compiling a single thumbnail or Studio preview)
+/// so `SkinRecord` never keeps massive sprite/motion ASTs resident in RAM.
+pub fn parse_skin_for_preview(raw_json: &str, id_override: Option<&str>) -> Option<SkinJson> {
+    let mut skin = serde_json::from_str::<SkinJson>(raw_json).ok()?;
+    if let Some(id) = id_override {
+        skin.id = id.to_string();
+    }
+    Some(skin)
+}
+
 pub fn load_all_skins() -> Vec<SkinRecord> {
     let mut out = Vec::new();
     for &(_bid, src) in BUILTIN_SKIN_SOURCES {
-        if let Ok(skin) = serde_json::from_str::<SkinJson>(src) {
+        if let Ok(hdr) = serde_json::from_str::<SkinHeader>(src) {
             out.push(SkinRecord {
-                id: skin.id.clone(),
-                name: skin.name.clone(),
-                author: skin.author.clone(),
+                id: hdr.id,
+                name: hdr.name,
+                author: hdr.author,
                 builtin: true,
-                raw_json: src.to_string(),
-                skin: Arc::new(skin),
+                raw_json: Cow::Borrowed(src),
             });
         }
     }
     if let Ok(customs) = storage::list_custom_skins() {
         for entry in customs {
-            if let Ok(mut skin) = serde_json::from_str::<SkinJson>(&entry.raw_json) {
-                skin.id = entry.id.clone();
+            if let Ok(hdr) = serde_json::from_str::<SkinHeader>(&entry.raw_json) {
                 out.push(SkinRecord {
-                    id: skin.id.clone(),
-                    name: skin.name.clone(),
-                    author: skin.author.clone(),
+                    id: entry.id,
+                    name: hdr.name,
+                    author: hdr.author,
                     builtin: false,
-                    raw_json: entry.raw_json,
-                    skin: Arc::new(skin),
+                    raw_json: Cow::Owned(entry.raw_json),
                 });
             }
         }
@@ -317,6 +370,19 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
         palette.insert(k.to_string(), v.to_string());
     }
 
+    if let Some(acc_val) = obj.get("accent") {
+        if !acc_val.is_null() {
+            match acc_val.as_str() {
+                Some(s) if s.trim().is_empty() || is_valid_hex6(s.trim()) => {}
+                _ => {
+                    errors.push(format!(
+                        "Поле \"accent\": значение \"{acc_val}\" должно быть в формате #RRGGBB."
+                    ));
+                }
+            }
+        }
+    }
+
     match obj.get("colors").and_then(|v| v.as_object()) {
         None => errors.push("Отсутствует объект \"colors\" с цветами в формате #RRGGBB.".to_string()),
         Some(colors) => {
@@ -352,6 +418,26 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
                     errors.push(format!("Спрайт \"{sp_name}\" должен быть объектом."));
                     continue;
                 };
+                if let Some(anchor_val) = sp_obj.get("anchor") {
+                    if !anchor_val.is_null() {
+                        let valid_pair = anchor_val.as_array().and_then(|arr| {
+                            if arr.len() == 2 {
+                                Some((arr[0].as_i64()?, arr[1].as_i64()?))
+                            } else {
+                                None
+                            }
+                        });
+                        match valid_pair {
+                            Some((ax, ay)) if (-512..=512).contains(&ax) && (-512..=512).contains(&ay) => {}
+                            Some((ax, ay)) => errors.push(format!(
+                                "Спрайт \"{sp_name}\": anchor [{ax}, {ay}] выходит за допустимый диапазон [-512, 512]."
+                            )),
+                            None => errors.push(format!(
+                                "Спрайт \"{sp_name}\": поле \"anchor\" должно быть массивом из двух целых чисел [x, y]."
+                            )),
+                        }
+                    }
+                }
                 if let Some(mirror) = sp_obj.get("mirror").and_then(|v| v.as_str()) {
                     if !sprites.contains_key(mirror) {
                         errors.push(format!(
@@ -413,6 +499,12 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
                             continue;
                         };
                         let rlen = row.chars().count();
+                        if rlen == 0 {
+                            errors.push(format!(
+                                "Спрайт \"{sp_name}\", кадр \"{fname}\", строка {r_idx}: пустая строка."
+                            ));
+                            break;
+                        }
                         match expected_w {
                             None => expected_w = Some(rlen),
                             Some(ew) if rlen != ew => {
@@ -443,11 +535,11 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
     if let Some(attach_val) = obj.get("attach") {
         if !attach_val.is_null() {
             match attach_val.as_object() {
-                None => errors.push("Поле \"attach\" должно быть объектом { head, hand, back }.".to_string()),
+                None => errors.push("Поле \"attach\" должно быть объектом { head, hand, back, neck }.".to_string()),
                 Some(aobj) => {
                     for (k, v) in aobj {
                         if !matches!(k.as_str(), "head" | "neck" | "hand" | "back") {
-                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, hand, back)."));
+                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, hand, back, neck)."));
                             continue;
                         }
                         if v.is_null() {
@@ -686,6 +778,35 @@ mod tests {
         assert_eq!(frames.len(), 17);
         for name in frames.keys() {
             assert!(SKIN_PROMPT.matches(&format!("\"{name}\"")).count() > 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn validate_skin_json_rejects_invalid_accent_hex() {
+        let clawd = BUILTIN_SKIN_SOURCES[0].1;
+        let mut v: serde_json::Value = serde_json::from_str(clawd).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .insert("accent".into(), serde_json::json!("not-a-color"));
+        let res = validate_skin_json(&v.to_string());
+        assert!(!res.valid, "invalid accent hex must fail validation");
+    }
+
+    #[test]
+    fn load_all_skins_borrows_builtin_json_and_parses_preview_on_demand() {
+        let all = load_all_skins();
+        let builtins: Vec<_> = all.iter().filter(|r| r.builtin).collect();
+        assert_eq!(builtins.len(), BUILTIN_SKIN_SOURCES.len());
+        for rec in builtins {
+            assert!(
+                matches!(rec.raw_json, Cow::Borrowed(_)),
+                "built-in skin {} must borrow static JSON without heap copy",
+                rec.id
+            );
+            let parsed = parse_skin_for_preview(rec.raw_json.as_ref(), None)
+                .expect("built-in preview parse must succeed");
+            assert_eq!(parsed.id, rec.id);
+            assert_eq!(parsed.name, rec.name);
         }
     }
 }

@@ -104,6 +104,15 @@ use std::{
     sync::{atomic::AtomicBool, mpsc::Receiver, Arc, Mutex},
     time::{Duration, Instant},
 };
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 thread_local! {static APP:RefCell<Option<Desktop>>=const{RefCell::new(None)};}
 struct Desktop {
     pet: CompanionState,
@@ -116,6 +125,7 @@ struct Desktop {
     rx: Receiver<AppEvent>,
     shared: Arc<Mutex<AppSettings>>,
     remote: RemoteServerHandle,
+    last_remote_hub_hash: u64,
     preview: Arc<AtomicBool>,
     force: Arc<AtomicBool>,
     last: Instant,
@@ -178,7 +188,9 @@ impl Desktop {
             s.remote_display_token.clone(),
             pet.compiled_skin.skin.name.clone(),
         );
+        remote.set_ios_pwa_enabled(s.ios_pwa_enabled);
         pet.remote_handle = Some(remote.clone());
+        pet.remote_hidden = s.remote_display_mode == "phone_only";
         let shared = Arc::new(Mutex::new(s));
         crate::notifications::spawn_notification_watcher(bus.clone(), shared.clone());
         crate::watcher::spawn_watcher(bus.clone(), shared.clone());
@@ -209,6 +221,7 @@ impl Desktop {
             rx,
             shared,
             remote,
+            last_remote_hub_hash: 0,
             preview,
             force,
             radial: Default::default(),
@@ -220,6 +233,20 @@ impl Desktop {
             last_cursor: 0,
         })
     }
+    fn remote_active(&self) -> bool {
+        (self.pet.settings.remote_display_enabled || self.pet.settings.ios_pwa_enabled)
+            && self.remote.is_connected()
+    }
+
+    fn push_remote_hub_if_changed(&mut self, force: bool) {
+        let hub_json = self.pet.build_remote_hub_json();
+        let hash = fnv1a_64(hub_json.as_bytes());
+        if force || hash != self.last_remote_hub_hash {
+            self.last_remote_hub_hash = hash;
+            self.remote.push_hub_json(hub_json);
+        }
+    }
+
     fn hide_radial(&mut self) {
         self.radial.reset();
         self.pet.hovered_radial = false;
@@ -257,7 +284,7 @@ impl Desktop {
         edit(&mut s);
         s.clamp_fields();
         let _ = storage::save_settings_file(&s);
-        *self.shared.lock().unwrap() = s.clone();
+        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         settings_ui::push_dnd(s.dnd);
         settings_ui::push_quick_toggles(s.sys_monitor_enabled, s.dock_to_taskbar);
         self.pet
@@ -280,7 +307,12 @@ impl Desktop {
             5 | 1001 | 1002 => {
                 self.finder.hide();
                 self.hide_radial();
-                screenshot::capture(self.pet.bus.clone(), self.pet.lang(), id == 1002)
+                screenshot::capture(
+                    self.pet.bus.clone(),
+                    self.pet.lang(),
+                    id == 1002,
+                    self.pet.settings.hide_on_screenshot,
+                )
             }
             6 => self.pet.show_break_bubble(false),
             7 => self
@@ -317,17 +349,56 @@ impl Desktop {
         let c = &mut self.pet;
         match cmd {
             ClientConnected { .. } => {
+                let wants_hide = match c.settings.remote_display_mode.as_str() {
+                    "phone_only" => true,
+                    "both" => false,
+                    _ => true,
+                };
+                if !c.is_desktop_hidden() && wants_hide {
+                    self.radial.reset();
+                    c.hovered_radial = false;
+                    c.radial_bridge = false;
+                    LayeredSurface::hide(2);
+                    c.dragging = false;
+                    c.drag_moved = false;
+                    c.launch_swipe_out_to_bottom(wa);
+                }
                 c.refresh_system_volume();
                 if c.settings.sys_monitor_enabled {
                     self.force.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                c.render_skin_stage();
+                self.remote.push_frame(
+                    &c.skin_stage.pixels,
+                    crate::skin_engine::STAGE_W as u16,
+                    crate::skin_engine::STAGE_H as u16,
+                    c.sleeping || c.settings.dnd,
+                );
                 settings_ui::notify_remote_changed()
             }
-            ClientDisconnected => settings_ui::notify_remote_changed(),
+            ClientDisconnected => {
+                let was_remote_hidden = c.remote_hidden;
+                let was_swiping_out = c.swipe_out_active;
+                c.remote_hidden = match c.settings.remote_display_mode.as_str() {
+                    "phone_only" => true,
+                    "both" => false,
+                    _ => self.remote.is_connected(),
+                };
+                if !c.is_desktop_hidden() && (was_remote_hidden || was_swiping_out) {
+                    c.launch_swipe_in_from_bottom(wa);
+                } else if c.swipe_out_active {
+                    c.cancel_flight();
+                }
+                settings_ui::notify_remote_changed()
+            }
+            StateChanged => {
+                settings_ui::notify_remote_changed();
+                return;
+            }
             PetTap => c.on_pet_poke(wa),
             PetShake => c.trigger_remote_shake(),
             BubbleClose(i) => {
-                if !c.bubbles.get(i).is_some_and(|b| b.alarm().is_some()) {
+                if c.bubbles.get(i).and_then(|b| b.alarm()).is_none() {
                     c.handle_hit_action(HitAction::BubbleClose(i))
                 }
             }
@@ -366,10 +437,10 @@ impl Desktop {
             }
         }
         self.pet.needs_redraw = true;
-        if self.remote.is_connected() {
+        if self.remote_active() {
             self.remote
                 .push_state_json(self.pet.build_remote_state_json(), true);
-            self.remote.push_hub_json(self.pet.build_remote_hub_json())
+            self.push_remote_hub_if_changed(true);
         }
     }
     fn drain(&mut self) {
@@ -385,7 +456,14 @@ impl Desktop {
                     return;
                 }
                 AppEvent::TakeScreenshot { full } => {
-                    screenshot::capture(self.pet.bus.clone(), self.pet.lang(), full)
+                    self.finder.hide();
+                    self.hide_radial();
+                    screenshot::capture(
+                        self.pet.bus.clone(),
+                        self.pet.lang(),
+                        full,
+                        self.pet.settings.hide_on_screenshot,
+                    )
                 }
                 AppEvent::FilesDropped(paths)
                     if self.pet.settings.file_actions && file_actions::use_menu(&paths) =>
@@ -407,22 +485,39 @@ impl Desktop {
                             s.pos_x = self.pet.settings.pos_x;
                             s.pos_y = self.pet.settings.pos_y;
                             self.remote.set_enabled(s.remote_display_enabled);
+                            self.remote.set_ios_pwa_enabled(s.ios_pwa_enabled);
                             push_remote = true;
                         }
                         AppEvent::SysMetrics(m) => settings_ui::push_sys_metrics(m),
                         AppEvent::AchievementsUpdated(d) => settings_ui::push_achievements(d),
                         AppEvent::SkinsUpdated => settings_ui::reload_skins(),
                         AppEvent::SkinActivated(id) => {
-                            self.shared.lock().unwrap().active_skin_id = id.clone();
+                            self.shared.lock().unwrap_or_else(|e| e.into_inner()).active_skin_id = id.clone();
                             settings_ui::set_active_skin(id);
+                        }
+                        AppEvent::SmokeStateChanged => {
+                            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                            s.smoke_timer_enabled = self.pet.settings.smoke_timer_enabled;
+                            s.smoke_prompt_answered = self.pet.settings.smoke_prompt_answered;
+                            s.smoke_daily_limit = self.pet.settings.smoke_daily_limit;
+                            s.smoke_wake_hour = self.pet.settings.smoke_wake_hour;
+                            s.smoke_sleep_hour = self.pet.settings.smoke_sleep_hour;
+                            drop(s);
+                            settings_ui::push_smoke_settings(
+                                self.pet.settings.smoke_timer_enabled,
+                                self.pet.settings.smoke_prompt_answered,
+                                self.pet.settings.smoke_daily_limit,
+                                self.pet.settings.smoke_wake_hour,
+                                self.pet.settings.smoke_sleep_hour,
+                            );
                         }
                         _ => {}
                     }
                     self.pet.handle_event(other, self.area());
-                    if push_remote && self.remote.is_connected() {
+                    if push_remote && self.remote_active() {
                         self.remote
                             .push_state_json(self.pet.build_remote_state_json(), true);
-                        self.remote.push_hub_json(self.pet.build_remote_hub_json());
+                        self.push_remote_hub_if_changed(true);
                     }
                 }
             }
@@ -430,6 +525,9 @@ impl Desktop {
     }
     fn hit(&self, p: (i32, i32)) -> Option<HitAction> {
         let c = &self.pet;
+        if c.swipe_out_active {
+            return None;
+        }
         c.hit_zones
             .iter()
             .rev()
@@ -502,11 +600,13 @@ impl Desktop {
             3 if c.hub_resizing.take().is_some() => {
                 c.note_companion_click_up(Instant::now());
                 let _ = storage::save_settings_file(&c.settings);
-                *self.shared.lock().unwrap() = c.settings.clone();
+                *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = c.settings.clone();
             }
             3 if c.dragging => {
                 c.dragging = false;
-                if c.drag_moved {
+                let had_moved = c.drag_moved;
+                c.drag_moved = false;
+                if had_moved {
                     c.clear_companion_click_suppress();
                     c.finish_drag(wa)
                 } else {
@@ -524,7 +624,7 @@ impl Desktop {
             3 => {
                 c.note_companion_click_up(Instant::now());
             }
-            4 => {
+            4 if !c.swipe_out_active => {
                 c.note_companion_right_click_up(Instant::now());
                 c.hub_open = !c.hub_open;
                 if c.hub_open {
@@ -532,7 +632,7 @@ impl Desktop {
                     c.hovered_radial = false;
                     c.radial_bridge = false;
                     LayeredSurface::hide(2);
-                    c.bubbles.retain(|b| b.is_break);
+                    c.dismiss_transient_bubbles_for_hub();
                     c.hub_scroll = 0.;
                 }
             }
@@ -558,23 +658,24 @@ impl Desktop {
         let c = &mut self.pet;
         let r = &mut self.radial;
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.06);
+        let dt = (now - self.last).as_secs_f32().clamp(0.0005, 0.05);
         self.last = now;
         let pulse = self.heartbeat.elapsed() >= Duration::from_secs(1);
         if pulse {
             self.heartbeat = now;
-            screenshot::retry_missing((), &self.shared.lock().unwrap());
+            screenshot::retry_missing((), &self.shared.lock().unwrap_or_else(|e| e.into_inner()));
             extern "C" {
                 fn pal_fullscreen() -> bool;
             }
             c.fullscreen = unsafe { pal_fullscreen() };
             c.hidden_for_fs = c.settings.hide_in_fullscreen && c.fullscreen;
         }
-        c.remote_hidden = match c.settings.remote_display_mode.as_str() {
-            "phone_only" => true,
-            "both" => false,
-            _ => self.remote.is_connected(),
-        };
+        c.remote_hidden = !c.swipe_out_active
+            && match c.settings.remote_display_mode.as_str() {
+                "phone_only" => true,
+                "both" => false,
+                _ => self.remote.is_connected(),
+            };
         let over = matches!(hit, Some(HitAction::PetBody));
         let ui = matches!(
             hit,
@@ -643,13 +744,19 @@ impl Desktop {
         }
         let invite = c.settings.memory.consent.is_none();
         let moved = c.tick(wa, p, win_monitor::get_idle_ms());
+        c.remote_hidden = !c.swipe_out_active
+            && match c.settings.remote_display_mode.as_str() {
+                "phone_only" => true,
+                "both" => false,
+                _ => self.remote.is_connected(),
+            };
         if invite && c.settings.memory.consent == Some(false) {
-            self.shared.lock().unwrap().memory.consent = Some(false);
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).memory.consent = Some(false);
             settings_ui::invitation_shown();
             let _ = storage::save_settings_file(&c.settings);
         }
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             s.pos_x = c.settings.pos_x;
             s.pos_y = c.settings.pos_y;
         }
@@ -662,11 +769,18 @@ impl Desktop {
         let redraw = moved || c.needs_redraw || self.hidden != hidden || pulse || scale_changed;
         self.hidden = hidden;
         if hidden {
+            c.dragging = false;
+            c.drag_moved = false;
+            c.hub_resizing = None;
+            c.clear_companion_click_down();
             c.needs_redraw = false;
             for id in 0..3 {
                 LayeredSurface::hide(id)
             }
-            if self.remote.is_connected() && redraw {
+            if (c.settings.remote_display_enabled || c.settings.ios_pwa_enabled)
+                && self.remote.is_connected()
+                && redraw
+            {
                 c.render_skin_stage();
             }
         } else {
@@ -751,6 +865,7 @@ impl Desktop {
                     c.away_started_at.is_some(),
                     c.overlay_occupies_top(),
                     c.overlay_occupies_bottom(),
+                    c.overlay_bottom_screen_y(),
                 )
                 .is_ok()
             {
@@ -765,20 +880,20 @@ impl Desktop {
                 LayeredSurface::hide(2)
             }
         }
-        if self.remote.is_connected() && redraw {
+        if self.remote_active() && redraw {
             if pulse {
-                c.refresh_system_volume();
+                self.pet.refresh_system_volume();
             }
             self.remote.push_frame(
-                &c.skin_stage.pixels,
+                &self.pet.skin_stage.pixels,
                 skin_engine::STAGE_W as u16,
                 skin_engine::STAGE_H as u16,
-                c.sleeping || c.settings.dnd,
+                self.pet.sleeping || self.pet.settings.dnd,
             );
             self.remote
-                .push_state_json(c.build_remote_state_json(), false);
+                .push_state_json(self.pet.build_remote_state_json(), false);
             if pulse {
-                self.remote.push_hub_json(c.build_remote_hub_json())
+                self.push_remote_hub_if_changed(false);
             }
         }
     }
@@ -873,7 +988,7 @@ fn update_menu(app: &Desktop) {
     let remote_lbl = if remote {
         tr(lang, "Внешний экран (подключён)", "External Display (connected)")
     } else {
-        tr(lang, "Внешний экран (Android)…", "External Display (Android)…")
+        tr(lang, "Внешний экран…", "External Display…")
     };
     let show_lbl = if hidden {
         tr(lang, "Показать", "Show")

@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiFlush, InvalidateRect, SelectObject,
     SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP,
     DT_SINGLELINE, DT_VCENTER, FW_BOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
@@ -30,16 +30,16 @@ use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINI
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetCursor,
     SetForegroundWindow, ShowWindow, CS_DBLCLKS, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{ColorF, D2dContext, LayeredSurface, TextAlign};
@@ -233,23 +233,85 @@ impl GdiBuffer {
         }
     }
 
-    /// Pre-darkens the screenshot once (`rgba(0,0,0,0.45)` => multiply RGB by 141/256).
-    fn copy_dimmed_from_bgra(&mut self, bgra: &[u8]) {
-        let pixels = ((self.width as usize) * (self.height as usize)).min(bgra.len() / 4);
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(self.bits, pixels * 4);
-            for (d, s) in dst.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
-                d[0] = ((s[0] as u32 * 141) >> 8) as u8;
-                d[1] = ((s[1] as u32 * 141) >> 8) as u8;
-                d[2] = ((s[2] as u32 * 141) >> 8) as u8;
-                d[3] = 255;
-            }
-        }
+    fn copy_bytes(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
     }
 
-    fn copy_bytes(&self) -> Vec<u8> {
+    fn as_slice(&self) -> &[u8] {
         let len = (self.width as usize) * (self.height as usize) * 4;
-        unsafe { std::slice::from_raw_parts(self.bits, len).to_vec() }
+        unsafe { std::slice::from_raw_parts(self.bits, len) }
+    }
+
+    fn as_slice_mut(&mut self) -> &mut [u8] {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn darken_bgra_span(span: &mut [u8]) {
+    for px in span.as_chunks_mut::<4>().0 {
+        px[0] = ((px[0] as u32 * 141) >> 8) as u8;
+        px[1] = ((px[1] as u32 * 141) >> 8) as u8;
+        px[2] = ((px[2] as u32 * 141) >> 8) as u8;
+        px[3] = 255;
+    }
+}
+
+/// Darkens BGRA pixels in-place (`141/256`, matching `rgba(0,0,0,0.45)`) over `dirty`
+/// while leaving `undimmed_sel` (if any) untouched so no third full-screen `dim_buf` is needed.
+#[allow(dead_code)]
+fn darken_bgra_rect_outside_sel(
+    buf: &mut [u8],
+    stride_w: i32,
+    height: i32,
+    dirty: [i32; 4],
+    undimmed_sel: Option<[i32; 4]>,
+) {
+    if stride_w <= 0 || height <= 0 {
+        return;
+    }
+    let dx0 = dirty[0].clamp(0, stride_w);
+    let dy0 = dirty[1].clamp(0, height);
+    let dx1 = dirty[2].clamp(dx0, stride_w);
+    let dy1 = dirty[3].clamp(dy0, height);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+    let row_bytes = (stride_w as usize) * 4;
+    let sel_clamped = undimmed_sel.and_then(|[sx0, sy0, sx1, sy1]| {
+        let ix0 = sx0.min(sx1).clamp(dx0, dx1);
+        let iy0 = sy0.min(sy1).clamp(dy0, dy1);
+        let ix1 = sx0.max(sx1).clamp(ix0, dx1);
+        let iy1 = sy0.max(sy1).clamp(iy0, dy1);
+        if ix1 > ix0 && iy1 > iy0 {
+            Some([ix0, iy0, ix1, iy1])
+        } else {
+            None
+        }
+    });
+
+    for y in dy0..dy1 {
+        let row_off = (y as usize) * row_bytes;
+        if let Some([ix0, iy0, ix1, iy1]) = sel_clamped {
+            if y >= iy0 && y < iy1 {
+                if ix0 > dx0 {
+                    let s0 = row_off + (dx0 as usize) * 4;
+                    let s1 = row_off + (ix0 as usize) * 4;
+                    darken_bgra_span(&mut buf[s0..s1]);
+                }
+                if dx1 > ix1 {
+                    let s0 = row_off + (ix1 as usize) * 4;
+                    let s1 = row_off + (dx1 as usize) * 4;
+                    darken_bgra_span(&mut buf[s0..s1]);
+                }
+                continue;
+            }
+        }
+        let s0 = row_off + (dx0 as usize) * 4;
+        let s1 = row_off + (dx1 as usize) * 4;
+        darken_bgra_span(&mut buf[s0..s1]);
     }
 }
 
@@ -340,11 +402,9 @@ struct ShotState {
     dpi_scale: f32,
     d2d: D2dContext,
 
-    // Fast GDI backbuffer + pre-dimmed background (0% CPU alpha blending on 4K/5K desktop!)
+    // Fast GDI orig + backbuffer (no separate dim_buf: saves 16.6–33+ MB RAM on dual-1080p/4K!)
     #[cfg(windows)]
     orig_buf: GdiBuffer,
-    #[cfg(windows)]
-    dim_buf: GdiBuffer,
     #[cfg(windows)]
     back_buf: GdiBuffer,
     #[cfg(windows)]
@@ -478,15 +538,22 @@ pub fn open_editor(
 
 #[cfg(windows)]
 pub fn close_editor() {
-    let hwnd_opt = SHOT_STATE.with(|cell| cell.borrow().as_ref().map(|s| s.hwnd));
+    let hwnd_opt = SHOT_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.hwnd))
+    });
     if let Some(hwnd) = hwnd_opt {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
     }
     SHOT_STATE.with(|cell| {
-        *cell.borrow_mut() = None;
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
     });
+    crate::win_monitor::trim_process_memory();
 }
 
 fn monitor_at_pt(capture: &ScreenCapture, px: i32, py: i32) -> MonitorRect {
@@ -512,6 +579,16 @@ fn shift_down() -> bool {
 #[cfg(windows)]
 fn ctrl_down() -> bool {
     unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(windows)]
+fn alt_down() -> bool {
+    unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn alt_down() -> bool {
+    false
 }
 
 fn snap_angle(x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32) {
@@ -548,7 +625,9 @@ fn place_box(left: f32, top: f32, w: f32, h: f32, mon: MonitorRect, pad: f32) ->
 
 fn draw_annotation_on(
     d2d: &D2dContext,
-    capture: &ScreenCapture,
+    src_bgra: &[u8],
+    src_w: i32,
+    src_h: i32,
     surf: &mut LayeredSurface,
     annot: &Annotation,
     ox: f32,
@@ -607,10 +686,10 @@ fn draw_annotation_on(
             }
         }
         Annotation::Pixelate { x0, y0, x1, y1, block } => {
-            let bx0 = (x0.min(*x1).round() as i32).clamp(0, capture.width);
-            let by0 = (y0.min(*y1).round() as i32).clamp(0, capture.height);
-            let bx1 = (x0.max(*x1).round() as i32).clamp(0, capture.width);
-            let by1 = (y0.max(*y1).round() as i32).clamp(0, capture.height);
+            let bx0 = (x0.min(*x1).round() as i32).clamp(0, src_w);
+            let by0 = (y0.min(*y1).round() as i32).clamp(0, src_h);
+            let bx1 = (x0.max(*x1).round() as i32).clamp(0, src_w);
+            let by1 = (y0.max(*y1).round() as i32).clamp(0, src_h);
             let step = (*block).max(3);
             let mut y = by0;
             while y < by1 {
@@ -625,14 +704,16 @@ fn draw_annotation_on(
                     let stride_step = (step / 4).max(1);
                     let mut py = y;
                     while py < y + ch {
-                        let row_base = py as usize * capture.width as usize;
+                        let row_base = py as usize * src_w as usize;
                         let mut px = x;
                         while px < x + cw {
                             let idx = (row_base + px as usize) * 4;
-                            sb += capture.bgra[idx] as u64;
-                            sg += capture.bgra[idx + 1] as u64;
-                            sr += capture.bgra[idx + 2] as u64;
-                            cnt += 1;
+                            if idx + 2 < src_bgra.len() {
+                                sb += src_bgra[idx] as u64;
+                                sg += src_bgra[idx + 1] as u64;
+                                sr += src_bgra[idx + 2] as u64;
+                                cnt += 1;
+                            }
                             px += stride_step;
                         }
                         py += stride_step;
@@ -1224,24 +1305,34 @@ impl ShotState {
         #[cfg(windows)] main_hwnd: HWND,
         bus: EventBus,
         lang: Lang,
-        capture: ScreenCapture,
+        #[allow(unused_mut)] mut capture: ScreenCapture,
         dpi_scale: f32,
         initial_sel: Option<[i32; 4]>,
         init_ptr: (i32, i32),
     ) -> Result<Self, String> {
         let d2d = D2dContext::new()?;
         #[cfg(windows)]
-        let (orig_buf,dim_buf,back_buf,gdi_style) = {
-        let mut orig_buf = GdiBuffer::new(capture.width, capture.height)?;
-        orig_buf.copy_from_bgra(&capture.bgra);
-        let mut dim_buf = GdiBuffer::new(capture.width, capture.height)?;
-        dim_buf.copy_dimmed_from_bgra(&capture.bgra);
-        let back_buf = GdiBuffer::new(capture.width, capture.height)?;
-        unsafe {
-            let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, dim_buf.dc, 0, 0, SRCCOPY);
-        }
-        let gdi_style = GdiStyleCache::new(dpi_scale);
-        (orig_buf,dim_buf,back_buf,gdi_style)
+        let (orig_buf, back_buf, gdi_style) = {
+            let mut orig_buf = GdiBuffer::new(capture.width, capture.height)?;
+            orig_buf.copy_from_bgra(&capture.bgra);
+            // Free the raw multi-monitor Vec<u8> BEFORE allocating back_buf (-16.6 to 33+ MB peak!);
+            // pixelate and export paths read directly from `orig_buf` instead.
+            capture.bgra = Vec::new();
+            capture.bgra.shrink_to_fit();
+            let mut back_buf = GdiBuffer::new(capture.width, capture.height)?;
+            unsafe {
+                let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, orig_buf.dc, 0, 0, SRCCOPY);
+                let _ = GdiFlush();
+            }
+            darken_bgra_rect_outside_sel(
+                back_buf.as_slice_mut(),
+                capture.width,
+                capture.height,
+                [0, 0, capture.width, capture.height],
+                None,
+            );
+            let gdi_style = GdiStyleCache::new(dpi_scale);
+            (orig_buf, back_buf, gdi_style)
         };
 
         let rgb = LAST_COLOR_RGB.load(Ordering::Relaxed);
@@ -1276,8 +1367,6 @@ impl ShotState {
             d2d,
             #[cfg(windows)]
             orig_buf,
-            #[cfg(windows)]
-            dim_buf,
             #[cfg(windows)]
             back_buf,
             #[cfg(windows)]
@@ -1350,8 +1439,26 @@ impl ShotState {
 
     fn select_tool(&mut self, t: ShotTool) {
         self.commit_typing();
+        self.commit_active_annot();
         self.tool = if self.tool == t { ShotTool::None } else { t };
         self.chrome_dirty = true;
+    }
+
+    fn commit_active_annot(&mut self) {
+        if let Some(a) = self.active_annot.take() {
+            let tiny = match &a {
+                Annotation::Line { x0, y0, x1, y1, .. }
+                | Annotation::Rect { x0, y0, x1, y1, .. }
+                | Annotation::Pixelate { x0, y0, x1, y1, .. } => (*x1 - *x0).hypot(*y1 - *y0) < 3.0,
+                Annotation::Brush { pts, .. } => pts.is_empty(),
+                Annotation::Text { text, .. } => text.trim().is_empty(),
+            };
+            if !tiny {
+                self.annotations.push(a);
+                self.chrome_dirty = true;
+            }
+            self.annot_dirty = true;
+        }
     }
 
     fn commit_typing(&mut self) {
@@ -1443,14 +1550,20 @@ impl ShotState {
             self.annot_surf = LayeredSurface::new(&self.d2d, sw, sh).ok();
         }
         let Some(ref mut surf) = self.annot_surf else { return; };
+        #[cfg(windows)]
+        let src_bgra = self.orig_buf.as_slice();
+        #[cfg(not(windows))]
+        let src_bgra = self.capture.bgra.as_slice();
+        let src_w = self.capture.width;
+        let src_h = self.capture.height;
         surf.begin_draw();
         let ox = sx0 as f32;
         let oy = sy0 as f32;
         for a in &self.annotations {
-            draw_annotation_on(&self.d2d, &self.capture, surf, a, ox, oy);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, surf, a, ox, oy);
         }
         if let Some(ref a) = self.active_annot {
-            draw_annotation_on(&self.d2d, &self.capture, surf, a, ox, oy);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, surf, a, ox, oy);
         }
         if let Some(ref te) = self.typing_text {
             let preview = Annotation::Text {
@@ -1460,7 +1573,7 @@ impl ShotState {
                 color: te.color,
                 size: te.size,
             };
-            draw_annotation_on(&self.d2d, &self.capture, surf, &preview, ox, oy);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, surf, &preview, ox, oy);
             let d = self.dpi_scale;
             if let Ok(fmt) = self.d2d.make_text_format("Segoe UI", te.size, true, false, TextAlign::Left, false, false) {
                 let lines: Vec<&str> = te.text.split('\n').collect();
@@ -1725,12 +1838,23 @@ impl ShotState {
         #[cfg(windows)]
         let dc = self.back_buf.dc;
 
-        // 1. Restore pre-dimmed desktop over dirty rect in a single hardware BitBlt (~0.08 ms!)
+        // 1. Restore desktop over dirty rect from orig_buf and darken outside selection in-place
+        // (eliminates third full-screen dim_buf while skipping inside-selection pixels completely!).
         #[cfg(target_os = "macos")]
         self.canvas.restore(&self.capture.bgra, [dx0,dy0,dx1,dy1], true);
         #[cfg(windows)]
-        unsafe {
-            let _ = BitBlt(dc, dx0, dy0, dw, dh, self.dim_buf.dc, dx0, dy0, SRCCOPY);
+        {
+            unsafe {
+                let _ = BitBlt(dc, dx0, dy0, dw, dh, self.orig_buf.dc, dx0, dy0, SRCCOPY);
+                let _ = GdiFlush();
+            }
+            darken_bgra_rect_outside_sel(
+                self.back_buf.as_slice_mut(),
+                self.capture.width,
+                self.capture.height,
+                [dx0, dy0, dx1, dy1],
+                self.sel,
+            );
         }
 
         let mut cur_bounds: Option<[i32; 4]>;
@@ -1745,17 +1869,15 @@ impl ShotState {
             let hpad = (8.0 * d).ceil() as i32;
             cur_bounds = Some([sx0 - hpad, sy0 - hpad, sx1 + hpad, sy1 + hpad]);
 
-            // 2. Blit crisp undimmed original pixels inside selection (~0.05 ms!)
-            let ix0 = sx0.max(dx0);
-            let iy0 = sy0.max(dy0);
-            let ix1 = sx1.min(dx1);
-            let iy1 = sy1.min(dy1);
-            if ix1 > ix0 && iy1 > iy0 {
-                #[cfg(target_os = "macos")]
-                self.canvas.restore(&self.capture.bgra, [ix0,iy0,ix1,iy1], false);
-                #[cfg(windows)]
-                unsafe {
-                    let _ = BitBlt(dc, ix0, iy0, ix1 - ix0, iy1 - iy0, self.orig_buf.dc, ix0, iy0, SRCCOPY);
+            // 2. On macOS restore crisp undimmed pixels inside selection (on Windows already crisp!).
+            #[cfg(target_os = "macos")]
+            {
+                let ix0 = sx0.max(dx0);
+                let iy0 = sy0.max(dy0);
+                let ix1 = sx1.min(dx1);
+                let iy1 = sy1.min(dy1);
+                if ix1 > ix0 && iy1 > iy0 {
+                    self.canvas.restore(&self.capture.bgra, [ix0,iy0,ix1,iy1], false);
                 }
             }
 
@@ -1918,35 +2040,103 @@ impl ShotState {
 
     fn export_selection_bgra(&mut self) -> Result<(Vec<u8>, u32, u32), String> {
         self.commit_typing();
+        self.commit_active_annot();
         let [rx0, ry0, rx1, ry1] = self.sel.ok_or("no selection")?;
-        let x0 = rx0.min(rx1).clamp(0, self.capture.width);
-        let y0 = ry0.min(ry1).clamp(0, self.capture.height);
-        let x1 = rx0.max(rx1).clamp(0, self.capture.width);
-        let y1 = ry0.max(ry1).clamp(0, self.capture.height);
-        let cw = (x1 - x0).max(1);
-        let ch = (y1 - y0).max(1);
-
-        let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
-        for row in 0..ch {
-            let src_off = ((y0 + row) as usize * self.capture.width as usize + x0 as usize) * 4;
-            let dst_off = (row as usize * cw as usize) * 4;
-            let len = (cw as usize) * 4;
-            crop[dst_off..dst_off + len].copy_from_slice(&self.capture.bgra[src_off..src_off + len]);
+        let src_w = self.capture.width;
+        let src_h = self.capture.height;
+        if src_w <= 0 || src_h <= 0 {
+            return Err("empty capture".into());
         }
+        let x0 = rx0.min(rx1).clamp(0, src_w - 1);
+        let y0 = ry0.min(ry1).clamp(0, src_h - 1);
+        let x1 = rx0.max(rx1).clamp(x0 + 1, src_w);
+        let y1 = ry0.max(ry1).clamp(y0 + 1, src_h);
+        let cw = x1 - x0;
+        let ch = y1 - y0;
 
         if self.annotations.is_empty() {
+            #[cfg(windows)]
+            let src_bgra = self.orig_buf.as_slice();
+            #[cfg(not(windows))]
+            let src_bgra = self.capture.bgra.as_slice();
+
+            let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
+            for row in 0..ch {
+                let src_off = ((y0 + row) as usize * src_w as usize + x0 as usize) * 4;
+                let dst_off = (row as usize * cw as usize) * 4;
+                let len = (cw as usize) * 4;
+                crop[dst_off..dst_off + len].copy_from_slice(&src_bgra[src_off..src_off + len]);
+            }
             return Ok((crop, cw as u32, ch as u32));
         }
 
-        let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
-        export_surf.begin_draw();
-        export_surf.draw_pbgra_nearest(cw as u32, ch as u32, &crop, 0.0, 0.0, cw as f32, ch as f32, 1.0);
-        let annots = self.annotations.clone();
-        for a in &annots {
-            draw_annotation_on(&self.d2d, &self.capture, &mut export_surf, a, x0 as f32, y0 as f32);
+        #[cfg(windows)]
+        {
+            // Render annotations onto a transparent Clear(0,0,0,0) D2D surface (NEVER begin_draw_no_clear
+            // so D3D10Warp never allocates a GDI->D3D11 readback staging upload!), then pure-CPU
+            // DstOver-composite the opaque orig_buf selection crop underneath in-place!
+            let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
+            export_surf.begin_draw();
+            if !export_surf.has_d2d_target() {
+                return Err("Direct2D target unavailable".to_string());
+            }
+            let src_bgra = self.orig_buf.as_slice();
+            let annots = self.annotations.clone();
+            for a in &annots {
+                draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, &mut export_surf, a, x0 as f32, y0 as f32);
+            }
+            export_surf.end_draw_to_dib()?;
+
+            let (_, dst_slice) = export_surf.dib_hdc_and_slice_mut();
+            let cw_u = cw as usize;
+            let src_w_u = src_w as usize;
+            for row in 0..ch as usize {
+                let src_row_off = ((y0 as usize + row) * src_w_u + x0 as usize) * 4;
+                let dst_row_off = row * cw_u * 4;
+                let src_row = &src_bgra[src_row_off..src_row_off + cw_u * 4];
+                let dst_row = &mut dst_slice[dst_row_off..dst_row_off + cw_u * 4];
+                for col in 0..cw_u {
+                    let o = col * 4;
+                    let da = dst_row[o + 3];
+                    if da == 0 {
+                        dst_row[o] = src_row[o];
+                        dst_row[o + 1] = src_row[o + 1];
+                        dst_row[o + 2] = src_row[o + 2];
+                        dst_row[o + 3] = 255;
+                    } else if da == 255 {
+                        // Already fully opaque annotation pixel
+                    } else {
+                        let inv = (255 - da) as u32;
+                        dst_row[o] = (dst_row[o] as u32 + (src_row[o] as u32 * inv + 127) / 255).min(255) as u8;
+                        dst_row[o + 1] = (dst_row[o + 1] as u32 + (src_row[o + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                        dst_row[o + 2] = (dst_row[o + 2] as u32 + (src_row[o + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                        dst_row[o + 3] = 255;
+                    }
+                }
+            }
+            Ok((dst_slice.to_vec(), cw as u32, ch as u32))
         }
-        export_surf.end_draw_to_dib()?;
-        Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32))
+
+        #[cfg(not(windows))]
+        {
+            let src_bgra = self.capture.bgra.as_slice();
+            let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
+            for row in 0..ch {
+                let src_off = ((y0 + row) as usize * src_w as usize + x0 as usize) * 4;
+                let dst_off = (row as usize * cw as usize) * 4;
+                let len = (cw as usize) * 4;
+                crop[dst_off..dst_off + len].copy_from_slice(&src_bgra[src_off..src_off + len]);
+            }
+            let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
+            export_surf.begin_draw();
+            export_surf.draw_pbgra_nearest(cw as u32, ch as u32, &crop, 0.0, 0.0, cw as f32, ch as f32, 1.0);
+            let annots = self.annotations.clone();
+            for a in &annots {
+                draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, &mut export_surf, a, x0 as f32, y0 as f32);
+            }
+            export_surf.end_draw_to_dib()?;
+            Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32))
+        }
     }
 
 #[cfg(windows)]
@@ -1996,42 +2186,61 @@ fn flush_paint(hwnd: HWND, should_flush: bool) {
 #[cfg(windows)]
 fn run_copy() {
     let exported = SHOT_STATE.with(|cell| {
-        cell.borrow_mut().as_mut().and_then(|st| {
-            st.export_selection_bgra()
-                .ok()
-                .map(|(bgra, w, h)| (bgra, w, h, st.main_hwnd, st.bus.clone()))
+        cell.try_borrow_mut().ok().and_then(|mut guard| {
+            guard.as_mut().and_then(|st| {
+                st.export_selection_bgra()
+                    .ok()
+                    .map(|(bgra, w, h)| (bgra, w, h, st.main_hwnd, st.bus.clone()))
+            })
         })
     });
+    // Close editor & drop SHOT_STATE (orig_buf + back_buf + annot_surf = 33–50 MB)
+    // BEFORE encoding PNG / allocating CF_DIB on the Windows clipboard!
+    close_editor();
     if let Some((bgra, w, h, main_hwnd, bus)) = exported {
-        if screenshot::copy_bgra_to_clipboard(&bgra, w, h, Some(main_hwnd)).is_ok() {
+        let ok = screenshot::copy_bgra_to_clipboard(&bgra, w, h, Some(main_hwnd)).is_ok();
+        drop(bgra);
+        crate::win_monitor::trim_process_memory();
+        if ok {
             bus.send(AppEvent::ScreenshotDone { saved: false });
         }
     }
-    close_editor();
 }
 
 #[cfg(windows)]
 fn run_save() {
     let exported = SHOT_STATE.with(|cell| {
-        cell.borrow_mut().as_mut().and_then(|st| {
-            st.export_selection_bgra()
-                .ok()
-                .map(|(bgra, w, h)| (bgra, w, h, st.hwnd, st.bus.clone()))
+        cell.try_borrow_mut().ok().and_then(|mut guard| {
+            guard.as_mut().and_then(|st| {
+                st.export_selection_bgra()
+                    .ok()
+                    .map(|(bgra, w, h)| (bgra, w, h, st.hwnd, st.bus.clone()))
+            })
         })
     });
-    if let Some((bgra, w, h, hwnd, bus)) = exported {
+    if let Some((bgra, w, h, shot_hwnd, bus)) = exported {
+        // Encode PNG and drop raw `bgra` before hiding the overlay for the Save dialog.
+        // Keep SHOT_STATE alive while the dialog is open so cancelling restores the
+        // user's selection and annotations instead of discarding their work!
+        let png_res = screenshot::encode_bgra_to_png(&bgra, w, h);
+        drop(bgra);
+        let Ok(png_bytes) = png_res else {
+            return;
+        };
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(shot_hwnd, SW_HIDE);
         }
-        match screenshot::save_bgra_dialog(&bgra, w, h) {
-            Ok(Some(_)) => {
-                bus.send(AppEvent::ScreenshotDone { saved: true });
-                close_editor();
+        let saved = matches!(screenshot::save_png_dialog(&png_bytes), Ok(Some(_)));
+        drop(png_bytes);
+        if saved {
+            close_editor();
+            crate::win_monitor::trim_process_memory();
+            bus.send(AppEvent::ScreenshotDone { saved: true });
+        } else {
+            unsafe {
+                let _ = ShowWindow(shot_hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(shot_hwnd);
             }
-            _ => unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            },
         }
     }
 }
@@ -2039,9 +2248,9 @@ fn run_save() {
 #[cfg(windows)]
 fn run_custom_color(hwnd: HWND) {
     let init = SHOT_STATE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|st| (st.color, st.custom_colors))
+        cell.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|st| (st.color, st.custom_colors)))
     });
     let Some((color, mut custom_colors)) = init else {
         return;
@@ -2057,16 +2266,17 @@ fn run_custom_color(hwnd: HWND) {
     };
     let picked = unsafe { ChooseColorW(&mut cc).as_bool() };
     let should_flush = SHOT_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.custom_colors = custom_colors;
-            if picked {
-                let v = cc.rgbResult.0;
-                st.set_color([(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8], false);
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.custom_colors = custom_colors;
+                if picked {
+                    let v = cc.rgbResult.0;
+                    st.set_color([(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8], false);
+                }
+                return st.schedule_repaint(false, true);
             }
-            st.schedule_repaint(false, true)
-        } else {
-            false
         }
+        false
     });
     flush_paint(hwnd, should_flush);
 }
@@ -2090,7 +2300,10 @@ unsafe extern "system" fn shot_wnd_proc(
         WM_ERASEBKGND => return LRESULT(1),
         WM_SETCURSOR => {
             let cur_id = SHOT_STATE.with(|cell| {
-                cell.borrow().as_ref().map(|st| st.desired_cursor()).unwrap_or(IDC_CROSS)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.desired_cursor()))
+                    .unwrap_or(IDC_CROSS)
             });
             if let Ok(hcur) = LoadCursorW(None, cur_id) {
                 SetCursor(hcur);
@@ -2101,20 +2314,68 @@ unsafe extern "system" fn shot_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.composite_pending();
-                    let rx = ps.rcPaint.left;
-                    let ry = ps.rcPaint.top;
-                    let rw = ps.rcPaint.right - ps.rcPaint.left;
-                    let rh = ps.rcPaint.bottom - ps.rcPaint.top;
-                    if rw > 0 && rh > 0 {
-                        let _ = BitBlt(hdc, rx, ry, rw, rh, st.back_buf.dc, rx, ry, SRCCOPY);
-                    } else {
-                        let _ = BitBlt(hdc, 0, 0, st.capture.width, st.capture.height, st.back_buf.dc, 0, 0, SRCCOPY);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.composite_pending();
+                        let rx = ps.rcPaint.left;
+                        let ry = ps.rcPaint.top;
+                        let rw = ps.rcPaint.right - ps.rcPaint.left;
+                        let rh = ps.rcPaint.bottom - ps.rcPaint.top;
+                        if rw > 0 && rh > 0 {
+                            let _ = BitBlt(hdc, rx, ry, rw, rh, st.back_buf.dc, rx, ry, SRCCOPY);
+                        } else {
+                            let _ = BitBlt(hdc, 0, 0, st.capture.width, st.capture.height, st.back_buf.dc, 0, 0, SRCCOPY);
+                        }
                     }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if msg == WM_CAPTURECHANGED && lparam.0 == hwnd.0 as isize {
+                return LRESULT(0);
+            }
+            let should_flush = SHOT_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return false;
+                };
+                let prev = st.drag_mode;
+                if prev == DragMode::None {
+                    return false;
+                }
+                st.drag_mode = DragMode::None;
+                match prev {
+                    DragMode::Drawing => st.commit_active_annot(),
+                    DragMode::Selecting => {
+                        if let Some(s) = st.sel {
+                            if (s[2] - s[0]).abs() < 4 || (s[3] - s[1]).abs() < 4 {
+                                st.sel = None;
+                            } else {
+                                st.sel = Some(st.clamp_sel(s));
+                            }
+                        }
+                    }
+                    DragMode::Resizing(_) => {
+                        if let Some(s) = st.sel {
+                            if (s[2] - s[0]).abs() < 4 || (s[3] - s[1]).abs() < 4 {
+                                st.sel = Some(st.sel_origin);
+                            } else {
+                                st.sel = Some(st.clamp_sel(s));
+                            }
+                        }
+                        if st.has_any_annotations() {
+                            st.annot_dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+                st.schedule_repaint(false, false)
+            });
+            flush_paint(hwnd, should_flush);
             return LRESULT(0);
         }
         WM_LBUTTONDBLCLK | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN => {
@@ -2134,8 +2395,11 @@ unsafe extern "system" fn shot_wnd_proc(
         }
         WM_DESTROY => {
             SHOT_STATE.with(|cell| {
-                *cell.borrow_mut() = None;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
             });
+            crate::win_monitor::trim_process_memory();
             return LRESULT(0);
         }
         _ => {}
@@ -2191,8 +2455,41 @@ mod tests {
             (500, 340),
         )
         .expect("ShotState::new");
+        assert!(
+            st.capture.bgra.is_empty(),
+            "capture.bgra must be freed immediately after copying into orig_buf"
+        );
         st.composite_pending();
         assert!(!st.ui_hits.is_empty(), "toolbar hits must be populated");
+
+        // Verify dim_buf-free compositing: exact 141/256 dimmed outside sel, crisp orig inside sel!
+        {
+            let check_px = |x: i32, y: i32| -> ([u8; 4], [u8; 4]) {
+                let off = ((y * w + x) * 4) as usize;
+                let orig = &st.orig_buf.as_slice()[off..off + 4];
+                let back = &st.back_buf.as_slice()[off..off + 4];
+                (
+                    [orig[0], orig[1], orig[2], orig[3]],
+                    [back[0], back[1], back[2], back[3]],
+                )
+            };
+            // Inside selection [200, 140, 900, 620] away from border/handles: exact original pixels
+            let (orig_in, back_in) = check_px(550, 380);
+            assert_eq!(back_in, orig_in, "inside selection must stay crisp undimmed orig_buf");
+
+            // Outside selection & away from toolbars/badges: exact 141/256 darkened pixels
+            let (orig_out, back_out) = check_px(20, 20);
+            let expected_dim = [
+                ((orig_out[0] as u32 * 141) >> 8) as u8,
+                ((orig_out[1] as u32 * 141) >> 8) as u8,
+                ((orig_out[2] as u32 * 141) >> 8) as u8,
+                255,
+            ];
+            assert_eq!(
+                back_out, expected_dim,
+                "outside selection must be darkened by exact 141/256 factor"
+            );
+        }
 
         // Stress test: 60 huge rapid jumps across a 3840x1440 screen WITH MovingSel + chrome visible!
         st.drag_mode = DragMode::MovingSel;
@@ -2314,6 +2611,372 @@ mod tests {
         }
         assert!(!is_open(), "editor must be closed after Esc");
     }
+
+    #[test]
+    fn export_selection_with_annotations_blits_directly_and_streams_png() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let w = 240i32;
+        let h = 160i32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = 30;
+            px[1] = 60;
+            px[2] = 90;
+            px[3] = 255;
+        }
+        let capture = ScreenCapture {
+            vx: 0,
+            vy: 0,
+            width: w,
+            height: h,
+            bgra,
+            monitors: vec![MonitorRect { x: 0, y: 0, w, h }],
+            cursor_x: 100,
+            cursor_y: 80,
+        };
+        let (bus, _rx) = EventBus::new();
+        let mut st = ShotState::new(
+            HWND::default(),
+            HWND::default(),
+            bus,
+            Lang::En,
+            capture,
+            1.0,
+            Some([40, 20, 200, 140]),
+            (100, 80),
+        )
+        .expect("ShotState::new");
+
+        // Add a filled red rectangle inside selection [40, 20, 200, 140]
+        st.annotations.push(Annotation::Rect {
+            x0: 80.0,
+            y0: 50.0,
+            x1: 140.0,
+            y1: 100.0,
+            color: [239, 68, 68],
+            width: 3.0,
+            filled: true,
+        });
+
+        let (exported, ew, eh) = st.export_selection_bgra().expect("export_selection_bgra");
+        assert_eq!((ew, eh), (160, 120));
+
+        // Pixel outside annotation rect (local 10, 10) must preserve original BGRA [30, 60, 90, 255]
+        let off_bg = ((10 * ew + 10) * 4) as usize;
+        assert_eq!(&exported[off_bg..off_bg + 4], &[30, 60, 90, 255]);
+
+        // Pixel inside annotation rect (local 60, 50 => global 100, 70) must be filled red [68, 68, 239, 255]
+        let off_ann = ((50 * ew + 60) * 4) as usize;
+        assert_eq!(&exported[off_ann..off_ann + 4], &[68, 68, 239, 255]);
+
+        // Verify row-streamed encode_bgra_to_png round-trips both background and annotation pixels
+        let png_bytes = screenshot::encode_bgra_to_png(&exported, ew, eh).expect("encode_bgra_to_png");
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("png read_info");
+        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).expect("png next_frame");
+        assert_eq!((info.width, info.height), (ew, eh));
+        assert_eq!(&decoded[off_bg..off_bg + 4], &[90, 60, 30, 255]);
+        assert_eq!(&decoded[off_ann..off_ann + 4], &[239, 68, 68, 255]);
+    }
+
+    #[test]
+    fn live_hwnd_multiple_shapes_and_all_tools_persist_and_export() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let w = 600i32;
+        let h = 460i32;
+        let make_capture = || {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    // High-contrast 2x2 black/white checkerboard in [340..420, 210..270] for Pixelate check
+                    if (340..420).contains(&x) && (210..270).contains(&y) {
+                        let v = if ((x / 2) + (y / 2)) % 2 == 0 { 255u8 } else { 0u8 };
+                        bgra[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+                    } else {
+                        bgra[off..off + 4].copy_from_slice(&[30, 40, 50, 255]);
+                    }
+                }
+            }
+            ScreenCapture {
+                vx: -10000,
+                vy: -10000,
+                width: w,
+                height: h,
+                bgra,
+                monitors: vec![MonitorRect { x: 0, y: 0, w, h }],
+                cursor_x: 200,
+                cursor_y: 200,
+            }
+        };
+        let mk_lparam = |x: i32, y: i32| LPARAM(((y as u16 as isize) << 16) | (x as u16 as isize));
+
+        // Phase A: Single-click (< 4px drag) must expand selection to whole monitor
+        let (bus1, _rx1) = EventBus::new();
+        open_editor(HWND::default(), bus1, Lang::En, make_capture(), false).expect("open_editor A");
+        let hwnd1 = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().hwnd);
+        unsafe {
+            SendMessageW(hwnd1, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(200, 200));
+            SendMessageW(hwnd1, WM_LBUTTONUP, WPARAM(0), mk_lparam(201, 201));
+        }
+        let single_click_sel = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().sel);
+        unsafe {
+            SendMessageW(hwnd1, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+        }
+        assert!(!is_open());
+        assert_eq!(
+            single_click_sel,
+            Some([0, 0, w, h]),
+            "single-click (< 4px) must expand selection to full monitor (not be wiped by ReleaseCapture)"
+        );
+
+        // Phase B: Region drag + all 7 tools via real Win32 mouse/key messages
+        let (bus2, _rx2) = EventBus::new();
+        open_editor(HWND::default(), bus2, Lang::En, make_capture(), false).expect("open_editor B");
+        let hwnd = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().hwnd);
+
+        let select_tool_and_color = |vk: usize, rgb: [u8; 3]| {
+            SHOT_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.tool = ShotTool::None; // ensure hotkey selects rather than toggles off
+                    st.set_color(rgb, false);
+                    st.set_size_idx(2); // medium-bold stroke for clear pixel verification
+                }
+            });
+            unsafe {
+                SendMessageW(hwnd, WM_KEYDOWN, WPARAM(vk), LPARAM(0));
+            }
+        };
+        let drag = |x0: i32, y0: i32, x1: i32, y1: i32| unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(x0, y0));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam((x0 + x1) / 2, (y0 + y1) / 2));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam(x1, y1));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(x1, y1));
+        };
+
+        // 0. Drag selection [50, 40, 450, 340]
+        drag(50, 40, 450, 340);
+        let sel = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().sel);
+        assert_eq!(sel, Some([50, 40, 450, 340]));
+
+        // 1. Rect (stroke, red)
+        select_tool_and_color(0x46, [239, 68, 68]);
+        drag(70, 60, 140, 120);
+
+        // 2. Fill (filled rect, green)
+        select_tool_and_color(0x52, [34, 197, 94]);
+        drag(160, 60, 230, 120);
+
+        // 3. Arrow (blue)
+        select_tool_and_color(0x41, [59, 130, 246]);
+        drag(250, 90, 350, 90);
+
+        // 4. Line (yellow)
+        select_tool_and_color(0x4C, [234, 179, 8]);
+        drag(70, 160, 190, 160);
+
+        // 5. Brush (multi-point magenta)
+        select_tool_and_color(0x42, [217, 70, 239]);
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(220, 155));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam(240, 165));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam(260, 175));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam(280, 165));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(280, 165));
+        }
+
+        // 6. Pixelate over the black/white checkerboard [340..420, 210..270]
+        select_tool_and_color(0x50, [255, 255, 255]);
+        drag(340, 210, 420, 270);
+
+        // 7. Text (cyan): click + type "HI", leave uncommitted to test commit_typing() on export
+        select_tool_and_color(0x54, [6, 182, 212]);
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(80, 230));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(80, 230));
+            SendMessageW(hwnd, WM_CHAR, WPARAM(b'H' as usize), LPARAM(0));
+            SendMessageW(hwnd, WM_CHAR, WPARAM(b'I' as usize), LPARAM(0));
+        }
+
+        let (count_before_export, has_typing) = SHOT_STATE.with(|c| {
+            let st = c.borrow();
+            let st = st.as_ref().unwrap();
+            (st.annotations.len(), st.typing_text.is_some())
+        });
+        assert_eq!(count_before_export, 6, "all 6 drawn shapes must persist without replacing each other");
+        assert!(has_typing, "uncommitted text must remain active prior to export");
+
+        let (exported, ew, eh) = SHOT_STATE.with(|c| {
+            c.borrow_mut().as_mut().unwrap().export_selection_bgra()
+        }).expect("export_selection_bgra");
+        let count_after_export = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().annotations.len());
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+        }
+        assert!(!is_open());
+        assert_eq!(count_after_export, 7, "export must commit typing_text as 7th annotation");
+        assert_eq!((ew, eh), (400, 300));
+
+        // Round-trip through PNG encoder/decoder
+        let png_bytes = screenshot::encode_bgra_to_png(&exported, ew, eh).expect("encode_bgra_to_png");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("png read_info");
+        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).expect("png next_frame");
+        assert_eq!((info.width, info.height), (ew, eh));
+
+        // Untouched background pixel (local 10, 10) must match original capture [30, 40, 50, 255] BGRA
+        let bg_off = ((10 * ew + 10) * 4) as usize;
+        assert_eq!(&exported[bg_off..bg_off + 4], &[30, 40, 50, 255]);
+        assert_eq!(&decoded[bg_off..bg_off + 4], &[50, 40, 30, 255]);
+
+        let count_matching_rgb = |buf: &[u8], is_bgra: bool, x0: u32, y0: u32, x1: u32, y1: u32, target: [u8; 3], tol: i32| -> usize {
+            let mut hits = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = ((y * ew + x) * 4) as usize;
+                    let (r, g, b) = if is_bgra {
+                        (buf[off + 2] as i32, buf[off + 1] as i32, buf[off] as i32)
+                    } else {
+                        (buf[off] as i32, buf[off + 1] as i32, buf[off + 2] as i32)
+                    };
+                    if (r - target[0] as i32).abs() <= tol
+                        && (g - target[1] as i32).abs() <= tol
+                        && (b - target[2] as i32).abs() <= tol
+                    {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+
+        // Verify ALL 7 annotation regions in BOTH exported BGRA and decoded PNG RGBA:
+        for (name, x0, y0, x1, y1, rgb, min_hits) in [
+            ("Rect(red)", 16, 16, 94, 84, [239, 68, 68], 40),
+            ("Fill(green)", 110, 20, 180, 80, [34, 197, 94], 500),
+            ("Arrow(blue)", 196, 36, 304, 64, [59, 130, 246], 40),
+            ("Line(yellow)", 18, 112, 142, 128, [234, 179, 8], 40),
+            ("Brush(magenta)", 165, 110, 235, 140, [217, 70, 239], 40),
+            ("Text(cyan)", 25, 185, 140, 235, [6, 182, 212], 15),
+        ] {
+            let bgra_hits = count_matching_rgb(&exported, true, x0, y0, x1, y1, rgb, 35);
+            let png_hits = count_matching_rgb(&decoded, false, x0, y0, x1, y1, rgb, 35);
+            assert!(
+                bgra_hits >= min_hits && png_hits >= min_hits,
+                "{name} missing from export (bgra_hits={bgra_hits}, png_hits={png_hits}, min={min_hits})"
+            );
+        }
+
+        // Verify Pixelate averaged the 0/255 checkerboard in local [295..365, 175..225] into mid-gray (60..195)
+        let mut mid_gray_bgra = 0usize;
+        let mut mid_gray_png = 0usize;
+        for y in 175..225 {
+            for x in 295..365 {
+                let off = ((y * ew + x) * 4) as usize;
+                let v_b = exported[off];
+                if (60..=195).contains(&v_b) {
+                    mid_gray_bgra += 1;
+                }
+                let v_p = decoded[off];
+                if (60..=195).contains(&v_p) {
+                    mid_gray_png += 1;
+                }
+            }
+        }
+        assert!(
+            mid_gray_bgra > 500 && mid_gray_png > 500,
+            "Pixelate must average checkerboard into mid-gray (bgra={mid_gray_bgra}, png={mid_gray_png})"
+        );
+    }
+
+    #[test]
+    fn reediting_sole_text_annotation_rebuilds_undo_chrome() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let (bus, _rx) = EventBus::new();
+        let w = 480i32;
+        let h = 360i32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            *px = [30, 40, 50, 255];
+        }
+        let cap = ScreenCapture {
+            vx: -10000,
+            vy: -10000,
+            width: w,
+            height: h,
+            bgra,
+            monitors: vec![MonitorRect { x: 0, y: 0, w, h }],
+            cursor_x: 200,
+            cursor_y: 180,
+        };
+        open_editor(HWND::default(), bus, Lang::En, cap, false).expect("open_editor");
+        let hwnd = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().hwnd);
+        let mk_lparam = |x: i32, y: i32| LPARAM(((y as u16 as isize) << 16) | (x as u16 as isize));
+
+        unsafe {
+            // Select region [40..400, 40..300]
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(40, 40));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam(400, 300));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(400, 300));
+            // Select Text tool ('T' = 0x54), place and type "HELLO", commit with Enter
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x54), LPARAM(0));
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(120, 140));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(120, 140));
+            for ch in b"HELLO" {
+                SendMessageW(hwnd, WM_CHAR, WPARAM(*ch as usize), LPARAM(0));
+            }
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x0D), LPARAM(0));
+        }
+        let undo_enabled_before = SHOT_STATE.with(|c| {
+            let st = c.borrow();
+            let st = st.as_ref().unwrap();
+            assert_eq!(st.annotations.len(), 1);
+            assert!(st.typing_text.is_none());
+            st.tools_panel
+                .local_hits
+                .iter()
+                .any(|h| h.action == UiAction::Undo)
+        });
+        assert!(
+            undo_enabled_before,
+            "Undo hit must be enabled when 1 committed annotation exists"
+        );
+
+        // Click the sole text annotation without dragging to pop it back into typing_text
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(130, 148));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(130, 148));
+        }
+        let undo_enabled_after = SHOT_STATE.with(|c| {
+            let st = c.borrow();
+            let st = st.as_ref().unwrap();
+            assert_eq!(st.annotations.len(), 0);
+            assert!(st.typing_text.is_some());
+            st.tools_panel
+                .local_hits
+                .iter()
+                .any(|h| h.action == UiAction::Undo)
+        });
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+        }
+        assert!(
+            !undo_enabled_after,
+            "Undo hit must be disabled after popping the sole text annotation back into typing_text"
+        );
+    }
 }
 
 enum EditorInput {Double,Down,Move,Up,Cancel,Wheel,Text,Key}
@@ -2325,7 +2988,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
     match input {
         EditorInput::Double => {
             let should_copy = SHOT_STATE.with(|cell| {
-                let guard = cell.borrow();
+                let Ok(guard) = cell.try_borrow() else { return false; };
                 let Some(st) = guard.as_ref() else { return false; };
                 if st.tool != ShotTool::None || st.ui_hits.iter().any(|h| h.contains(x as f32, y as f32)) {
                     return false;
@@ -2338,17 +3001,22 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             if should_copy {
                 run_copy();
             }
-            return;
         }
         EditorInput::Down => {
             let mut do_copy = false;
             let mut do_save = false;
             let mut do_close = false;
             let mut do_custom_color = false;
+            #[allow(unused_variables, unused_mut)]
+            let mut want_capture = false;
 
             let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else { return false; };
                 let Some(st) = guard.as_mut() else { return false; };
+                if st.drag_mode == DragMode::Drawing {
+                    st.commit_active_annot();
+                    st.drag_mode = DragMode::None;
+                }
                 st.pointer = (x, y);
 
                 if let Some(hit) = st.ui_hits.iter().rev().find(|h| h.contains(x as f32, y as f32)) {
@@ -2373,6 +3041,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                         }
                         UiAction::Undo => {
                             st.commit_typing();
+                            st.commit_active_annot();
                             st.annotations.pop();
                             st.annot_dirty = true;
                             st.chrome_dirty = true;
@@ -2403,8 +3072,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                         st.drag_mode = DragMode::Resizing(h);
                         st.drag_start = (x, y);
                         st.sel_origin = sel;
-                        #[cfg(windows)]
-                        unsafe { let _ = SetCapture(hwnd); }
+                        want_capture = true;
                         return if had_popup {
                             st.schedule_repaint(false, true)
                         } else {
@@ -2422,8 +3090,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                                         moved: false,
                                     };
                                     st.drag_start = (x, y);
-                                    #[cfg(windows)]
-                                    unsafe { let _ = SetCapture(hwnd); }
+                                    want_capture = true;
                                     return if had_popup {
                                         st.schedule_repaint(false, true)
                                     } else {
@@ -2449,8 +3116,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                             st.drag_mode = DragMode::MovingSel;
                             st.drag_start = (x, y);
                             st.sel_origin = sel;
-                            #[cfg(windows)]
-                            unsafe { let _ = SetCapture(hwnd); }
+                            want_capture = true;
                             return if had_popup {
                                 st.schedule_repaint(false, true)
                             } else {
@@ -2473,8 +3139,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                         st.annot_dirty = true;
                         st.drag_mode = DragMode::Drawing;
                         st.drag_start = (x, y);
-                        #[cfg(windows)]
-                        unsafe { let _ = SetCapture(hwnd); }
+                        want_capture = true;
                         return st.schedule_repaint(false, true);
                     }
                 }
@@ -2483,10 +3148,18 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 st.drag_mode = DragMode::Selecting;
                 st.drag_start = (x, y);
                 st.sel = Some([x, y, x, y]);
-                #[cfg(windows)]
-                unsafe { let _ = SetCapture(hwnd); }
+                want_capture = true;
                 st.schedule_repaint(!had_sel, true)
             });
+
+            #[cfg(windows)]
+            if want_capture {
+                unsafe {
+                    if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() != hwnd {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
+            }
 
             if do_close {
                 close_editor();
@@ -2499,11 +3172,10 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             } else {
                 flush_paint(hwnd, should_flush);
             }
-            return;
         }
         EditorInput::Move => {
             let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else { return false; };
                 let Some(st) = guard.as_mut() else { return false; };
                 let prev_ptr = st.pointer;
                 st.pointer = (x, y);
@@ -2608,13 +3280,10 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 st.schedule_repaint(false, false)
             });
             flush_paint(hwnd, should_flush);
-            return;
         }
         EditorInput::Up => {
-            #[cfg(windows)]
-            unsafe { let _ = ReleaseCapture(); }
             let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else { return false; };
                 let Some(st) = guard.as_mut() else { return false; };
                 let prev = st.drag_mode;
                 st.drag_mode = DragMode::None;
@@ -2650,75 +3319,65 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                             if let Annotation::Text { x: tx, y: ty, text, color, size } = st.annotations.remove(index) {
                                 st.typing_text = Some(ActiveTextEdit { x: tx, y: ty, text, color, size });
                                 st.annot_dirty = true;
-                            }
-                        }
-                    }
-                    DragMode::Drawing => {
-                        if let Some(a) = st.active_annot.take() {
-                            let tiny = match &a {
-                                Annotation::Line { x0, y0, x1, y1, .. }
-                                | Annotation::Rect { x0, y0, x1, y1, .. }
-                                | Annotation::Pixelate { x0, y0, x1, y1, .. } => (*x1 - *x0).hypot(*y1 - *y0) < 3.0,
-                                _ => false,
-                            };
-                            if !tiny {
-                                st.annotations.push(a);
                                 st.chrome_dirty = true;
                             }
-                            st.annot_dirty = true;
                         }
                     }
+                    DragMode::Drawing => st.commit_active_annot(),
                     _ => {}
                 }
                 st.schedule_repaint(false, true)
             });
+            // Release capture AFTER committing drag_mode: in Win32, ReleaseCapture() synchronously
+            // dispatches WM_CAPTURECHANGED to shot_wnd_proc before returning.
+            #[cfg(windows)]
+            unsafe { let _ = ReleaseCapture(); }
             flush_paint(hwnd, should_flush);
-            return;
         }
         EditorInput::Cancel => {
             close_editor();
-            return;
         }
         EditorInput::Wheel => {
             let delta = ((value >> 16) as u16) as i16;
             let should_flush = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.sel.is_none() {
-                        return false;
-                    }
-                    if delta > 0 {
-                        st.set_size_idx(st.size_idx + 1);
-                    } else if st.size_idx > 0 {
-                        st.set_size_idx(st.size_idx - 1);
-                    }
-                    st.schedule_repaint(false, true)
-                } else {
-                    false
-                }
-            });
-            flush_paint(hwnd, should_flush);
-            return;
-        }
-        EditorInput::Text => {
-            let ch = value as u32;
-            let should_flush = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if let Some(ref mut te) = st.typing_text {
-                        if ch == 8 {
-                            te.text.pop();
-                        } else if ch >= 32 && ch != 127 {
-                            if let Some(c) = char::from_u32(ch) {
-                                te.text.push(c);
-                            }
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.sel.is_none() {
+                            return false;
                         }
-                        st.annot_dirty = true;
+                        if delta > 0 {
+                            st.set_size_idx(st.size_idx + 1);
+                        } else if st.size_idx > 0 {
+                            st.set_size_idx(st.size_idx - 1);
+                        }
                         return st.schedule_repaint(false, true);
                     }
                 }
                 false
             });
             flush_paint(hwnd, should_flush);
-            return;
+        }
+        EditorInput::Text => {
+            let ch = value as u32;
+            let should_flush = SHOT_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if let Some(ref mut te) = st.typing_text {
+                            if ch == 8 {
+                                te.text.pop();
+                            } else if ch >= 32 && ch != 127 {
+                                if let Some(c) = char::from_u32(ch) {
+                                    te.text.push(c);
+                                }
+                            }
+                            st.annot_dirty = true;
+                            return st.schedule_repaint(false, true);
+                        }
+                    }
+                }
+                false
+            });
+            flush_paint(hwnd, should_flush);
         }
         EditorInput::Key => {
             let vk = value as u32;
@@ -2726,25 +3385,27 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             let shift = shift_down();
 
             let (handled_text, text_flush) = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.typing_text.is_some() {
-                        if vk == 0x1B {
-                            st.typing_text = None;
-                            st.annot_dirty = true;
-                            return (true, st.schedule_repaint(false, true));
-                        }
-                        if vk == 0x0D {
-                            if shift {
-                                if let Some(ref mut te) = st.typing_text {
-                                    te.text.push('\n');
-                                }
-                            } else {
-                                st.commit_typing();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.typing_text.is_some() {
+                            if vk == 0x1B {
+                                st.typing_text = None;
+                                st.annot_dirty = true;
+                                return (true, st.schedule_repaint(false, true));
                             }
-                            st.annot_dirty = true;
-                            return (true, st.schedule_repaint(false, true));
+                            if vk == 0x0D {
+                                if shift {
+                                    if let Some(ref mut te) = st.typing_text {
+                                        te.text.push('\n');
+                                    }
+                                } else {
+                                    st.commit_typing();
+                                }
+                                st.annot_dirty = true;
+                                return (true, st.schedule_repaint(false, true));
+                            }
+                            return (true, false);
                         }
-                        return (true, false);
                     }
                 }
                 (false, false)
@@ -2759,32 +3420,48 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 return;
             }
             if vk == 0x0D {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                let has_sel = SHOT_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.sel))
+                        .is_some()
+                });
                 if has_sel {
                     run_copy();
                 } else {
                     let should_flush = SHOT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            let mon = monitor_at_pt(&st.capture, st.pointer.0, st.pointer.1);
-                            st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
-                            st.schedule_repaint(true, true)
-                        } else {
-                            false
+                        if let Ok(mut guard) = c.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                let mon = monitor_at_pt(&st.capture, st.pointer.0, st.pointer.1);
+                                st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
+                                return st.schedule_repaint(true, true);
+                            }
                         }
+                        false
                     });
                     flush_paint(hwnd, should_flush);
                 }
                 return;
             }
             if ctrl && vk == b'C' as u32 {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                let has_sel = SHOT_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.sel))
+                        .is_some()
+                });
                 if has_sel {
                     run_copy();
                 }
                 return;
             }
             if ctrl && vk == b'S' as u32 {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                let has_sel = SHOT_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.sel))
+                        .is_some()
+                });
                 if has_sel {
                     run_save();
                 }
@@ -2792,19 +3469,22 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             }
             if ctrl && vk == b'Z' as u32 {
                 let should_flush = SHOT_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.annotations.pop();
-                        st.annot_dirty = true;
-                        st.chrome_dirty = true;
-                        st.schedule_repaint(false, true)
-                    } else {
-                        false
+                    if let Ok(mut guard) = c.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.commit_typing();
+                            st.commit_active_annot();
+                            st.annotations.pop();
+                            st.annot_dirty = true;
+                            st.chrome_dirty = true;
+                            return st.schedule_repaint(false, true);
+                        }
                     }
+                    false
                 });
                 flush_paint(hwnd, should_flush);
                 return;
             }
-            if !ctrl {
+            if !ctrl && !alt_down() {
                 let mapped = match vk {
                     0x42 => Some(ShotTool::Brush),
                     0x4C => Some(ShotTool::Line),
@@ -2817,10 +3497,12 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 };
                 if let Some(t) = mapped {
                     let should_flush = SHOT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            if st.sel.is_some() {
-                                st.select_tool(t);
-                                return st.schedule_repaint(false, true);
+                        if let Ok(mut guard) = c.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                if st.sel.is_some() {
+                                    st.select_tool(t);
+                                    return st.schedule_repaint(false, true);
+                                }
                             }
                         }
                         false
@@ -2828,7 +3510,6 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                     flush_paint(hwnd, should_flush);
                 }
             }
-            return;
         }
     }
 }

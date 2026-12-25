@@ -200,6 +200,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(3)),
+                id: 0,
                 is_break: false,
             });
         }

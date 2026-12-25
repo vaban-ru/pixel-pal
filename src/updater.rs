@@ -131,6 +131,34 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
 }
 
 #[cfg(windows)]
+fn escape_cmd_percent(path: &str) -> String {
+    path.replace('%', "%%")
+}
+
+#[cfg(windows)]
+fn build_self_update_script(staged: &str, target: &str) -> String {
+    let staged_esc = escape_cmd_percent(staged);
+    let target_esc = escape_cmd_percent(target);
+    format!(
+        "@echo off\r\n\
+         @chcp 65001 >nul\r\n\
+         setlocal DisableDelayedExpansion\r\n\
+         set \"DONE=\"\r\n\
+         for /L %%I in (1,1,20) do (\r\n\
+           if not defined DONE (\r\n\
+             move /Y \"{staged_esc}\" \"{target_esc}\" >nul 2>&1 && (set \"DONE=1\") || ping -n 2 127.0.0.1 >nul\r\n\
+           )\r\n\
+         )\r\n\
+         if defined DONE (start \"\" \"{target_esc}\" & (del \"%~f0\" >nul 2>&1 & exit /b 0)) else (del \"{staged_esc}\" >nul 2>&1 & (del \"%~f0\" >nul 2>&1 & exit /b 1))\r\n"
+    )
+}
+
+#[cfg(windows)]
+fn build_cmd_exec_raw_arg(script_path: &str) -> String {
+    format!("/D /S /C \"\"{script_path}\"\"")
+}
+
+#[cfg(windows)]
 pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String> {
     if !download_url.starts_with("https://github.com/vaban-ru/pixel-pal/releases/download/") {
         return Err("Untrusted download URL".to_string());
@@ -168,30 +196,23 @@ pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String
         let _ = fs::remove_file(&staged_exe);
         return Err("Downloaded file is too small or corrupted".to_string());
     }
-    let header = fs::read(&staged_exe).map_err(|e| e.to_string())?;
-    if header.len() < 2 || header[0] != b'M' || header[1] != b'Z' {
-        let _ = fs::remove_file(&staged_exe);
-        return Err("Downloaded file is not a valid Windows executable".to_string());
+    let mut mz = [0u8; 2];
+    {
+        use std::io::Read;
+        let mut f = fs::File::open(&staged_exe).map_err(|e| e.to_string())?;
+        if f.read_exact(&mut mz).is_err() || mz != *b"MZ" {
+            let _ = fs::remove_file(&staged_exe);
+            return Err("Downloaded file is not a valid Windows executable".to_string());
+        }
     }
 
     let script_path = std::env::temp_dir().join("pixel-pal-self-update.cmd");
     let exe_str = current_exe.to_string_lossy();
-    let script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         for /L %%i in (1,1,20) do (\r\n\
-           move /Y \"{staged_str}\" \"{exe_str}\" >nul 2>&1\r\n\
-           if not errorlevel 1 goto launched\r\n\
-           ping -n 2 127.0.0.1 >nul\r\n\
-         )\r\n\
-         :launched\r\n\
-         start \"\" \"{exe_str}\"\r\n\
-         del \"%~f0\" >nul 2>&1\r\n"
-    );
+    let script = build_self_update_script(&staged_str, &exe_str);
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
 
     Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
+        .raw_arg(build_cmd_exec_raw_arg(&script_path.to_string_lossy()))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed to launch updater script: {e}"))?;
@@ -210,4 +231,50 @@ pub fn install_release(bus: &EventBus, info: &UpdateInfo) -> Result<(), String> 
     { install_update(bus, url.clone()) }
     #[cfg(target_os = "macos")]
     { mac::install(bus, info, url) }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_update_script_escapes_percent_disables_delayed_expansion_and_quotes_cmd() {
+        let staged = r"C:\Users\100%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe.new";
+        let target = r"C:\Users\100%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe";
+        let script = build_self_update_script(staged, target);
+
+        assert!(
+            script.contains("setlocal DisableDelayedExpansion\r\n"),
+            "script must explicitly disable delayed expansion for paths containing '!'"
+        );
+        assert!(
+            script.contains(
+                r"C:\Users\100%%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe.new"
+            ),
+            "staged path must escape % as %%"
+        );
+        assert!(
+            script.contains(
+                r"C:\Users\100%%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe"
+            ),
+            "target path must escape % as %%"
+        );
+        assert!(
+            !script.to_ascii_lowercase().contains("goto"),
+            "script must not use goto after chcp 65001"
+        );
+        assert!(
+            !script.lines().any(|l| l.trim_start().starts_with(':')),
+            "script must not contain batch labels"
+        );
+        let last_line = script.lines().rfind(|l| !l.trim().is_empty()).unwrap();
+        assert!(last_line.contains(r#"del "%~f0" >nul 2>&1 & exit /b 0"#));
+        assert!(last_line.contains(r#"del "%~f0" >nul 2>&1 & exit /b 1"#));
+
+        let script_path = r"C:\Users\A & B (Test)\AppData\Local\Temp\pixel-pal-self-update.cmd";
+        assert_eq!(
+            build_cmd_exec_raw_arg(script_path),
+            format!("/D /S /C \"\"{script_path}\"\"")
+        );
+    }
 }

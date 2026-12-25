@@ -70,12 +70,19 @@ fn export(save: bool) {
                     .to_string(),
             )
             .save_file();
-        if !file.is_some_and(|p| std::fs::write(p, &bytes).is_ok()) {
+        let Some(path) = file else {
+            flush_paint((), true);
+            return;
+        };
+        if std::fs::write(path, &bytes).is_err() {
             flush_paint((), true);
             return;
         }
-    } else if !unsafe { pal_png(bytes.as_ptr(), bytes.len()) } {
-        return;
+    } else {
+        if !unsafe { pal_png(bytes.as_ptr(), bytes.len()) } {
+            return;
+        }
+        crate::watcher::mark_current_clipboard_as_self();
     }
     bus.send(AppEvent::ScreenshotDone { saved: save });
     close_editor();

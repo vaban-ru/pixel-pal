@@ -90,23 +90,35 @@ fn shakes(points: &VecDeque<(Instant, i32, i32)>, scale: f32) -> bool {
     turns >= 4 && length >= 400. * scale
 }
 impl Finder {
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+    pub fn has_d2d_target(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|(_, s)| s.has_d2d_target())
+    }
+    pub fn release_d2d_target(&self) {
+        if let Some((_, ref s)) = self.overlay {
+            s.release_d2d_target();
+        }
+    }
     pub fn fast(&self) -> bool {
         self.visible || self.moved.is_some_and(|t| t.elapsed().as_millis() < 160)
     }
     pub fn hide(&mut self) {
         self.samples.clear();
         self.requested = false;
-        if self.visible {
-            if let Some((h, _)) = &self.overlay {
-                #[cfg(target_os = "macos")]
-                LayeredSurface::hide(*h);
-                #[cfg(windows)]
-                unsafe {
-                    let _ = ShowWindow(*h, SW_HIDE);
-                }
-            }
-            self.visible = false
+        #[cfg(target_os = "macos")]
+        if let Some((h, _)) = self.overlay.take() {
+            LayeredSurface::hide(h);
         }
+        #[cfg(windows)]
+        if let Some((h, _surf)) = self.overlay.take() {
+            unsafe {
+                let _ = ShowWindow(h, SW_HIDE);
+                let _ = DestroyWindow(h);
+            }
+        }
+        self.visible = false;
     }
     pub fn tick(
         &mut self,
@@ -238,16 +250,20 @@ impl Finder {
             #[cfg(windows)]
             if s.present_layered(*h, p.0 - c, p.1 - c, ((1. - t) * 850.).min(255.) as u8)
                     .is_ok()
-            {
-                if !self.visible {
+                && !self.visible {
                     unsafe {
                         let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
                     }
                     self.visible = true
                 }
-            }
         }
         trigger
+    }
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        self.hide();
     }
 }
 pub fn prop(stage: &mut PixelStage, alarm: bool, left: bool, t: f32) {
@@ -332,7 +348,7 @@ fn overlay_is_click_through_and_does_not_activate() {
         assert_ne!(GetForegroundWindow(), hwnd);
 
         finder.hide();
+        assert!(finder.overlay.is_none());
         assert!(!IsWindowVisible(hwnd).as_bool());
-        let _ = DestroyWindow(hwnd);
     }
 }

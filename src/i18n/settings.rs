@@ -4,6 +4,7 @@ use super::{tr, Lang};
 macro_rules! catalog {
     ($($key:ident => ($ru:literal, $en:literal, $aliases:literal),)*) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[allow(clippy::enum_variant_names)]
         pub(crate) enum Key { $($key,)* }
         impl Key {
             pub(crate) fn text(self, lang: Lang) -> &'static str {
@@ -69,6 +70,7 @@ catalog! {
     Rest => ("Минимум отдыха", "Minimum rest", ""),
     Escalate => ("Настойчивый режим", "Escalation", "игнор"),
     Test => ("Проверка таймера", "Test break timer", "сбросить мягкое"),
+    SmokeTimer => ("Таймер перекуров", "Smoke Timer", "перекур сигареты курение лимит равный интервал smoke interval"),
     Reminders => ("Напоминания", "Reminders", "будильник события пропущенные предстоящие создать"),
     ReminderKey => ("Горячая клавиша напоминания", "Reminder shortcut", "быстрый ввод hotkey горячие клавиши"),
     Stats => ("Статистика", "Statistics", "рекорды печать работа отдых typing"),
@@ -83,7 +85,8 @@ catalog! {
     Watcher => ("Загрузки и процессы", "Downloads and processes", "караульный загрузок watcher"),
     Slots => ("Слоты буфера обмена", "Clipboard slots", "хоткеи горячие клавиши копирование запись меню слоты буфер clipboard save copy menu slots shortcuts hotkeys"),
     Clipboard => ("Буфер обмена", "Clipboard", "реакции калькулятор цвета hex json jwt base64 cron uuid"),
-    Screenshots => ("Скриншоты", "Screenshots", "захват экрана prtsc"),
+    Screenshots => ("Скриншоты", "Screenshots", "захват экрана prtsc скрывать помощника прятать персонаж hide companion"),
+    PrtSc => ("Отключить системный PrtSc", "Disable system PrtSc", "printscreen ножницы snipping перехват"),
     Region => ("Скриншот области", "Area screenshot", "сочетание горячие клавиши hotkey shortcut"),
     Full => ("Скриншот всего экрана", "Full screen screenshot", "сочетание горячие клавиши hotkey shortcut"),
     Editor => ("Клавиши редактора", "Editor keys", ""),
@@ -113,12 +116,15 @@ catalog! {
     Notifications => ("Уведомления", "Notifications", "windows macos"),
     Notify => ("Реакция на уведомления", "Windows notifications", ""),
     Banner => ("Замена баннеров", "Replace banners", "тосты toast"),
+    MuteSysNotif => ("Выключать системный звук уведомлений", "Mute system notification sounds", "звук тишина chime windows"),
+    CustomSound => ("Свой звук уведомлений", "Custom notification sound", "wav mp3 m4a flac аудио audio файл"),
     Bubble => ("Длительность облачка", "Bubble duration", ""),
     Grouping => ("Группировка уведомлений", "Notification grouping", "антиспам анти-спам"),
     Font => ("Размер шрифта", "Font size", "облачко текст"),
     Ignore => ("Игнорируемые приложения", "Ignored apps", "исключения"),
-    Remote => ("Внешний экран", "External display", "android андроид телефон планшет"),
+    Remote => ("Внешний экран", "External display", "android андроид ios iphone ipad pwa safari телефон планшет"),
     Pair => ("Подключение по Wi-Fi", "Wi-Fi pairing", "сервер привязка код qr pin отвязать"),
+    IosPwa => ("Веб-сервер PWA для iOS", "iOS PWA Web Server", "iphone ipad safari standby qr"),
     Mode => ("Где показывать питомца", "Display mode", "оба экрана"),
     Audio => ("Звук на телефоне", "Phone audio", "звуки sound вывод"),
     Updates => ("Обновления", "Updates", "версия скачать установить github version"),

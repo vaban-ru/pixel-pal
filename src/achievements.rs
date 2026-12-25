@@ -301,7 +301,7 @@ impl BranchDef {
         let val = match next.unit {
             MetricUnit::Seconds => {
                 // Round up to at least 1 minute if seconds remain
-                let rounded = ((rem + 59) / 60) * 60;
+                let rounded = rem.div_ceil(60) * 60;
                 Self::format_value(rounded, MetricUnit::Seconds, lang)
             }
             _ => Self::format_value(rem, next.unit, lang),
@@ -1275,9 +1275,10 @@ pub fn record_typing(data: &mut AchievementsData, keys: u32, cpm: u32) -> Vec<Un
     Vec::new()
 }
 
-pub fn record_poke(data: &mut AchievementsData, date_key: &str) {
-    let _ = roll_day(data, date_key);
+pub fn record_poke(data: &mut AchievementsData, date_key: &str) -> Vec<UnlockNotice> {
+    let newly = roll_day(data, date_key);
     data.today.pokes = data.today.pokes.saturating_add(1);
+    newly
 }
 
 pub fn record_punishment(data: &mut AchievementsData, punish_id: &str) -> Vec<UnlockNotice> {
@@ -1716,7 +1717,7 @@ mod tests {
     fn local_moon_phase_matches_known_astronomical_epochs() {
         // Known New Moon: 2000-01-06 18:14 UTC
         let nm = moon_phase_for_unix_sec(947_182_440);
-        assert!(nm < 0.01 || nm > 0.99, "expected new moon ~0.0, got {nm}");
+        assert!(!(0.01..=0.99).contains(&nm), "expected new moon ~0.0, got {nm}");
         // Half synodic month later (~14.765 days) -> Full Moon ~0.5
         let fm = moon_phase_for_unix_sec(947_182_440 + (14.765 * 86400.0) as i64);
         assert!((fm - 0.5).abs() < 0.02, "expected full moon ~0.5, got {fm}");
