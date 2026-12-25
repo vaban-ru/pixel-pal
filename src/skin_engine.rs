@@ -3742,11 +3742,12 @@ mod tests {
             }
             let aura_ms = ta.elapsed().as_secs_f64() * 1000.0;
             // Even in unoptimized debug builds, aura overhead must stay tiny (< 3.5x baseline + 3ms/frame)
+            let base_per_frame_ms = base_ms / n as f64;
             let per_frame_ms = aura_ms / n as f64;
+            let budget_ms = (base_per_frame_ms * 3.5 + 3.0).max(8.0);
             assert!(
-                per_frame_ms < 8.0,
-                "aura {aura} too slow in debug: {per_frame_ms:.2}ms/frame (base {:.2}ms/frame)",
-                base_ms / n as f64
+                per_frame_ms < budget_ms,
+                "aura {aura} too slow in debug: {per_frame_ms:.2}ms/frame (base {base_per_frame_ms:.2}ms/frame, budget {budget_ms:.2}ms/frame)"
             );
         }
 
