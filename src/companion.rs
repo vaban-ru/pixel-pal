@@ -51,10 +51,11 @@ pub enum HubResizeDir {
     SE,
 }
 
-const IDLE_FILTER_ARM_MS: u64 = 2500;
+const IDLE_FILTER_ARM_MS: u64 = 15_000;
 const IDLE_MOUSE_DIST_LOGICAL_PX: f32 = 120.0;
 const IDLE_MOUSE_TRAVEL_LOGICAL_PX: f32 = 220.0;
 const IDLE_BURST_RESET_MS: u64 = 1500;
+const IDLE_ZERO_DELTA_WINDOW_SEC: u64 = 6;
 
 /// Filters out accidental micro-mouse bumps (e.g. bumping the desk or optical sensor jitter)
 /// and direct clicks/navigation on the companion itself so the rest / break timer only resets
@@ -231,7 +232,7 @@ impl IdleFilter {
             self.zero_delta_last = None;
         } else if !real_activity && raw_dropped && step_dist == 0.0 {
             match self.zero_delta_last {
-                Some(prev) if now.duration_since(prev) <= Duration::from_secs(2) => {
+                Some(prev) if now.duration_since(prev) <= Duration::from_secs(IDLE_ZERO_DELTA_WINDOW_SEC) => {
                     if now.duration_since(prev) >= Duration::from_millis(80) {
                         self.zero_delta_count += 1;
                         self.zero_delta_last = Some(now);
@@ -281,6 +282,13 @@ pub enum SessionTimerState {
 
 const BREAK_SNOOZE_MIN: u32 = 10;
 const AUTO_BREAK_MIN_WORK_SEC: u64 = 5 * 60;
+const AUTO_WELCOME_LONG_REST_SEC: u64 = 5 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoReturnWelcome {
+    pub counted_break: bool,
+    pub rested_sec: u64,
+}
 
 #[derive(Clone, Copy)]
 struct BreakSnooze {
@@ -985,7 +993,7 @@ pub struct CompanionState {
     pub break_reminded_at: Option<Instant>,
     break_snooze: Option<BreakSnooze>,
     pub away_started_at: Option<Instant>,
-    pub pending_auto_return_welcome: bool,
+    pub pending_auto_return_welcome: Option<AutoReturnWelcome>,
     pub last_short_break_grumble: Instant,
     pub sleeping: bool,
     pub last_sec_tick: Instant,
@@ -1197,7 +1205,7 @@ impl CompanionState {
             break_reminded_at: None,
             break_snooze: None,
             away_started_at: None,
-            pending_auto_return_welcome: false,
+            pending_auto_return_welcome: None,
             last_short_break_grumble: now - Duration::from_secs(120),
             sleeping: false,
             last_sec_tick: now,
@@ -2366,7 +2374,7 @@ impl CompanionState {
                 self.break_reminded_at = None;
                 self.break_snooze = None;
                 self.away_started_at = None;
-                self.pending_auto_return_welcome = false;
+                self.pending_auto_return_welcome = None;
                 self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
                 self.set_mood(CompanionMood::Happy, 2500);
                 self.show_bubble(BubbleState {
@@ -4480,7 +4488,7 @@ impl CompanionState {
         self.hub_open = false;
         self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
         self.away_started_at = Some(now);
-        self.pending_auto_return_welcome = false;
+        self.pending_auto_return_welcome = None;
         self.last_sec_tick = now;
         self.set_mood(CompanionMood::Happy, 2500);
         self.play_sfx(SoundKind::Click);
@@ -4724,32 +4732,51 @@ impl CompanionState {
                 let newly =
                     achievements::record_break_taken(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
-                if was_reminded || had_snooze {
-                    self.pending_auto_return_welcome = true;
-                }
+                self.pending_auto_return_welcome = Some(AutoReturnWelcome {
+                    counted_break: true,
+                    rested_sec: idle_sec,
+                });
+            } else if let Some(ref mut w) = self.pending_auto_return_welcome {
+                w.rested_sec = w.rested_sec.max(idle_sec);
+            } else if idle_sec >= AUTO_WELCOME_LONG_REST_SEC {
+                self.pending_auto_return_welcome = Some(AutoReturnWelcome {
+                    counted_break: false,
+                    rested_sec: idle_sec,
+                });
             }
         } else {
-            if self.pending_auto_return_welcome
-                && idle_sec < crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC
-            {
-                self.pending_auto_return_welcome = false;
-                if self.can_speak() {
-                    let lang = self.lang();
-                    self.set_mood(CompanionMood::Happy, 4000);
-                    self.show_bubble(BubbleState {
-                        badge: i18n::tr(lang, "О, вернулся", "Welcome back").to_string(),
-                        title: String::new(),
-                        text: i18n::pick_lang(lang, i18n::RETURN_RU, i18n::RETURN_EN).to_string(),
-                        color_swatch: None,
-                        accent_border: None,
-                        actions: Vec::new(),
-                        copyable_text: None,
-                        click_notif: None,
-                        click_open_settings_tab: None,
-                        click_open_hub_tab: None,
-                        expires_at: Some(now + Duration::from_secs(5)),
-                        id: 0, is_break: false,
-                    });
+            if idle_sec < crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC {
+                if let Some(welcome) = self.pending_auto_return_welcome.take() {
+                    if self.can_speak() {
+                        let lang = self.lang();
+                        self.set_mood(CompanionMood::Happy, 4000);
+                        self.play_sfx(SoundKind::Click);
+                        let (text, border) = if welcome.counted_break {
+                            (
+                                i18n::format_away_done(welcome.rested_sec, lang),
+                                Some(ColorF::rgb(74, 222, 128)),
+                            )
+                        } else {
+                            (
+                                i18n::pick_lang(lang, i18n::RETURN_RU, i18n::RETURN_EN).to_string(),
+                                None,
+                            )
+                        };
+                        self.show_bubble(BubbleState {
+                            badge: i18n::tr(lang, "О, вернулся", "Welcome back").to_string(),
+                            title: String::new(),
+                            text,
+                            color_swatch: None,
+                            accent_border: border,
+                            actions: Vec::new(),
+                            copyable_text: None,
+                            click_notif: None,
+                            click_open_settings_tab: None,
+                            click_open_hub_tab: None,
+                            expires_at: Some(now + Duration::from_secs(6)),
+                            id: 0, is_break: false,
+                        });
+                    }
                 }
             }
 
@@ -9105,39 +9132,56 @@ mod tests {
         c.clear_bubble();
         let base_breaks = c.daily_stats.data.today.breaks;
 
-        // 1. Brief work (< 5 min) followed by idle reset does NOT inflate breaks.
+        // 1. Brief work (< 5 min) + short idle (2 min) does NOT inflate breaks or spam welcome.
         c.active_work_sec = 2 * 60;
         c.on_one_second_tick(2 * 60_000);
         assert_eq!(c.active_work_sec, 0);
         assert_eq!(c.daily_stats.data.today.breaks, base_breaks);
-        assert!(!c.pending_auto_return_welcome);
+        assert_eq!(c.pending_auto_return_welcome, None);
+        // Staying away >= 5 min even after brief work still greets on return (no silent vanish).
+        c.on_one_second_tick(5 * 60_000);
+        assert_eq!(
+            c.pending_auto_return_welcome,
+            Some(AutoReturnWelcome { counted_break: false, rested_sec: 5 * 60 })
+        );
+        c.on_one_second_tick(0);
+        assert_eq!(c.pending_auto_return_welcome, None);
+        assert!(c.bubbles.iter().any(|b| b.badge == "О, вернулся"));
 
-        // 2. Voluntary break after 20 min of work (< 45 min reminder) counts ONCE
-        //    even across multiple idle ticks, and does not spam welcome bubble.
+        // 2. Voluntary break after 20 min of work (< 45 min reminder) counts ONCE across
+        //    multiple idle ticks, tracks peak rest duration (5 min), and welcomes on return.
+        c.clear_bubble();
         c.active_work_sec = 20 * 60;
         c.on_one_second_tick(2 * 60_000);
         c.on_one_second_tick(3 * 60_000);
-        c.on_one_second_tick(4 * 60_000);
+        c.on_one_second_tick(5 * 60_000);
         assert_eq!(c.active_work_sec, 0);
         assert_eq!(c.daily_stats.data.today.breaks, base_breaks + 1);
-        assert!(!c.pending_auto_return_welcome);
-        assert!(c.bubbles.is_empty());
+        assert_eq!(
+            c.pending_auto_return_welcome,
+            Some(AutoReturnWelcome { counted_break: true, rested_sec: 5 * 60 })
+        );
+        assert!(c.bubbles.is_empty(), "must not show Welcome back while user is still idle");
+        c.on_one_second_tick(0);
+        assert_eq!(c.pending_auto_return_welcome, None);
+        let wb = c.bubbles.iter().find(|b| b.badge == "О, вернулся").expect("welcome bubble");
+        assert!(wb.text.contains("5 мин"), "expected 5 мин duration in welcome text: {}", wb.text);
 
         // 3. Reminded break -> stepping away counts immediately, holds "Welcome back"
         //    until the user actually returns to the PC.
+        c.clear_bubble();
         c.show_break_bubble(false);
         c.active_work_sec = 45 * 60;
         c.on_one_second_tick(2 * 60_000);
         assert_eq!(c.active_work_sec, 0);
         assert_eq!(c.daily_stats.data.today.breaks, base_breaks + 2);
-        assert!(c.pending_auto_return_welcome);
+        assert!(c.pending_auto_return_welcome.is_some());
         assert!(
             !c.bubbles.iter().any(|b| b.badge == "О, вернулся"),
             "must not show Welcome back while user is still idle"
         );
-        // User returns -> Welcome back bubble appears now.
         c.on_one_second_tick(0);
-        assert!(!c.pending_auto_return_welcome);
+        assert_eq!(c.pending_auto_return_welcome, None);
         assert!(c.bubbles.iter().any(|b| b.badge == "О, вернулся"));
 
         // 4. Snoozed break (+10 min clears break_reminded) -> stepping away STILL counts
@@ -9151,10 +9195,28 @@ mod tests {
         c.active_work_sec = 48 * 60;
         c.on_one_second_tick(2 * 60_000);
         assert_eq!(c.daily_stats.data.today.breaks, base_breaks + 3);
-        assert!(c.pending_auto_return_welcome);
+        assert!(c.pending_auto_return_welcome.is_some());
         c.on_one_second_tick(0);
-        assert!(!c.pending_auto_return_welcome);
+        assert_eq!(c.pending_auto_return_welcome, None);
         assert!(c.bubbles.iter().any(|b| b.badge == "О, вернулся"));
+
+        // 5. IdleFilter stays unarmed while reading/scrolling with small mouse nudges (< 15s idle).
+        let t0 = Instant::now();
+        let mut f = IdleFilter::new(t0, 0, 0);
+        assert_eq!(f.update(t0, 0, (500, 500), 1.5, 0, 0, false, false, false), 0);
+        // Pause 5s reading, then small 30px mouse nudge resets OS raw_idle_ms to 0 -> must stay active!
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(f.update(t1, 0, (530, 500), 1.5, 0, 0, false, false, false), 0);
+        // Pause 8s reading, then single wheel scroll (0px move, raw_idle_ms = 0) -> must stay active!
+        let t2 = t1 + Duration::from_secs(8);
+        assert_eq!(f.update(t2, 0, (530, 500), 1.5, 0, 0, false, false, false), 0);
+        // Once genuinely idle >= 15s, slow reading scrolls (every 4s, 2 notches) wake up!
+        let t3 = t2 + Duration::from_secs(20);
+        assert!(f.update(t3, 20_000, (530, 500), 1.5, 0, 0, false, false, false) >= 20_000);
+        let t4 = t3 + Duration::from_secs(1);
+        assert!(f.update(t4, 0, (530, 500), 1.5, 0, 0, false, false, false) >= 21_000);
+        let t5 = t4 + Duration::from_secs(4);
+        assert_eq!(f.update(t5, 0, (530, 500), 1.5, 0, 0, false, false, false), 0);
     }
 
     #[test]
