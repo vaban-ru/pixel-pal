@@ -5,7 +5,7 @@ use chrono::{Datelike, Timelike};
 use crate::storage;
 
 pub const ACTIVE_IDLE_LIMIT_SEC: u64 = 60;
-const REST_IDLE_CAP_SEC: u64 = 3 * 60 * 60;
+const REST_IDLE_CAP_SEC: u64 = 60 * 60;
 const TOP_TYPING: usize = 5;
 const SAVE_EVERY_TICKS: u32 = 60;
 
@@ -123,17 +123,23 @@ impl DailyStatsStore {
         self.dirty = true;
     }
 
-    pub fn record_tick(&mut self, idle_sec: u64) {
+    pub fn record_tick(&mut self, idle_sec: u64, explicit_away: bool) {
         self.roll_day_if_needed();
-        if idle_sec < ACTIVE_IDLE_LIMIT_SEC {
+        let changed = if idle_sec < ACTIVE_IDLE_LIMIT_SEC {
             self.data.today.work_sec += 1;
-        } else if idle_sec < REST_IDLE_CAP_SEC {
+            true
+        } else if idle_sec < REST_IDLE_CAP_SEC && (self.data.today.work_sec > 0 || explicit_away) {
             self.data.today.rest_sec += 1;
-        }
-        self.dirty = true;
-        self.ticks_since_save += 1;
-        if self.ticks_since_save >= SAVE_EVERY_TICKS {
-            self.save();
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.dirty = true;
+            self.ticks_since_save += 1;
+            if self.ticks_since_save >= SAVE_EVERY_TICKS {
+                self.save();
+            }
         }
     }
 
@@ -298,4 +304,29 @@ fn typing_average_uses_intervals_and_invalid_records_are_rejected() {
     assert_eq!(store.record_typing_session(300, 10_000), None);
     assert_eq!(store.data.today.typing_sessions, 0);
     assert!(store.data.top_typing.is_empty());
+}
+
+#[test]
+fn rest_skips_pre_work_idle_and_respects_one_hour_cap() {
+    let mut store = DailyStatsStore::from_data(DailyStatsData::default());
+
+    // Overnight / pre-work idle must not accumulate rest before any work today.
+    store.record_tick(ACTIVE_IDLE_LIMIT_SEC, false);
+    store.record_tick(600, false);
+    assert_eq!(store.data.today.work_sec, 0);
+    assert_eq!(store.data.today.rest_sec, 0);
+
+    // Explicit manual away break counts rest even before work.
+    store.record_tick(ACTIVE_IDLE_LIMIT_SEC, true);
+    assert_eq!(store.data.today.rest_sec, 1);
+
+    // After working, idle within 1h cap counts as rest; beyond 1h stops.
+    store.record_tick(0, false);
+    assert_eq!(store.data.today.work_sec, 1);
+    store.record_tick(ACTIVE_IDLE_LIMIT_SEC, false);
+    store.record_tick(REST_IDLE_CAP_SEC - 1, false);
+    assert_eq!(store.data.today.rest_sec, 3);
+    store.record_tick(REST_IDLE_CAP_SEC, false);
+    store.record_tick(REST_IDLE_CAP_SEC + 600, false);
+    assert_eq!(store.data.today.rest_sec, 3);
 }

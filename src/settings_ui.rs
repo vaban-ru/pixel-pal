@@ -5706,8 +5706,8 @@ impl SettingsWindow {
                     egui::Label::new(
                         RichText::new(i18n::tr(
                             lang,
-                            "Работа: ты за ПК (была активность за последнюю минуту). Отдых: простой при включённом ПК.",
-                            "Work: you are at the PC (input within the last minute). Rest: idle time while the PC is on.",
+                            "Работа: активность за последнюю минуту. Отдых: простой после начала работы (до 1 ч за раз). Перерыв засчитывается после 5+ мин работы и отхода на время сброса (или через кнопку «Перерыв»).",
+                            "Work: input within the last minute. Rest: idle time after starting work (capped at 1h per stretch). A break counts after 5+ min of work and stepping away past the idle threshold (or via the \"Break\" button).",
                         ))
                         .size(12.0)
                         .color(pal.ink_muted),

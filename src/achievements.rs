@@ -568,8 +568,8 @@ pub const BRANCHES: &[BranchDef] = &[
         id: "zen_breaks",
         title_ru: "Стальные нервы",
         title_en: "Healthy Habit",
-        desc_ru: "Завершённые перерывы по напоминанию (до 8 в день)",
-        desc_en: "Completed breaks on reminder (up to 8/day)",
+        desc_ru: "Завершённые перерывы (до 8 в день)",
+        desc_en: "Completed breaks (up to 8/day)",
         tiers: &[
             BranchTierDef { tier: Tier::Bronze, target: 3, unit: MetricUnit::Count, reward: "halo" },
             BranchTierDef { tier: Tier::Silver, target: 25, unit: MetricUnit::Count, reward: "prayer_beads" },

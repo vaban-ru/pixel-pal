@@ -280,6 +280,7 @@ pub enum SessionTimerState {
 }
 
 const BREAK_SNOOZE_MIN: u32 = 10;
+const AUTO_BREAK_MIN_WORK_SEC: u64 = 5 * 60;
 
 #[derive(Clone, Copy)]
 struct BreakSnooze {
@@ -984,6 +985,7 @@ pub struct CompanionState {
     pub break_reminded_at: Option<Instant>,
     break_snooze: Option<BreakSnooze>,
     pub away_started_at: Option<Instant>,
+    pub pending_auto_return_welcome: bool,
     pub last_short_break_grumble: Instant,
     pub sleeping: bool,
     pub last_sec_tick: Instant,
@@ -1195,6 +1197,7 @@ impl CompanionState {
             break_reminded_at: None,
             break_snooze: None,
             away_started_at: None,
+            pending_auto_return_welcome: false,
             last_short_break_grumble: now - Duration::from_secs(120),
             sleeping: false,
             last_sec_tick: now,
@@ -2363,6 +2366,7 @@ impl CompanionState {
                 self.break_reminded_at = None;
                 self.break_snooze = None;
                 self.away_started_at = None;
+                self.pending_auto_return_welcome = false;
                 self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
                 self.set_mood(CompanionMood::Happy, 2500);
                 self.show_bubble(BubbleState {
@@ -4323,8 +4327,14 @@ impl CompanionState {
         };
 
         // 10. 1-second timer tick (break timer, sleep, daily stats, achievements, daily summary)
-        if now.duration_since(self.last_sec_tick) >= Duration::from_secs(1) {
-            self.last_sec_tick = now;
+        let sec_elapsed = now.duration_since(self.last_sec_tick);
+        if sec_elapsed >= Duration::from_secs(1) {
+            if sec_elapsed < Duration::from_secs(2) {
+                self.last_sec_tick += Duration::from_secs(1);
+            } else {
+                // Resumed from OS sleep / long stall: do not burst-credit missed ticks.
+                self.last_sec_tick = now;
+            }
             self.on_one_second_tick(effective_idle_ms);
         }
 
@@ -4470,6 +4480,7 @@ impl CompanionState {
         self.hub_open = false;
         self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
         self.away_started_at = Some(now);
+        self.pending_auto_return_welcome = false;
         self.last_sec_tick = now;
         self.set_mood(CompanionMood::Happy, 2500);
         self.play_sfx(SoundKind::Click);
@@ -4553,7 +4564,7 @@ impl CompanionState {
         } else {
             idle_sec
         };
-        self.daily_stats.record_tick(stats_idle);
+        self.daily_stats.record_tick(stats_idle, in_away_post_grace);
         self.personal_tick(stats_idle < crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC);
 
         // Sleep after 90s idle (or 25s idle while explicitly away on break)
@@ -4625,8 +4636,10 @@ impl CompanionState {
             // Only input after the countdown ends counts as a return. With zero
             // grace the click that started the break can still be under 1.5s old.
             let rest_elapsed = now.duration_since(away_start).saturating_sub(Duration::from_secs(grace_sec));
-            // Allow for coarse OS input timestamps relative to Instant.
-            if idle_ms < 1500 && Duration::from_millis(idle_ms + 50) < rest_elapsed {
+            // Allow for coarse OS input timestamps relative to Instant, plus wake-from-sleep drops.
+            let returned_from_away =
+                idle_ms < 1500 || (self.prev_idle_sec >= 5 && idle_sec + 2 < self.prev_idle_sec);
+            if returned_from_away && Duration::from_millis(idle_ms + 50) < rest_elapsed {
                 let away_idle_sec = elapsed.saturating_sub(grace_sec);
                 self.away_started_at = None;
                 let lang = self.lang();
@@ -4692,18 +4705,34 @@ impl CompanionState {
                 }
             }
         } else if idle_sec >= idle_reset_sec {
+            let prev_work = self.active_work_sec;
             let was_reminded = self.break_reminded;
+            let had_snooze = self.break_snooze.is_some();
+            let min_work_for_break = AUTO_BREAK_MIN_WORK_SEC.min(break_interval_sec);
+            let counts_as_break =
+                was_reminded || had_snooze || prev_work >= min_work_for_break;
+
             self.active_work_sec = 0;
             self.break_reminded = false;
             self.break_escalated = false;
             self.break_reminded_at = None;
             self.break_snooze = None;
             self.bubbles.retain(|b| !b.is_break);
-            if was_reminded {
+            if counts_as_break {
                 self.daily_stats.record_break();
                 crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
-                let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
+                let newly =
+                    achievements::record_break_taken(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
+                if was_reminded || had_snooze {
+                    self.pending_auto_return_welcome = true;
+                }
+            }
+        } else {
+            if self.pending_auto_return_welcome
+                && idle_sec < crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC
+            {
+                self.pending_auto_return_welcome = false;
                 if self.can_speak() {
                     let lang = self.lang();
                     self.set_mood(CompanionMood::Happy, 4000);
@@ -4723,7 +4752,7 @@ impl CompanionState {
                     });
                 }
             }
-        } else {
+
             // Grumble if user stepped away briefly during an active break reminder, but returned before idle_reset_min
             if self.break_reminded
                 && idle_sec < 2
@@ -9060,6 +9089,72 @@ mod tests {
             let hub: serde_json::Value = serde_json::from_str(&c.build_remote_hub_json()).unwrap();
             assert_eq!(hub["stats"]["breakIntervalMin"], 45);
         }
+    }
+
+    #[test]
+    fn auto_breaks_count_voluntary_rest_and_welcome_on_return() {
+        let (bus, _rx) = EventBus::new();
+        let settings = AppSettings {
+            language: "ru".into(),
+            sound_enabled: false,
+            break_interval_min: 45,
+            idle_reset_min: 2,
+            ..Default::default()
+        };
+        let mut c = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        c.clear_bubble();
+        let base_breaks = c.daily_stats.data.today.breaks;
+
+        // 1. Brief work (< 5 min) followed by idle reset does NOT inflate breaks.
+        c.active_work_sec = 2 * 60;
+        c.on_one_second_tick(2 * 60_000);
+        assert_eq!(c.active_work_sec, 0);
+        assert_eq!(c.daily_stats.data.today.breaks, base_breaks);
+        assert!(!c.pending_auto_return_welcome);
+
+        // 2. Voluntary break after 20 min of work (< 45 min reminder) counts ONCE
+        //    even across multiple idle ticks, and does not spam welcome bubble.
+        c.active_work_sec = 20 * 60;
+        c.on_one_second_tick(2 * 60_000);
+        c.on_one_second_tick(3 * 60_000);
+        c.on_one_second_tick(4 * 60_000);
+        assert_eq!(c.active_work_sec, 0);
+        assert_eq!(c.daily_stats.data.today.breaks, base_breaks + 1);
+        assert!(!c.pending_auto_return_welcome);
+        assert!(c.bubbles.is_empty());
+
+        // 3. Reminded break -> stepping away counts immediately, holds "Welcome back"
+        //    until the user actually returns to the PC.
+        c.show_break_bubble(false);
+        c.active_work_sec = 45 * 60;
+        c.on_one_second_tick(2 * 60_000);
+        assert_eq!(c.active_work_sec, 0);
+        assert_eq!(c.daily_stats.data.today.breaks, base_breaks + 2);
+        assert!(c.pending_auto_return_welcome);
+        assert!(
+            !c.bubbles.iter().any(|b| b.badge == "О, вернулся"),
+            "must not show Welcome back while user is still idle"
+        );
+        // User returns -> Welcome back bubble appears now.
+        c.on_one_second_tick(0);
+        assert!(!c.pending_auto_return_welcome);
+        assert!(c.bubbles.iter().any(|b| b.badge == "О, вернулся"));
+
+        // 4. Snoozed break (+10 min clears break_reminded) -> stepping away STILL counts
+        //    and welcomes the user on return.
+        c.clear_bubble();
+        c.show_break_bubble(false);
+        let idx = c.bubbles.iter().position(|b| b.is_break).unwrap();
+        c.handle_hit_action(HitAction::BubbleAction(idx, "break_snooze".into()));
+        assert!(!c.break_reminded);
+        c.clear_bubble();
+        c.active_work_sec = 48 * 60;
+        c.on_one_second_tick(2 * 60_000);
+        assert_eq!(c.daily_stats.data.today.breaks, base_breaks + 3);
+        assert!(c.pending_auto_return_welcome);
+        c.on_one_second_tick(0);
+        assert!(!c.pending_auto_return_welcome);
+        assert!(c.bubbles.iter().any(|b| b.badge == "О, вернулся"));
     }
 
     #[test]
